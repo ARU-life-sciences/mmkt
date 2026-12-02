@@ -1,0 +1,5 @@
+#!/bin/sh
+# Test fixture, not installed: runs `mmkt compat combine` under FastK's program
+# name so bench/compare*.sh and bench/fuzz can run the same command line
+# through FastK and mmkt side by side. mmkt itself has no FastK names.
+exec "${MMKT:-$(dirname "$0")/../../target/release/mmkt}" compat combine "$@"

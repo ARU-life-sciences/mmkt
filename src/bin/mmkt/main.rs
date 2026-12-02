@@ -1,0 +1,939 @@
+//! `mmkt`: the command-line tool. Every command is a subcommand of `mmkt`
+//! (no FastK program names); `mmkt compat` runs FastK command lines with
+//! FastK's own arguments (compat.rs).
+
+mod compat;
+mod help;
+mod lists;
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Instant;
+
+use anyhow::Context;
+use clap::{Args, Parser, Subcommand};
+use mmkt::{Counter, HistOptions, HistStyle, Histogram, ProfStyle, ProfileOptions, Profiles, Table, TableOptions, TableStyle};
+
+#[derive(Parser)]
+#[command(
+    name = "mmkt",
+    version,
+    long_version = concat!(env!("CARGO_PKG_VERSION"), " (based on FastK, https://github.com/thegenemyers/FASTK; same files, same results)"),
+    about = help::ABOUT,
+    long_about = help::LONG_ABOUT,
+    after_help = "'mmkt --help' maps FastK's programs to mmkt's commands; 'mmkt <command> --help' explains a command.",
+    after_long_help = help::AFTER_LONG,
+    arg_required_else_help = true,
+    max_term_width = 100
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Count k-mers: write PREFIX.hist, and the table and profiles if asked (FastK)
+    #[command(long_about = help::COUNT, after_long_help = help::COUNT_AFTER)]
+    Count(CountArgs),
+    /// Profile sequences against a k-mer table: write PREFIX.prof (FastK -p:TABLE)
+    #[command(long_about = help::PROFILE, after_long_help = help::PROFILE_AFTER)]
+    Profile(ProfileArgs),
+    /// Print a histogram file, as Histex
+    #[command(long_about = help::HIST, after_long_help = help::HIST_AFTER)]
+    Hist(HistArgs),
+    /// Print a k-mer table, as Tabex
+    #[command(long_about = help::TABLE, after_long_help = help::TABLE_AFTER)]
+    Table(TableArgs),
+    /// Print profiles, as Profex
+    #[command(long_about = help::PROF, after_long_help = help::PROF_AFTER)]
+    Prof(ProfArgs),
+    /// Set operations on tables: intersections, unions, differences, count filters (Logex)
+    #[command(long_about = help::COMBINE, after_long_help = help::COMBINE_AFTER, override_usage = "mmkt combine [OPTIONS] NAME=EXPR... TABLE...")]
+    Combine(CombineArgs),
+    /// Merge the tables of separate runs over one data set, summing counts (Fastmerge)
+    #[command(long_about = help::MERGE, after_long_help = help::MERGE_AFTER)]
+    Merge(MergeArgs),
+    /// Distinct and shared k-mers of every pair of tables, in one pass: Jaccard, Mash distance
+    #[command(long_about = help::SHARED, after_long_help = help::SHARED_AFTER)]
+    Shared(SharedArgs),
+    /// K-mers of each window of sequences found in tables, without profile files
+    #[command(long_about = help::WINDOWS, after_long_help = help::WINDOWS_AFTER)]
+    Windows(WindowsArgs),
+    /// K-mers enriched in one table over another: log2 ratios of normalised counts
+    #[command(subcommand, long_about = help::ENRICH, after_long_help = help::ENRICH_AFTER)]
+    Enrich(EnrichCmd),
+    /// Run a FastK command line unchanged: FastK's own arguments, defaults and output
+    #[command(subcommand, long_about = help::COMPAT, after_long_help = help::COMPAT_AFTER)]
+    Compat(CompatCmd),
+}
+
+#[derive(Args)]
+struct CountArgs {
+    /// K-mer length, 5 to 32
+    #[arg(short, value_parser = parse_k)]
+    k: usize,
+    /// Also write PREFIX.ktab, the table of k-mers and their counts
+    ///
+    /// With a value, only the k-mers seen at least N times: -t=3, -t3 or --table=3 (FastK -t3). A
+    /// bare -t keeps every k-mer.
+    #[arg(short, long, value_name = "N", num_args = 0..=1, require_equals = true, default_missing_value = "1", value_parser = parse_count)]
+    table: Option<u16>,
+    /// Also write PREFIX.prof: each input sequence's k-mer count profile (FastK -p)
+    ///
+    /// A sequence's profile is the count, in this data set, of the k-mer at each of its
+    /// positions (0 where the k-mer touches a non-acgt base). Print it with 'mmkt prof'.
+    #[arg(short, long)]
+    profile: bool,
+    /// Output prefix [default: the first input's path without its extension]
+    ///
+    /// A trailing .hist, .ktab or .prof is dropped. The directory must exist. Reading stdin
+    /// ('-') needs --out.
+    #[arg(short, long, value_name = "PREFIX")]
+    out: Option<PathBuf>,
+    /// Threads [default: $LSB_DJOB_NUMPROC, else all cores]
+    #[arg(short = 'T', long, default_value_t = 0, hide_default_value = true, value_parser = parse_threads)]
+    threads: usize,
+    /// GB of memory for sorting k-mers [default: 4]
+    ///
+    /// Data with more k-mers than fit are counted in rounds, each reading the input again
+    /// (FastK -M). The input's sequences are held in memory as well.
+    #[arg(long, value_name = "GB")]
+    mem: Option<f64>,
+    /// Hidden part files the table and profiles are split into
+    ///
+    /// FastK writes one per thread; give FastK's -T to get the same part files as FastK. More
+    /// parts are no faster to read.
+    #[arg(long, default_value_t = 1, value_name = "N", value_parser = parse_parts)]
+    parts: usize,
+    /// Report counts, timings and peak memory on stderr
+    #[arg(short, long)]
+    verbose: bool,
+    /// Sequence files: FASTA, FASTQ or GenBank/EMBL; plain, gzip, BGZF or zstd; '-' is stdin
+    #[arg(required = true, value_name = "SEQS")]
+    inputs: Vec<PathBuf>,
+}
+
+#[derive(Args)]
+struct ProfileArgs {
+    /// The table to look k-mers up in (PREFIX or PREFIX.ktab); k is the table's
+    #[arg(short, long, value_name = "TABLE")]
+    table: PathBuf,
+    /// Output prefix [default: the first input's path without its extension]
+    ///
+    /// Writes PREFIX.prof and its hidden parts. A trailing .prof is dropped. Reading stdin ('-')
+    /// needs --out.
+    #[arg(short, long, value_name = "PREFIX")]
+    out: Option<PathBuf>,
+    /// Threads [default: $LSB_DJOB_NUMPROC, else all cores]
+    #[arg(short = 'T', long, default_value_t = 0, hide_default_value = true, value_parser = parse_threads)]
+    threads: usize,
+    /// Hidden part-file pairs the profiles are split into
+    ///
+    /// FastK writes one pair per thread; give FastK's -T to get the same part files as FastK.
+    #[arg(long, default_value_t = 1, value_name = "N", value_parser = parse_parts)]
+    parts: usize,
+    /// Report timings and peak memory on stderr
+    #[arg(short, long)]
+    verbose: bool,
+    /// Sequence files: FASTA, FASTQ or GenBank/EMBL; plain, gzip, BGZF or zstd; '-' is stdin
+    #[arg(required = true, value_name = "SEQS")]
+    inputs: Vec<PathBuf>,
+}
+
+#[derive(Args)]
+struct HistArgs {
+    /// Count range LOW:HIGH, or HIGH for 1:HIGH [default: 1:100]
+    ///
+    /// Counts above HIGH are added to HIGH's row and counts below LOW to LOW's (Histex -h).
+    #[arg(short, long, value_name = "[LOW:]HIGH", value_parser = parse_range)]
+    range: Option<(u32, u32)>,
+    /// Tab-separated 'freq count' lines (Histex -A)
+    #[arg(short = 'A', long)]
+    ascii: bool,
+    /// The form GeneScope.FK reads (Histex -G): every count from 1 to at least 1000
+    #[arg(short = 'G', long, conflicts_with_all = ["ascii", "instances"])]
+    genescope: bool,
+    /// Count k-mer instances (count x k-mers) rather than distinct k-mers (Histex -k)
+    #[arg(short, long)]
+    instances: bool,
+    /// The histogram: PREFIX or PREFIX.hist
+    #[arg(value_name = "HIST")]
+    hist: PathBuf,
+}
+
+#[derive(Args)]
+struct TableArgs {
+    /// Tab-separated 'kmer count' lines, no header (Tabex -A)
+    #[arg(short = 'A', long)]
+    ascii: bool,
+    /// Check the k-mers are in order instead of printing them (Tabex -C)
+    #[arg(short = 'C', long, conflicts_with_all = ["ascii", "min_count"])]
+    check: bool,
+    /// Only k-mers with count N or more (Tabex -t)
+    #[arg(short = 't', long, value_name = "N", default_value_t = 0, hide_default_value = true)]
+    min_count: u32,
+    /// The table: PREFIX or PREFIX.ktab
+    #[arg(value_name = "TABLE")]
+    table: PathBuf,
+    /// Part of the table: an index, a k-mer prefix, or FROM-TO of either [default: all]
+    ///
+    /// Indices count from 0; a prefix picks every k-mer starting with it (acg); FROM-TO
+    /// includes both ends (3-10, acg-act, 0-acc).
+    #[arg(value_name = "ADDRESS")]
+    address: Option<String>,
+}
+
+#[derive(Args)]
+struct ProfArgs {
+    /// Tab-separated output (Profex -A)
+    #[arg(short = 'A', long)]
+    ascii: bool,
+    /// Runs of equal non-zero counts instead of every position (Profex -z)
+    #[arg(short = 'z', long)]
+    runs: bool,
+    /// The profiles: PREFIX or PREFIX.prof
+    #[arg(value_name = "PROF")]
+    profiles: PathBuf,
+    /// Sequences to print, numbered from 1: N, N-M, or N-# (to the last) [default: all]
+    #[arg(value_name = "READS")]
+    reads: Vec<String>,
+}
+
+#[derive(Args)]
+struct CombineArgs {
+    /// Also write NAME.hist for each output, over counts LOW:HIGH [default range: 1:32767]
+    ///
+    /// Give the range with '=': --hist=1:1000 (Logex -h1:1000). A bare --hist is 1:32767.
+    #[arg(long, value_name = "[LOW:]HIGH", num_args = 0..=1, require_equals = true, default_missing_value = "1:32767", value_parser = parse_range)]
+    hist: Option<(u32, u32)>,
+    /// Write only the histograms, no tables (Logex -H); --hist=RANGE sets their range
+    #[arg(long)]
+    hist_only: bool,
+    /// Threads; each output table is written in this many part files
+    #[arg(short = 'T', long, default_value_t = 4, value_parser = parse_threads)]
+    threads: usize,
+    /// One or more assignments NAME=EXPR, then up to 10 tables: PREFIX or PREFIX.ktab (A, B, ... in EXPR)
+    #[arg(required = true, value_name = "ARGS")]
+    args: Vec<String>,
+}
+
+#[derive(Args)]
+struct MergeArgs {
+    /// Output prefix: writes OUT.ktab (and parts) and OUT.hist
+    #[arg(short, long, value_name = "OUT")]
+    out: PathBuf,
+    /// Write only the histogram, OUT.hist (Fastmerge -h)
+    #[arg(long, conflicts_with = "table_only")]
+    hist_only: bool,
+    /// Write only the table, OUT.ktab (Fastmerge -t)
+    #[arg(long)]
+    table_only: bool,
+    /// Threads; the table has THREADS x PARTS part files
+    #[arg(short = 'T', long, default_value_t = 4, value_parser = parse_threads)]
+    threads: usize,
+    /// Table part files per thread (Fastmerge -#)
+    #[arg(long, default_value_t = 1, value_name = "N", value_parser = parse_parts)]
+    parts: usize,
+    /// Merge only slice N of D equal slices of the k-mers, as N/D (Fastmerge -SNofD)
+    ///
+    /// For splitting a large merge into D jobs, each writing its own output.
+    #[arg(long, value_name = "N/D", value_parser = parse_slice)]
+    slice: Option<(usize, usize)>,
+    /// Tables to merge: PREFIX or PREFIX.ktab (their PREFIX.hist are read for the histogram)
+    #[arg(required = true, value_name = "TABLE")]
+    tables: Vec<PathBuf>,
+}
+
+/// Tables named on the command line and/or listed in a TSV.
+#[derive(Args)]
+struct TableList {
+    /// TSV of tables, one per line: PATH, or NAME<TAB>PATH (NAME heads the table's column)
+    ///
+    /// Without a name a table is named after its file, without .ktab. Names must be unique.
+    #[arg(long, value_name = "TSV")]
+    tables: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum MatrixStatArg {
+    /// K-mers in both tables (on the diagonal: in the table)
+    Shared,
+    /// shared / (kmers_a + kmers_b - shared)
+    Jaccard,
+    /// Share of the row table's k-mers found in the column table
+    Containment,
+    /// Mash distance, -ln(2J / (1 + J)) / k
+    Mash,
+}
+
+#[derive(Args)]
+struct SharedArgs {
+    /// Tables: PREFIX or PREFIX.ktab, all of one k
+    #[arg(value_name = "TABLE")]
+    table: Vec<PathBuf>,
+    #[command(flatten)]
+    list: TableList,
+    /// A k-mer counts for a table only if its count there is at least C
+    #[arg(long, default_value_t = 1, value_name = "C", value_parser = parse_count)]
+    min_count: u16,
+    /// ... and at most C [default: no limit]
+    #[arg(long, value_name = "C", value_parser = parse_count)]
+    max_count: Option<u16>,
+    /// Write a square matrix of one value instead of one line per pair
+    #[arg(long, value_enum, value_name = "STAT")]
+    matrix: Option<MatrixStatArg>,
+    /// Output file [default: stdout]
+    #[arg(short, long, value_name = "FILE")]
+    out: Option<PathBuf>,
+    /// Threads [default: $LSB_DJOB_NUMPROC, else all cores]
+    #[arg(short = 'T', long, default_value_t = 0, hide_default_value = true, value_parser = parse_threads)]
+    threads: usize,
+}
+
+#[derive(Args)]
+struct WindowsArgs {
+    /// Sequences: FASTA, FASTQ or GenBank/EMBL; plain, gzip, BGZF or zstd; '-' is stdin
+    #[arg(value_name = "SEQS")]
+    seqs: PathBuf,
+    /// Tables: PREFIX or PREFIX.ktab, all of one k; one output column each
+    #[arg(value_name = "TABLE")]
+    table: Vec<PathBuf>,
+    #[command(flatten)]
+    list: TableList,
+    /// Window length in k-mer positions; 10k, 1M (powers of 1000) allowed
+    #[arg(short, long, value_parser = parse_size, value_name = "LEN")]
+    window: usize,
+    /// Distance between window starts [default: the window length, no overlap]
+    #[arg(short, long, value_parser = parse_size, value_name = "LEN")]
+    step: Option<usize>,
+    /// A position counts for a table if its k-mer's count there is at least C
+    #[arg(long, default_value_t = 1, value_name = "C", value_parser = parse_count)]
+    min_count: u16,
+    /// ... and at most C, e.g. 1 for single-copy k-mers [default: no limit]
+    #[arg(long, value_name = "C", value_parser = parse_count)]
+    max_count: Option<u16>,
+    /// Leave out windows with fewer positions than this (the short ones at sequence ends)
+    #[arg(long, default_value = "1", value_parser = parse_size, value_name = "LEN")]
+    min_len: usize,
+    /// Per table, write the sum of the counts that pass instead of the number of positions
+    #[arg(long)]
+    sum: bool,
+    /// Bases profiled at a time; memory is about 7 bytes per base
+    #[arg(long, default_value = "64M", value_parser = parse_size, value_name = "LEN")]
+    batch: usize,
+    /// Output file [default: stdout]
+    #[arg(short, long, value_name = "FILE")]
+    out: Option<PathBuf>,
+    /// Threads [default: $LSB_DJOB_NUMPROC, else all cores]
+    #[arg(short = 'T', long, default_value_t = 0, hide_default_value = true, value_parser = parse_threads)]
+    threads: usize,
+}
+
+#[derive(Subcommand)]
+enum EnrichCmd {
+    /// Two tables, A and B: kmer, count_A, count_B, E, saturated
+    #[command(long_about = help::ENRICH_PAIR)]
+    Pair {
+        /// Table A: PREFIX or PREFIX.ktab
+        #[arg(value_name = "A")]
+        a: PathBuf,
+        /// Table B, of the same k
+        #[arg(value_name = "B")]
+        b: PathBuf,
+        #[command(flatten)]
+        o: EnrichOpts,
+    },
+    /// Many tables and groups of homeologs: kmer, log2((count+α)/N) per table, saturated
+    #[command(long_about = help::ENRICH_MATRIX)]
+    Matrix {
+        /// TSV of tables, one per line: PATH, NAME<TAB>PATH or NAME<TAB>PATH<TAB>NORMALISER
+        #[arg(long, value_name = "TSV")]
+        tables: PathBuf,
+        /// TSV of homeolog groups: two or more table names per line, every pair compared
+        #[arg(long, value_name = "TSV")]
+        pairs: PathBuf,
+        /// Keep a k-mer only if it is enriched in every compared pair, not just one
+        #[arg(long)]
+        require_all_pairs: bool,
+        #[command(flatten)]
+        o: EnrichOpts,
+    },
+}
+
+#[derive(Args)]
+struct EnrichOpts {
+    /// Pseudocount α added to every count
+    #[arg(long, default_value_t = 1.0, value_name = "α")]
+    pseudocount: f64,
+    /// TSV of normalisers, TABLE<TAB>N (e.g. lengths in bp) [default: each table's sum of counts]
+    #[arg(long, value_name = "TSV")]
+    norm: Option<PathBuf>,
+    /// Keep k-mers whose largest count (over the pair, or over all tables) is at least T
+    #[arg(long, default_value_t = 0, value_name = "T")]
+    min_max: u32,
+    /// Keep k-mers with count_A + count_B >= T (per pair)
+    #[arg(long, default_value_t = 0, value_name = "T")]
+    min_sum: u32,
+    /// Keep k-mers with |E| >= t (1 = two-fold)
+    #[arg(long, default_value_t = 1.0, value_name = "t")]
+    min_abs_log2: f64,
+    /// Output file [default: stdout]
+    #[arg(short, long, value_name = "FILE")]
+    out: Option<PathBuf>,
+    /// Threads [default: $LSB_DJOB_NUMPROC, else all cores]
+    #[arg(short = 'T', long, default_value_t = 0, hide_default_value = true, value_parser = parse_threads)]
+    threads: usize,
+    /// Report each table's normaliser on stderr
+    #[arg(short, long)]
+    verbose: bool,
+}
+
+/// FastK's arguments, passed through untouched. main() hands valid
+/// `mmkt compat CMD ...` calls to compat.rs before clap sees them (clap
+/// would take FastK's -h as help); these definitions give the help, with
+/// --help only (-h is Histex's and Logex's range).
+#[derive(Args)]
+struct FastkArgs {
+    /// The FastK program's arguments, as FastK takes them
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "ARGS")]
+    args: Vec<String>,
+    /// Print help
+    #[arg(long, action = clap::ArgAction::Help)]
+    help: Option<bool>,
+}
+
+#[derive(Subcommand)]
+enum CompatCmd {
+    /// FastK: count k-mers, or profile against a table (-p:TABLE)
+    #[command(disable_help_flag = true, long_about = help::COMPAT_COUNT)]
+    Count(FastkArgs),
+    /// Histex: print a histogram
+    #[command(disable_help_flag = true, long_about = help::COMPAT_HIST)]
+    Hist(FastkArgs),
+    /// Tabex: print a table
+    #[command(disable_help_flag = true, long_about = help::COMPAT_TABLE)]
+    Table(FastkArgs),
+    /// Profex: print profiles
+    #[command(disable_help_flag = true, long_about = help::COMPAT_PROF)]
+    Prof(FastkArgs),
+    /// Logex: set operations on tables
+    #[command(disable_help_flag = true, long_about = help::COMPAT_COMBINE)]
+    Combine(FastkArgs),
+    /// Fastmerge: merge the tables of separate runs
+    #[command(disable_help_flag = true, long_about = help::COMPAT_MERGE)]
+    Merge(FastkArgs),
+}
+
+/// A k-mer length.
+fn parse_k(s: &str) -> Result<usize, String> {
+    match s.parse::<usize>() {
+        Ok(k) if (mmkt::MIN_K..=mmkt::MAX_K).contains(&k) => Ok(k),
+        Ok(k) => Err(format!("k must be {} to {} ({k})", mmkt::MIN_K, mmkt::MAX_K)),
+        Err(_) => Err(format!("{s:?} is not a k-mer length")),
+    }
+}
+
+/// A count, 1 to 32767 (FastK's counts stop there).
+fn parse_count(s: &str) -> Result<u16, String> {
+    match s.parse::<u32>() {
+        Ok(c) if (1..=mmkt::MAX_COUNT as u32).contains(&c) => Ok(c as u16),
+        Ok(c) => Err(format!("counts are 1 to {} ({c})", mmkt::MAX_COUNT)),
+        Err(_) => Err(format!("{s:?} is not a count")),
+    }
+}
+
+/// A number of part files, 1 to 4096.
+fn parse_parts(s: &str) -> Result<usize, String> {
+    match s.parse::<usize>() {
+        Ok(n) if (1..=4096).contains(&n) => Ok(n),
+        Ok(n) => Err(format!("parts are 1 to 4096 ({n})")),
+        Err(_) => Err(format!("{s:?} is not a number of parts")),
+    }
+}
+
+/// A count range: `HIGH` (1:HIGH) or `LOW:HIGH`, 1 <= LOW <= HIGH <= 32767.
+fn parse_range(s: &str) -> Result<(u32, u32), String> {
+    let num = |t: &str| t.trim().parse::<u32>().map_err(|_| format!("{s:?} is not a range LOW:HIGH or HIGH"));
+    let (low, high) = match s.split_once(':') {
+        Some((l, h)) => (num(l)?, num(h)?),
+        None => (1, num(s)?),
+    };
+    if low < 1 || high > mmkt::MAX_COUNT as u32 || low > high {
+        return Err(format!("the range must be within 1:{} with LOW <= HIGH ({s})", mmkt::MAX_COUNT));
+    }
+    Ok((low, high))
+}
+
+/// A merge slice `N/D`, 1 <= N <= D.
+fn parse_slice(s: &str) -> Result<(usize, usize), String> {
+    let bad = || format!("{s:?} is not a slice N/D (1 <= N <= D)");
+    let (n, d) = s.split_once('/').ok_or_else(bad)?;
+    let (n, d): (usize, usize) = (n.trim().parse().map_err(|_| bad())?, d.trim().parse().map_err(|_| bad())?);
+    if n < 1 || n > d {
+        return Err(bad());
+    }
+    Ok((n, d))
+}
+
+/// A thread count: 0 (the default number) to 4096.
+fn parse_threads(s: &str) -> Result<usize, String> {
+    match s.parse::<usize>() {
+        Ok(n) if n <= 4096 => Ok(n),
+        Ok(_) => Err("at most 4096 threads".into()),
+        Err(_) => Err(format!("{s:?} is not a number of threads")),
+    }
+}
+
+/// A size such as 1000, 10k, 1.5M or 2G (powers of 1000).
+fn parse_size(s: &str) -> Result<usize, String> {
+    let t = s.trim();
+    let (num, mult) = match t.chars().last() {
+        Some('k' | 'K') => (&t[..t.len() - 1], 1e3),
+        Some('m' | 'M') => (&t[..t.len() - 1], 1e6),
+        Some('g' | 'G') => (&t[..t.len() - 1], 1e9),
+        _ => (t, 1.0),
+    };
+    let v: f64 = num.parse().map_err(|_| format!("{s:?} is not a size (e.g. 5000, 10k, 1M)"))?;
+    let v = v * mult;
+    if !(v >= 0.0 && v.fract() == 0.0 && v < 1e18) {
+        return Err(format!("{s:?} is not a whole number of positions"));
+    }
+    Ok(v as usize)
+}
+
+/// Opens the tables given as arguments and in `--tables`, named (uniquely)
+/// by the TSV or else after their files.
+fn open_tables(args: &[PathBuf], list: &TableList) -> anyhow::Result<Vec<Table>> {
+    let mut listed: Vec<lists::Listed> = args.iter().map(|p| lists::Listed { name: None, path: p.clone(), norm: None }).collect();
+    if let Some(l) = &list.tables {
+        listed.extend(lists::read_table_list(l)?);
+    }
+    if listed.is_empty() {
+        anyhow::bail!("no tables given (as arguments or with --tables)");
+    }
+    let mut out: Vec<Table> = Vec::with_capacity(listed.len());
+    for l in listed {
+        let t = open_named(&l)?;
+        if out.iter().any(|u| u.name() == t.name()) {
+            anyhow::bail!("Two tables are named {}: names must be unique (name them in a --tables TSV)", t.name());
+        }
+        warn_min_count(&t, "absent");
+        out.push(t);
+    }
+    Ok(out)
+}
+
+/// A listed table, opened and named.
+fn open_named(l: &lists::Listed) -> anyhow::Result<Table> {
+    let t = Table::open(&l.path).map_err(|e| anyhow::anyhow!("Cannot open table {} ({e})", l.path.display()))?;
+    Ok(match &l.name {
+        Some(n) => t.with_name(n),
+        None => t,
+    })
+}
+
+/// Warns that a table made with a count cutoff lacks the k-mers below it.
+fn warn_min_count(t: &Table, absent: &str) {
+    if t.min_count() > 1 {
+        eprintln!(
+            "mmkt: warning: table {} leaves out k-mers with counts below {} (made with --table={}); they count as {absent}",
+            t.name(),
+            t.min_count(),
+            t.min_count()
+        );
+    }
+}
+
+fn output(path: &Option<PathBuf>) -> anyhow::Result<Box<dyn Write>> {
+    Ok(match path {
+        Some(p) => Box::new(std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(p).with_context(|| format!("Cannot create {}", p.display()))?)),
+        None => Box::new(std::io::BufWriter::with_capacity(1 << 20, std::io::stdout().lock())),
+    })
+}
+
+fn threads_or_default(t: usize) -> usize {
+    if t == 0 { mmkt::default_threads() } else { t }
+}
+
+fn windows(a: WindowsArgs) -> anyhow::Result<()> {
+    use mmkt::windows::{windows_files, WindowOptions};
+    if a.window == 0 {
+        anyhow::bail!("--window must be positive");
+    }
+    if a.max_count.is_some_and(|m| m < a.min_count) {
+        anyhow::bail!("--max-count must be at least --min-count");
+    }
+    let tables = open_tables(&a.table, &a.list)?;
+    let opts = WindowOptions {
+        window: a.window,
+        step: a.step.unwrap_or(0),
+        min_count: a.min_count,
+        max_count: a.max_count.unwrap_or(0),
+        min_len: a.min_len,
+        sum: a.sum,
+        batch: a.batch,
+        threads: a.threads,
+    };
+    let mut out = output(&a.out)?;
+    let st = windows_files(&[&a.seqs], &tables, &opts, &mut out)?;
+    out.flush()?;
+    eprintln!("mmkt: {} sequences, {} k-mer positions, {} windows", st.sequences, st.positions, st.windows);
+    Ok(())
+}
+
+fn shared(a: SharedArgs) -> anyhow::Result<()> {
+    use mmkt::shared::{shared, MatrixStat, SharedOptions};
+    if a.max_count.is_some_and(|m| m < a.min_count) {
+        anyhow::bail!("--max-count must be at least --min-count");
+    }
+    let tables = open_tables(&a.table, &a.list)?;
+    let opts = SharedOptions { min_count: a.min_count, max_count: a.max_count.unwrap_or(0), threads: a.threads };
+    {
+        let s = shared(&tables, &opts)?;
+        let mut out = output(&a.out)?;
+        match a.matrix {
+            None => s.write_pairs(&mut out)?,
+            Some(m) => s.write_matrix(
+                &mut out,
+                match m {
+                    MatrixStatArg::Shared => MatrixStat::Shared,
+                    MatrixStatArg::Jaccard => MatrixStat::Jaccard,
+                    MatrixStatArg::Containment => MatrixStat::Containment,
+                    MatrixStatArg::Mash => MatrixStat::Mash,
+                },
+            )?,
+        }
+        out.flush()?;
+        eprintln!("mmkt: {} tables, {} distinct k-mers in all", s.len(), s.union());
+        Ok(())
+    }
+}
+
+/// `mmkt compat CMD ARGS...` with CMD one of compat.rs's commands: the
+/// command and FastK's arguments, untouched by clap. `--help` alone (and
+/// anything else) goes to clap.
+fn compat_call(argv: &[String]) -> Option<(&str, &[String])> {
+    if argv.get(1).map(String::as_str) != Some("compat") {
+        return None;
+    }
+    let cmd = argv.get(2)?.as_str();
+    if !compat::COMMANDS.contains(&cmd) {
+        return None;
+    }
+    let args = &argv[3..];
+    if matches!(args, [h] if h == "--help") {
+        return None;
+    }
+    Some((cmd, args))
+}
+
+/// `mmkt count -t3` (FastK's habit) as `-t=3`: clap needs the '=' for an
+/// optional value, else `-t reads.fa` would take the file as the value.
+fn fastk_style_table(mut argv: Vec<String>) -> Vec<String> {
+    if argv.get(1).map(String::as_str) == Some("count") {
+        for a in argv.iter_mut().skip(2) {
+            if a == "--" {
+                break;
+            }
+            if let Some(n) = a.strip_prefix("-t")
+                && !n.is_empty()
+                && n.bytes().all(|b| b.is_ascii_digit())
+            {
+                *a = format!("--table={n}");
+            }
+        }
+    }
+    argv
+}
+
+fn main() -> ExitCode {
+    // `mmkt table x | head`: stop quietly when the reader goes, as FastK
+    // (a C program) does, rather than report a broken pipe
+    // SAFETY: called before any other thread exists
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+    let argv: Vec<String> = std::env::args().collect();
+    let res = match compat_call(&argv) {
+        Some((cmd, args)) => compat::run(cmd, args),
+        None => run(Cli::parse_from(fastk_style_table(argv))),
+    };
+    match res {
+        Ok(code) => code,
+        Err(e) => {
+            // FastK's Logex starts some messages with a blank line; keep it
+            let msg = e.to_string();
+            match msg.strip_prefix('\n') {
+                Some(m) => eprintln!("\nmmkt: {m}"),
+                None => eprintln!("mmkt: {msg}"),
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: Cli) -> anyhow::Result<ExitCode> {
+    match cli.cmd {
+        Cmd::Count(a) => {
+            let out = compat::out_prefix(a.out.as_deref(), &a.inputs)?;
+            let mem = a.mem.map(|g| (g * (1u64 << 30) as f64) as usize);
+            count(&a.inputs, a.k, a.table, a.profile, a.threads, Some(a.parts), mem, &out, a.verbose)?;
+        }
+        Cmd::Profile(a) => {
+            let out = compat::out_prefix(a.out.as_deref(), &a.inputs)?;
+            profile_against(&a.inputs, &a.table, None, a.threads, Some(a.parts), &out, a.verbose)?;
+        }
+        Cmd::Combine(a) => {
+            let range = match (a.hist, a.hist_only) {
+                (None, true) => Some((1, mmkt::MAX_COUNT as u32)),
+                (r, _) => r,
+            };
+            compat::run_combine(&a.args, range, !a.hist_only, a.threads)?;
+        }
+        Cmd::Merge(a) => {
+            let out = compat::out_prefix(Some(&a.out), &a.tables)?;
+            let opts = mmkt::merge::MergeOptions {
+                table: !a.hist_only,
+                histogram: !a.table_only,
+                threads: a.threads,
+                parts_per_thread: a.parts,
+                slice: a.slice.unwrap_or((1, 1)),
+            };
+            let m = compat::run_merge(&out, &a.tables, &opts)?;
+            eprintln!("mmkt: {} distinct {}-mers in {}", m.kmers, m.k, out.display());
+        }
+        Cmd::Enrich(e) => enrich(e)?,
+        Cmd::Windows(a) => windows(a)?,
+        Cmd::Shared(a) => shared(a)?,
+        Cmd::Compat(c) => {
+            let (cmd, a) = match c {
+                CompatCmd::Count(a) => ("count", a),
+                CompatCmd::Hist(a) => ("hist", a),
+                CompatCmd::Table(a) => ("table", a),
+                CompatCmd::Prof(a) => ("prof", a),
+                CompatCmd::Combine(a) => ("combine", a),
+                CompatCmd::Merge(a) => ("merge", a),
+            };
+            return compat::run(cmd, &a.args);
+        }
+        Cmd::Prof(a) => {
+            let p = Profiles::open(&a.profiles)?;
+            let ranges = compat::parse_read_ranges(&a.reads, p.len())?;
+            let style = if a.ascii { ProfStyle::Ascii } else { ProfStyle::Report };
+            // Profex's 1-based inclusive ranges as 0-based read indices; none = all
+            let reads: Vec<usize> = if ranges.is_empty() { (0..p.len()).collect() } else { ranges.iter().flat_map(|&(a, b)| a - 1..b).collect() };
+            mmkt::print_profiles(&mut std::io::stdout().lock(), &p, reads, style, a.runs)?;
+        }
+        Cmd::Hist(a) => {
+            let style = if a.genescope {
+                HistStyle::GeneScope
+            } else if a.ascii {
+                HistStyle::Ascii
+            } else {
+                HistStyle::Report
+            };
+            let opts = HistOptions { range: a.range.map(|(l, h)| l..=h), instances: a.instances, style };
+            let h = Histogram::open(&a.hist)?;
+            mmkt::print_hist(&mut std::io::stdout().lock(), &h, &opts)?;
+        }
+        Cmd::Table(a) => {
+            let style = if a.check {
+                TableStyle::Check
+            } else if a.ascii {
+                TableStyle::Ascii
+            } else {
+                TableStyle::Report
+            };
+            let t = Table::open(&a.table)?;
+            // counts stop at 32767, so any larger cutoff keeps nothing
+            compat::print_tabex(&t, a.address.as_deref(), a.min_count.min(u16::MAX as u32) as u16, style)?;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// This process's peak resident memory (VmHWM), e.g. "1.25 GB", for -v
+/// reports; "?" where /proc is not available.
+fn peak_memory() -> String {
+    let kb = std::fs::read_to_string("/proc/self/status").ok().and_then(|s| {
+        s.lines().find_map(|l| l.strip_prefix("VmHWM:")).and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
+    });
+    match kb {
+        Some(kb) => format!("{:.2} GB", kb as f64 / 1e6),
+        None => "?".into(),
+    }
+}
+
+/// `mmkt enrich`: opens and names the tables, works out their normalisers
+/// (`--norm`, the `--tables` TSV, else each table's sum of counts) and runs
+/// the pair or matrix mode.
+fn enrich(cmd: EnrichCmd) -> anyhow::Result<()> {
+    use lists::Listed;
+    use mmkt::enrich::{enrich_matrix, enrich_pair, EnrichOptions};
+    let (o, listed, pairs, all) = match cmd {
+        EnrichCmd::Pair { a, b, o } => {
+            let t = vec![Listed { name: None, path: a, norm: None }, Listed { name: None, path: b, norm: None }];
+            (o, t, None, false)
+        }
+        EnrichCmd::Matrix { tables, pairs, require_all_pairs, o } => (o, lists::read_table_list(&tables)?, Some(pairs), require_all_pairs),
+    };
+    if o.pseudocount.is_nan() || o.pseudocount <= 0.0 {
+        anyhow::bail!("--pseudocount must be positive (counts of 0 would give log2(0))");
+    }
+    let norm_file = match &o.norm {
+        Some(p) => Some(lists::read_norms(p)?),
+        None => None,
+    };
+    let pool = pool(threads_or_default(o.threads))?;
+    let (mut tables, mut norms) = (Vec::new(), Vec::new());
+    for l in &listed {
+        let t = open_named(l)?;
+        let path = l.path.to_string_lossy();
+        let from_file = norm_file.as_ref().map(|ns| ns.iter().find(|(n, _)| n == t.name() || *n == path).map(|&(_, v)| v));
+        let norm = match (l.norm, from_file) {
+            (_, Some(None)) => anyhow::bail!("{} has no table {}", o.norm.as_ref().unwrap().display(), t.name()),
+            (_, Some(Some(v))) | (Some(v), None) => {
+                if !(v > 0.0 && v.is_finite()) {
+                    anyhow::bail!("Normaliser of {} must be a positive number, not {v}", t.name());
+                }
+                v
+            }
+            (None, None) => pool.install(|| t.instances()) as f64,
+        };
+        warn_min_count(&t, "0");
+        if o.verbose {
+            eprintln!("mmkt: {}: N = {norm}", t.name());
+        }
+        tables.push(t);
+        norms.push(norm);
+    }
+    let opts = EnrichOptions {
+        pseudocount: o.pseudocount,
+        min_max: o.min_max.min(u16::MAX as u32) as u16,
+        min_sum: o.min_sum,
+        min_abs_log2: o.min_abs_log2,
+        require_all_pairs: all,
+        norms,
+        threads: o.threads,
+    };
+    let mut out = output(&o.out)?;
+    let st = match &pairs {
+        None => enrich_pair(&tables[0], &tables[1], &opts, &mut out)?,
+        Some(p) => {
+            let names: Vec<&str> = tables.iter().map(|t| t.name()).collect();
+            if let Some(d) = names.iter().enumerate().find_map(|(i, n)| names[..i].contains(n).then_some(n)) {
+                anyhow::bail!("Two tables are named {d}: names must be unique");
+            }
+            let groups = lists::read_groups(p, &names)?;
+            enrich_matrix(&tables, &groups, &opts, &mut out)?
+        }
+    };
+    out.flush()?;
+    eprintln!("mmkt: {} k-mers in the union, {} kept", st.union, st.kept);
+    if st.saturated > 0 {
+        eprintln!(
+            "mmkt: warning: {} kept k-mers have a count at FastK's cap of {} in some table (flagged in the saturated column): their true counts may be higher, so their ratios are bounds",
+            st.saturated,
+            mmkt::MAX_COUNT
+        );
+    }
+    Ok(())
+}
+
+fn pool(threads: usize) -> anyhow::Result<rayon::ThreadPool> {
+    Ok(rayon::ThreadPoolBuilder::new().num_threads(threads).build()?)
+}
+
+/// Profiles `inputs` against the table at `table` (FastK -p:TABLE): writes
+/// `<out>.prof`. `k`, if given, must be the table's.
+pub(crate) fn profile_against(
+    inputs: &[PathBuf],
+    table: &std::path::Path,
+    k: Option<usize>,
+    threads: usize,
+    parts: Option<usize>,
+    out: &std::path::Path,
+    verbose: bool,
+) -> anyhow::Result<()> {
+    let threads = threads_or_default(threads);
+    let t0 = Instant::now();
+    let t = Table::open(table)?;
+    if let Some(k) = k
+        && k != t.k()
+    {
+        anyhow::bail!("-p table k-mer size ({}) != k-mer specified ({k})", t.k());
+    }
+    let seqs = mmkt::Sequences::read_files(inputs, threads)?;
+    let t1 = Instant::now();
+    t.write_profiles(&seqs, out, &ProfileOptions { parts: parts.unwrap_or(threads), threads })?;
+    if verbose {
+        eprintln!(
+            "mmkt: profiled {} sequences against {} ({} {}-mers): read {:.2}s, profile {:.2}s, peak memory {}",
+            seqs.len(),
+            table.display(),
+            t.len(),
+            t.k(),
+            (t1 - t0).as_secs_f64(),
+            t1.elapsed().as_secs_f64(),
+            peak_memory()
+        );
+    }
+    Ok(())
+}
+
+/// Counts `inputs` and writes `<out>.hist`, and the table if `table` is
+/// set and the profiles if `profile` is.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn count(
+    inputs: &[PathBuf],
+    k: usize,
+    table: Option<u16>,
+    profile: bool,
+    threads: usize,
+    parts: Option<usize>,
+    memory: Option<usize>,
+    out: &std::path::Path,
+    verbose: bool,
+) -> anyhow::Result<()> {
+    let threads = threads_or_default(threads);
+    let t0 = Instant::now();
+    let mut counter = Counter::new(k)?.threads(threads);
+    if let Some(m) = memory {
+        counter = counter.memory(m);
+    }
+    let seqs = mmkt::Sequences::read_files(inputs, threads)?;
+    let t1 = Instant::now();
+    // without profiles the counter takes the input and frees it early
+    let (counts, seqs) = if profile {
+        (counter.count(&seqs)?, Some(seqs))
+    } else {
+        (counter.count_owned(seqs)?, None)
+    };
+    let t2 = Instant::now();
+    counts.write_hist(out)?;
+    let parts = parts.unwrap_or(threads);
+    if let Some(min_count) = table {
+        counts.write_table(out, &TableOptions { min_count, parts, threads })?;
+    }
+    if let Some(seqs) = &seqs {
+        counts.write_profiles(seqs, out, &ProfileOptions { parts, threads })?;
+    }
+    let t3 = Instant::now();
+    if verbose {
+        let mut e = std::io::stderr().lock();
+        let h = counts.histogram();
+        writeln!(e, "mmkt: {} distinct {k}-mers, {} instances", h.distinct(), h.instances())?;
+        writeln!(
+            e,
+            "mmkt: read {:.2}s, count {:.2}s, write {:.2}s, total {:.2}s on {threads} threads, peak memory {}",
+            (t1 - t0).as_secs_f64(),
+            (t2 - t1).as_secs_f64(),
+            (t3 - t2).as_secs_f64(),
+            (t3 - t0).as_secs_f64(),
+            peak_memory()
+        )?;
+    }
+    Ok(())
+}

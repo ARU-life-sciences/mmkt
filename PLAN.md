@@ -1,0 +1,273 @@
+# mmkt: my minimal k-mer toolkit
+
+A Rust k-mer counter and toolkit that gives the same results as FastK
+(Gene Myers, https://github.com/thegenemyers/FASTK) and its companion tools
+(Histex, Tabex, Profex, Logex, Fastmerge), faster, with a library API that
+humans and agents can use directly. First customer: `ploidyspec`.
+
+## What "the same output" means
+
+The user's rule (2026-12-02): file formats and codecs may differ from FastK;
+the results must be the same.
+
+| Output | Contract |
+|---|---|
+| Histogram | Identical counts. Written in FastK's `.hist` format, byte for byte (it is 262 KB, simple, and read by GeneScope.FK, MerquryFK, Histex). |
+| Table | The same set of canonical k-mers with the same counts (clipped at 32,767), in the same lexicographic order (a<c<g<t), with the same `-t` cutoff. |
+| Profiles | The same count sequence for every input sequence (0 for k-mers with a non-acgt base; empty for sequences shorter than k). |
+| Text tools | The `hist`/`table`/`profile`/`logic` commands print exactly what Histex/Tabex/Profex/Logex print (their `-A`, `-z` and default modes), so scripts that parse them keep working. |
+
+Formats: mmkt reads FastK `.hist`/`.ktab`/`.prof` and writes two formats:
+- `fastk`: FastK's on-disk layout, readable by every FastK tool. Used by the
+  `mmkt compat` (below) and for validation, since FastK's own Tabex/Profex/Logex
+  then read our files. With `-T1` it is byte-identical to FastK's.
+- `native` (later): one file per table/profile set instead of 1+T / 1+2T
+  hidden files (the team's Lustre file-count quota is ~99% full), compact
+  sorted-k-mer coding, a prefix index for O(1) bucket lookup.
+
+FastK semantics to keep (from its source):
+- Canonical k-mer = lexicographic min of the k-mer and its reverse complement.
+- Only a/c/g/t (either case) are bases; any k-mer touching anything else is
+  skipped (and is 0 in a profile).
+- Counts clip at 32,767. Histogram: entries 1..32767, entry 32767 = k-mers
+  occurring >= 32767 times; header holds I(1) = U(1) and I(32767) = all
+  instances of those clipped k-mers (true total, not clipped).
+- `-t[N]`: table of k-mers with count >= N (stub records N). `-p` profiles,
+  `-p:TABLE` relative profiles (then no histogram and no table).
+- `-c` homopolymer compression, `-bc N` skip the first N bases of each read.
+- `.ktab` index width: 3 bytes if > 0x4000000 k-mers and k >= 12, 2 if
+  >= 0x40000 and k >= 8, else 1. Parts split only at first-byte boundaries.
+- Profile codec: first count absolute (1 or 2 bytes), then first differences
+  (1-byte runs of up to 63 zero diffs, 1-byte diffs for d in 1..31 and
+  -30..-1, else 2-byte 15-bit two's complement), exactly as merge.c writes.
+
+## How ploidyspec uses FastK today
+
+- `FastK -k{15,23} -t1 -T{ceil(len/400Mb)} -N prefix -P dir chrom.fa`
+  (one table per chromosome; T is almost always 1).
+- `FastK -k15 -T1 -p:table -N root -P tmp window.fa` then `Profex -z root 1`
+  (relative profile, binned along the sequence).
+- `Histex -A prefix` (sum of column 2 = distinct k-mers).
+- `Logex -H 'n=A &. B' ... tabA tabB ...` (pairwise shared k-mers, hist only).
+- `Tabex -A -t{min} prefix` (marker k-mers at k=13).
+- Many small per-window runs: process start-up and FastK's temp files on
+  Lustre (`-P`) are a big part of the cost there.
+
+## Where FastK spends time, and how mmkt avoids it
+
+FastK is built for 50x read sets bigger than memory: it splits reads into
+minimizer super-mers, writes NPARTS x T temp files, sorts super-mers, then a
+"weighted k-mer" sort, then merges parts into the table and stitches profile
+fragments from more temp files. For an assembly (each k-mer ~once) or anything
+that fits in memory, all that disk traffic is overhead.
+
+mmkt engine 1 (in memory, built first; covers ploidyspec entirely):
+1. Read sequences with the `mmft` parser (mmap'd plain FASTA, threaded gzip).
+2. Cut long sequences into chunks (overlap k-1) so every thread has work.
+3. Pass 1: each chunk rolls canonical 2-bit k-mers and counts them per bucket
+   (bucket = top B bits of the canonical k-mer, B ~ 8-16 chosen from size).
+4. Prefix-sum chunk x bucket counts; pass 2 scatters k-mers straight into one
+   array (8 B/k-mer, no reallocation, deterministic).
+5. Each bucket (in parallel): LSD radix sort on the remaining 2k-B bits, count
+   runs -> histogram, (k-mer, count) runs. Buckets are already in global order,
+   so the table streams out with no merge.
+6. Profiles: per-position counts by lookup into the bucketed table (prefix
+   index + short search), or by carrying positions through the sort.
+
+mmkt engine 2 (external memory, for read sets bigger than RAM): minimizer
+super-mers binned to one temp file (not thousands), per-bin expand/sort/count,
+k-way merge of bins for the table. Built after engine 1 is fast and exact.
+
+Word sizes: u64 k-mers for k <= 32 first (ploidyspec uses 11-23), then u128
+for k <= 64 (FastK's default k=40), behind one generic `Kmer` word trait.
+
+## Library API
+
+Settled 2026-12-02 (API tidy; the crate docs' "Conventions" section is the
+reference):
+
+```rust
+use mmkt::{Counter, Table, TableOptions, ProfileOptions};
+
+let counts = Counter::new(23)?.threads(8).count_file("chr1.fa")?;
+counts.write_hist("out/chr1")?;
+counts.write_table("out/chr1", &TableOptions { min_count: 2, ..Default::default() })?;
+let t = Table::open("out/chr1")?.with_name("chr1");   // name for headers
+t.write_profiles(&seqs, "out/asm", &ProfileOptions::default())?;
+mmkt::shared::shared(&[t.clone(), u], &SharedOptions::default())?;
+```
+
+- Options are structs with `Default`; every parallel call's options have
+  `threads` (0 = `default_threads()`), run on a pool of their own (only
+  `Table::instances` uses rayon's current pool).
+- Several tables = `&[Table]` (Table is an `Arc`, cheap to clone, named
+  after its file unless `with_name`). Enrich normalisers are
+  `EnrichOptions::norms` (empty/0 = the table's sum of counts).
+- Counts `u16`; histogram frequencies `u32` (Logex `-h1:100000` writes
+  hist files with high > 32767); indices and lengths `usize`; totals `u64`.
+- Ranges: `RangeInclusive<u32>` for histogram ranges, `RangeBounds<usize>`
+  for table slices, 0-based read indices for `print_profiles`. FastK's
+  address syntax (Tabex/Profex) is parsed by the CLI only.
+- No stderr or panics in the library on bad input: `Option` for
+  `Table::entry` / `Profiles::encoded`, errors for out-of-range reads.
+- `KmerCounts` is sealed (Counts, Table); the `fastk` layout module is
+  private; `radix` is `#[doc(hidden)]` for examples/sortbench.rs.
+- Table lists, `--norm` and `--pairs` files are CLI formats
+  (src/bin/mmkt/lists.rs), not library API.
+
+Principles: options structs, one error type with context (what file,
+what is wrong), every public item documented with a runnable example,
+outputs as plain iterators/structs (no globals), CLI is a thin layer.
+
+## CLI
+
+User's rule (2026-12-02): no FastK program names; every command is a
+subcommand of `mmkt`, with a FastK mapping in `mmkt --help`, README.md and
+the crate docs, and every help says what the command's example inputs are.
+- `mmkt count` (FastK), `mmkt hist` (Histex), `mmkt table` (Tabex),
+  `mmkt profile` (FastK -p:TABLE), `mmkt prof` (Profex), `mmkt combine`
+  (Logex), `mmkt merge` (Fastmerge). Library: `print_hist`, `print_table`,
+  `print_profiles`, `mmkt::combine` (no histex/tabex/profex/logex names).
+- `mmkt enrich pair|matrix`: log2 ratios of normalised
+  counts between tables, E = log2((a+α)/N_A) - log2((b+α)/N_B), over the
+  union of the tables (absent = 0), streamed; filters on the larger count
+  (`--min-max`), `a+b` and |E|; matrix mode over groups of homeologs for
+  subgenome separation (src/enrich.rs; validated on Scalesia, below).
+- `mmkt windows SEQS TABLE...` (-w, -s, --max-count, --sum): per window
+  of each sequence, k-mer positions found in each table, from bulk profiles
+  never written to disk. Replaces `FastK -p:TABLE` + `Profex -z` + binning
+  (ploidyspec windowed.py profile_bins / window_counts), all tables at once.
+- `mmkt shared TABLE...` (--max-count, --matrix shared|jaccard|containment|mash):
+  distinct k-mers per table and shared by every pair, one streaming k-way
+  merge. Replaces a Logex `A &. B` + Histex sum per pair (ploidyspec
+  common.py run_logex_batch, whole_matrix.py).
+- `mmkt compat count|hist|table|prof|combine|merge ARGS`: a FastK command
+  line unchanged (FastK's argument syntax, defaults, outputs and message
+  texts, prefixed `mmkt:`); `mmkt compat CMD --help` maps each FastK option
+  to the native one. ploidyspec would switch by replacing program names.
+  bench/bin holds FastK-named wrapper scripts around it, for the side-by-side
+  compare scripts only (not installed).
+- Native optional values need '=' (`-t=3`, `--hist=1:1000`) so they never
+  swallow the next argument; `count -t3` is rewritten to `-t=3`.
+
+## Phases
+
+0. Reference: FastK built from source (ref/FASTK), bench data
+   (ddMalSylv1 chr1 47 Mb, 5 Mb slice, whole 604 Mb genome), a compare
+   script that diffs Histex/Tabex/Profex/Logex text output of FastK vs mmkt.
+1. Core: k-mer coding, `.hist` read/write + Histex output, FastK `.ktab`
+   read/write + Tabex output, in-memory counter (k <= 32), `count`/`hist`/
+   `table` commands. Exact on test edge cases (N runs, lower case, IUPAC,
+   reads < k, palindromes at even k, counts >= 32767, k = 5..32).
+2. Speed: profile and tune engine 1 (bucket bits, write-combining scatter,
+   radix digit width, u32 suffix words when 2k-B <= 32, I/O); beat FastK at
+   -T1 and at full threads, at least 2x.
+3. Profiles (`-p`, `-p:table`) + `profile` command; FastK-layout `.prof`.
+4. Logex (expression parser and multi-table merge) + `merge`.
+5. Shim binaries; switch ploidyspec over and check its outputs are unchanged.
+6. u128 words (k <= 64); native formats; engine 2 for read sets; `-c`, `-bc`;
+   BAM/CRAM input; Python bindings if ploidyspec wants in-process counting.
+
+## Status
+
+See bottom of this file and `~/hub/projects/mmkt.md`.
+
+- 2026-12-02: scoped; FastK source read (count/merge/table/libfastk/ex tools).
+- 2026-12-02: phases 1-4 done except Fastmerge. Counting, .hist, .ktab,
+  profiles (-p, -p:TABLE) and Logex (tables and histograms, all modulators,
+  filters, `#`, error texts) match FastK byte for byte on bench/compare*.sh.
+  LSF node (EPYC 7713), chr1 47 Mb, k=23, wall s FastK -> mmkt:
+  count -t1 T1 6.4 -> 2.5, T4 3.5 -> 1.3; self -p T1 7.0 -> 4.8, T4 4.0 -> 1.9;
+  -p:TABLE T1 9.2 -> 3.1, T4 4.9 -> 1.2. Whole genome (604 Mb) count:
+  T1 82-86 -> 41-44, T4 50-51 -> 17.5 (but 6.7 GB vs 3.9-4.4 GB RSS).
+
+- 2026-12-02 (later): memory and speed pass, Fastmerge, enrich.
+  - Counter: u32 suffix words for k <= 23, one in-place round when it fits,
+    input freed after the scatter, `--mem`/`-M` budget (rounds). Profiles:
+    bucketed queries answered in place, branch-free probe, sequential replay.
+    Streaming table readers release pages (merge/Logex RSS ~20 MB).
+  - LSF node (EPYC 7713, busy), k=23, wall s FastK -> mmkt, results identical:
+    chr1 count T1 6.99 -> 2.08, T4 3.83 -> 0.88, T16 2.25 -> 0.53;
+    -p:TABLE T1 10.97 -> 3.19, T4 5.23 -> 1.57, T16 3.50 -> 0.67
+    (RSS 734 -> 389 MB); self -p T1 7.51 -> 4.74, T16 2.95 -> 0.96 (733 -> 622 MB);
+    genome (604 Mb) T1 83.6 -> 35.3, T4 39.1 -> 11.9, T16 26.7 -> 5.4,
+    RSS 3.9-4.45 GB -> 3.77-3.92 GB. `-M2` gives the same histogram but
+    no saving on an assembly (338M distinct k-mers: the output dominates).
+  - Scaling: mmkt keeps gaining to 8-16 threads (count 3.9x at T16,
+    -p:TABLE 5.0x at T8); FastK flattens after 4. The table write is
+    Lustre-bound (~0.7-1 GB/s), the floor at high thread counts.
+  - Merge chr1 + chr2 tables (63M k-mers): T1 5.2-5.5 -> 2.8-3.1 s,
+    T4 2.2-3.3 -> 1.4-1.6 s, RSS 18-24 MB.
+  - Fastmerge: identical to FastK's with >= 4 sources (stub, parts, hist;
+    -T, -#, -S; bench/compare_merge.sh); FastK is wrong with 2-3 sources
+    (FK-34) and drops k-mers below the largest table's first prefix (FK-33).
+  - enrich: tests/enrich.rs checks a hand-computed case and a naive HashMap
+    reference (k 7-32, pair and matrix, filters, trio groups, antisymmetry).
+    bench/validate/scalesia.sh: GCA_947069175.1 k=13, pairs chr12-chr19,
+    chr20-chr1, chr11-chr5; clustering splits {chr11,chr12,chr20} from
+    {chr1,chr19,chr5} (75,468 k-mers, 10,907 absent somewhere; the
+    tutorial's filter keeps 551); union of 29.9M k-mers in 1.8 s, 43 MB.
+
+- 2026-12-02 (evening): `windows`, `shared`; fuzzing.
+  - bench/validate/windows_shared.sh, 8 chromosomes, k=21, -T4, warm cache:
+    `shared` equals Logex &. + Histex on all 28 pairs (4.8 s vs 6.3 s with
+    one Logex call). bench/validate/shared_many.sh, 24 sequences: all 276
+    pairs equal ploidyspec's batched Logex, which takes 50 Logex calls, 94.9 s
+    at -T4 each; mmkt shared 15.2 s, 136 MB. `windows` equals FastK -p:TABLE + Profex -z + the awk bins on every
+    window (100k/50k and 10k/3k, with and without a cap of 3): 1.6-2.0 s
+    and 0.36 GB for two tables vs ~10-17 s and 0.73 GB per table.
+  - Fuzz/stress agent (notes/fuzz_report.md; harness in bench/fuzz,
+    examples/fuzz_parsers.rs): ~50k differential cases vs FastK, 14k vs a
+    naive model, 32k Logex grammar cases, 58k CLI runs, 4M parser cases.
+    mmkt bugs found and fixed: non-base bytes inside FASTA lines were skipped
+    (S1, wrong k-mers), Tabex reversed/negative ranges (T1), Tabex -C with an
+    address (T2), Logex/merge output = input destroyed the input (X1), a
+    decreasing .ktab index crashed lookups (K1), overflow/assert panics on
+    corrupt files and API ranges (O1, A1), unbounded -T (H1), Logex -hL:H
+    with a huge H allocated per worker (H2), a space between Logex filters
+    (L1), FastK's option error texts (E1-E4). Eight FastK bugs (FK-35..42).
+
+## Deliberate differences from FastK
+
+From the review in notes/fastk_review.md (FK-nn / M-n there); results are
+otherwise identical. Regression tests: tests/regress.rs.
+
+- Inputs FastK gets wrong are read correctly: no final newline (FK-04),
+  CRLF (FK-10), `+name` FASTQ split by threads (FK-03), gz file counts that
+  hang FastK (FK-05), type by content not suffix (FK-11). Mixed input
+  types are allowed, and inputs are never deleted (FK-01). Inputs with no
+  k-mer give valid empty outputs instead of a segfault (FK-06).
+  Multi-line FASTQ is an error, not misparsed (FK-15).
+- No temp files (FK-02); a failed run never deletes earlier outputs (FK-07).
+- Outputs are written so a stub on disk means a complete output: the old
+  stub is removed first, parts written, the stub written last via rename
+  (M-6); .hist is written via rename too.
+- Logex never reads stdin and overwrites outputs (FK-08); a missing
+  output directory is an error before any work (FK-09).
+- `Tabex -A` / `mmkt table --ascii` on an empty range prints nothing to
+  stdout (the "Nothing found" message goes to stderr) (FK-16).
+- .hist files are length-checked on open (FK-18); `mmkt compat` errors keep FastK's
+  first words and add the cause (M-2).
+- Shim naming: reading stdin needs -N (M-1); -N with no file name or ending
+  in .hist/.ktab/.prof is refused, as Fastmerge does (FK-22). `-p:TABLE`
+  without -k takes k from the table (M-5).
+- Native CLI: `-k` required (M-4); `--out x.ktab` drops the extension; one
+  part file by default (file quota), `mmkt compat count` keeps one per thread;
+  `-v` reports peak memory.
+- Fastmerge (`mmkt merge`): every table starts at entry 0 (FK-33); sources
+  are merged correctly whatever their number (FK-34); a summed count of
+  exactly 32767 is clipped with `>=` as the counter does (FK-24); every
+  part file is written even when a thread has fewer k-mers than parts; the
+  sources' .hist files must all exist or all be missing (then the clipped
+  instance count is low, with FastK's warning).
+- Tables whose parts split a prefix (Fastmerge `-#`) are read correctly.
+- Damaged inputs are refused with the reason rather than read: a .ktab
+  whose index decreases (FastK lists garbage), parts of the wrong size.
+- A Logex or merge output that is one of the input tables (same file) is
+  refused (FastK asks, then destroys the input); `-T` above 4096 is refused.
+- Logex keeps histogram bins only up to count 32768 per worker (counts stop
+  at 32767), so a huge `-hL:H` needs one histogram's memory; when even that
+  fails it says FastK's "Out of memory (Allocating histogram)".
+- Still to do from the review: a memory preflight (M-7), case-sensitive
+  `-c` and FastK's BAM flag rules when those land (FK-27, FK-28),
+  magic/version/checksum in native formats.

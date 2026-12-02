@@ -1,0 +1,8 @@
+/target
+/bench/data
+/bench/out
+/bench/tmp
+/ref
+/logs
+bench/fuzz/snap/
+bench/fuzz/dsnap/

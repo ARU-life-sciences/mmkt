@@ -1,0 +1,506 @@
+//! The long help texts of `mmkt` and its commands (kept here so the
+//! argument definitions in main.rs stay readable). Lines stay under 96
+//! characters so clap does not rewrap the tables.
+
+pub const ABOUT: &str = "My minimal k-mer toolkit: k-mer counting, tables, histograms and profiles. \
+Based on FastK and compatible with it (same files, same results), faster.";
+
+pub const LONG_ABOUT: &str = "\
+mmkt (my minimal k-mer toolkit) counts the k-mers of sequence files and works with the results:
+histograms, tables of k-mers and their counts, per-position count profiles, set operations on
+tables, merges, and comparisons between tables.
+
+mmkt is based on FastK (https://github.com/thegenemyers/FASTK) and compatible with it:
+  - the same input gives the same histogram, table and profiles as FastK, byte for byte;
+  - its files are in FastK's layouts (.hist, .ktab, .prof and their hidden part files), so
+    FastK's tools (Histex, Tabex, Profex, Logex, GeneScope.FK, MerquryFK, ...) read mmkt's files
+    and mmkt reads FastK's;
+  - 'mmkt hist', 'mmkt table' and 'mmkt prof' print exactly what Histex, Tabex and Profex print;
+  - 'mmkt compat' runs FastK command lines unchanged.
+It is faster: counting a 604 Mb genome at k=23 took 35 s on 1 thread and 5.4 s on 16 threads
+(FastK: 84 s and 27 s); profiling a chromosome against a table took 3.2 s (FastK: 11 s).
+Not supported yet: BAM/CRAM/SAM and Dazzler (.db/.dam) inputs, FastK's -c (homopolymer
+compression) and -bc (bar codes), and the -1 (1-code) output of Histex, Tabex and Profex.
+
+K-mers, as in FastK: only a, c, g and t (either case) are bases, and a k-mer that touches any
+other character is skipped; a k-mer and its reverse complement are one k-mer, written in the
+lexicographically smaller (canonical) form; counts stop at 32767; k is 5 to 32.
+
+Files are named by a prefix: PREFIX.hist, PREFIX.ktab, PREFIX.prof, each with hidden part files
+(.PREFIX.ktab.1, ...) next to it. Commands that read them take PREFIX or the stub's name.
+Threads (-T): by default $LSB_DJOB_NUMPROC inside an LSF job, else all cores.";
+
+pub const AFTER_LONG: &str = "\
+FastK programs and the mmkt commands that do their work:
+  FastK            mmkt count      count k-mers: .hist, and .ktab (-t) and .prof (-p) if asked
+  FastK -p:TABLE   mmkt profile    profiles of sequences against a table
+  Histex           mmkt hist       print a histogram
+  Tabex            mmkt table      print a table
+  Profex           mmkt prof       print profiles
+  Logex            mmkt combine    set operations on tables
+  Fastmerge        mmkt merge      merge the tables of separate runs
+                   mmkt shared     k-mers shared by every pair of tables (Jaccard, Mash)
+                   mmkt windows    k-mers of each sequence window found in tables
+                   mmkt enrich     k-mers enriched in one table over another
+The mmkt commands have their own options: see 'mmkt <command> --help'. To run a FastK command
+line as it is, put 'mmkt compat <command>' in place of the FastK program:
+  FastK -k21 -t1 -T8 reads.fq.gz   ->  mmkt compat count -k21 -t1 -T8 reads.fq.gz
+  Logex 'both=A&.B' a b            ->  mmkt compat combine 'both=A&.B' a b
+
+A typical session. The inputs are a sample's sequencing reads, reads.fq.gz (FASTQ, gzipped),
+and an assembly of the same sample, asm.fa (FASTA); everything else is made along the way:
+  mmkt count -k 21 -t -T 8 reads.fq.gz      # the reads' k-mers: reads.hist, reads.ktab
+  mmkt hist reads                           # the histogram report, as Histex prints it
+  mmkt hist -G reads > reads.histo          # input for GeneScope.FK / GenomeScope
+  mmkt count -k 21 -t -T 8 asm.fa           # the assembly's k-mers: asm.hist, asm.ktab
+  mmkt combine 'missing=A[5-]-B' reads asm  # read k-mers seen 5+ times but not in the
+                                            # assembly (A = reads, B = asm): missing.ktab
+  mmkt table -A missing | head              # kmer<TAB>count
+  mmkt shared reads asm                     # distinct and shared k-mers, Jaccard, Mash";
+
+pub const COUNT: &str = "\
+Counts the k-mers of the input files, together, and writes in FastK's layout:
+  PREFIX.hist        the histogram: how many distinct k-mers were seen 1, 2, ... times
+  PREFIX.ktab        with --table: every k-mer (seen at least N times) and its count, in
+                     k-mer order, in the hidden part files .PREFIX.ktab.1, ...
+  PREFIX.prof        with --profile: each input sequence's profile, the count of the k-mer at
+                     each of its positions, in .PREFIX.pidx.1, .PREFIX.prof.1, ...
+PREFIX is --out, or else the first input's path without its extension (reads.fq.gz -> reads).
+
+Inputs are FASTA, FASTQ or GenBank/EMBL files, plain or gzip/BGZF/zstd compressed (known from
+the content, not the name). Several files are counted as one data set; '-' reads stdin.
+
+As FastK: the same input gives the same .hist, .ktab and .prof files as 'FastK -k -t -p' (the
+part files too when --parts is FastK's -T). Data with more k-mers than fit in --mem are counted
+in rounds, each reading the input again, as FastK -M. Print the results with 'mmkt hist',
+'mmkt table' and 'mmkt prof'.
+
+FastK command line: mmkt compat count [-k<int(40)>] [-t[<int(1)>]] [-p[:<table>]] [-v]
+                                      [-N<path>] [-M<int>] [-T<int(4)>] <source> ...";
+
+pub const COUNT_AFTER: &str = "\
+Inputs in these examples:
+  reads.fq.gz          a sample's sequencing reads (FASTQ, gzipped)
+  R1.fq.gz, R2.fq.gz   the two files of a paired-end run, counted together as one data set
+  reads.fa             sequences in FASTA (reads, or contigs)
+  lane*.fq.gz          one sample's reads spread over several files, piped in on stdin
+  kmers/               an existing directory for the outputs
+
+Examples:
+  mmkt count -k 21 reads.fq.gz                     # reads.hist only (for GenomeScope)
+  mmkt count -k 31 -t -T 16 -o kmers/s1 R1.fq.gz R2.fq.gz
+                                                   # kmers/s1.hist and kmers/s1.ktab
+  mmkt count -k 21 -t=3 reads.fq.gz                # table of the k-mers seen 3+ times
+  mmkt count -k 21 -t -p reads.fa                  # also each sequence's profile: reads.prof
+  zcat lane*.fq.gz | mmkt count -k 21 -t -o all -  # from stdin: all.hist, all.ktab";
+
+pub const PROFILE: &str = "\
+For every sequence of the inputs and every k-mer position in it, the count in TABLE of the
+k-mer starting there: 0 where the k-mer touches a non-acgt base or is not in the table (a table
+made with a cutoff, 'count -t=N', has no k-mers seen fewer than N times). Written in FastK's
+layout, as PREFIX.prof with the hidden part files .PREFIX.pidx.1, .PREFIX.prof.1, ...
+PREFIX is --out, or else the first input's path without its extension. k is the table's.
+
+As 'FastK -p:TABLE': the same profiles, which FastK's Profex reads. Print them with 'mmkt prof'.
+To sum the counts over windows of the sequences without writing profiles, use 'mmkt windows'.
+
+FastK command line: mmkt compat count -p:<table> [-N<path>] [-T<int(4)>] <source> ...";
+
+pub const PROFILE_AFTER: &str = "\
+Inputs in these examples:
+  reads     the table of a sample's read k-mers, made by 'mmkt count -k 21 -t reads.fq.gz'
+            (reads.ktab)
+  asm.fa    an assembly of the same sample (FASTA)
+  hap1.fa   one haplotype's assembly of a diploid (FASTA)
+  hap2      the table of the other haplotype's k-mers, made by 'mmkt count -k 21 -t hap2.fa'
+
+Examples:
+  mmkt profile -t reads -o asm_vs_reads asm.fa  # read counts along every assembly sequence
+  mmkt prof -z asm_vs_reads 1                   # sequence 1, as runs of equal counts
+  mmkt profile -t hap2 -o h1_in_h2 hap1.fa      # where hap1's k-mers are found in hap2";
+
+pub const HIST: &str = "\
+Prints a histogram (PREFIX.hist, made by count, combine --hist, merge or FastK) exactly as
+FastK's Histex does.
+
+  default        a header, then 'Freq: Count Cum. %' rows from high to low frequency over the
+                 range (default 1:100); the end rows hold everything beyond them ('>=', '<=')
+  --ascii        'freq<TAB>count' lines, the end rows summed in the same way, zeros left out
+  --genescope    the form GeneScope.FK reads; the range becomes [1, max(HIGH, 1000)]
+  --instances    count k-mer instances (count x k-mers) instead of distinct k-mers
+
+FastK command line: mmkt compat hist [-AGk] [-h[<int(1)>:]<int(100)>] <source>[.hist]";
+
+pub const HIST_AFTER: &str = "\
+Inputs in these examples:
+  reads     the histogram reads.hist, made by 'mmkt count -k 21 reads.fq.gz' from a sample's
+            reads
+
+Examples:
+  mmkt hist reads                      # report of counts 1-100
+  mmkt hist -A -r 1:10000 reads        # freq<TAB>count for counts 1-10000
+  mmkt hist -G reads > reads.histo     # for GeneScope.FK
+  mmkt hist -i -r 5:50 reads           # k-mer instances, counts 5-50
+
+Output of 'mmkt hist -A -r 2:4' on a histogram with 9 k-mers seen once, 2 seen twice, 2 seen
+3 times, 5 seen 4 times and 1 seen 8 times (counts below 2 are added to 2, above 4 to 4):
+  2	11
+  3	2
+  4	6";
+
+pub const TABLE: &str = "\
+Prints a k-mer table (PREFIX.ktab, made by count --table, combine, merge or FastK) exactly as
+FastK's Tabex does.
+
+  default        a header, then 'index: kmer = count' lines (indices from 0)
+  --ascii        'kmer<TAB>count' lines only
+  --check        check that the k-mers are in order: prints 'Table is OK' or the faults
+  --min-count N  only k-mers with count N or more
+
+ADDRESS picks part of the table: an index (5), a k-mer prefix (acg: every k-mer starting with
+it), or a range FROM-TO of either (3-10, acg-act, 0-acc), both ends included.
+
+FastK command line: mmkt compat table [-AC] [-t<int>] <source>[.ktab] [<address>[-<address>]]";
+
+pub const TABLE_AFTER: &str = "\
+Inputs in these examples:
+  reads     the table reads.ktab, made by 'mmkt count -k 21 -t reads.fq.gz' from a sample's
+            reads
+
+Examples:
+  mmkt table reads | head              # header and the first k-mers
+  mmkt table -A -t 1000 reads          # k-mers seen 1000+ times (repeats), kmer<TAB>count
+  mmkt table -A reads acgt             # every k-mer starting acgt
+  mmkt table reads 100-199             # entries 100 to 199
+  mmkt table --check reads             # Table is OK";
+
+pub const PROF: &str = "\
+Prints profiles (PREFIX.prof, made by count --profile, profile or FastK) exactly as FastK's
+Profex does. A profile gives, for each k-mer position of a sequence (from 0), the count of the
+k-mer starting there.
+
+READS picks sequences, numbered from 1 in input order: 5, 5-10 or 5-# (to the last); several
+may be given; default all.
+
+  default        per sequence 'Read N:', then 'position: count' lines
+  --ascii        per sequence 'Read<TAB>N', then one count per line
+  --runs         runs of equal non-zero counts, 'FIRST - LAST (count)'; with --ascii
+                 'FIRST<TAB>LAST<TAB>count'; positions with count 0 are left out
+
+FastK command line: mmkt compat prof [-Az] <source>[.prof] <read>[-(<read>|#)] ...";
+
+pub const PROF_AFTER: &str = "\
+Inputs in these examples:
+  reads          profiles reads.prof, made by 'mmkt count -k 21 -t -p reads.fa': each read's
+                 k-mer counts in all the reads
+  asm_vs_reads   profiles asm_vs_reads.prof, made by 'mmkt profile -t reads -o asm_vs_reads
+                 asm.fa': the read counts along each sequence of an assembly
+
+Examples:
+  mmkt prof reads 1                    # the first read, every position
+  mmkt prof -z asm_vs_reads 1-#        # every assembly sequence as runs
+  mmkt prof -A -z asm_vs_reads 3       # sequence 3 as FIRST<TAB>LAST<TAB>count runs";
+
+pub const COMBINE: &str = "\
+Evaluates expressions over up to 10 k-mer tables of one k and writes each result as a table,
+NAME.ktab (with --hist also NAME.hist), as FastK's Logex. The tables are read in k-mer order and
+merged, never loaded whole, and all assignments are made in one pass.
+
+Arguments: one or more assignments NAME=EXPR, then the tables. In expressions the tables are
+the letters A, B, C, ... J (either case), in the order given; every table must be used. NAME
+may include a directory (which must exist); an output that is one of the inputs is refused.
+
+Operators, binding tightest first:
+  A & B     in both               A ^ B     in exactly one (keeps that count)
+  A - B     in A, not in B        A | B     in either
+  ( )       grouping
+After & and | a modulator says how the counts of a k-mer on both sides combine (required):
+  +  sum         -  left minus right (a result of 0 drops the k-mer)
+  <  smaller     >  larger          *  average, rounded down       .  the left count
+  e.g. 'A&.B' keeps A's counts of the k-mers in both; 'A|+B' sums the counts of both tables.
+Filters on any operand:
+  A[5-10,20-]   counts in the ranges (here 5 to 10, or 20 and up; [-3] is up to 3)
+  A{40-60}      k-mers with 40 to 60% GC
+  #X            every k-mer of X with count 1 ('#(A&B)': a bare & or | is allowed inside #)
+
+FastK command line: mmkt compat combine [-T<int(4)>] [-[hH][<int(1)>:]<int(32767)>]
+                                        <name=expr> ... <source>[.ktab] ...";
+
+pub const COMBINE_AFTER: &str = "\
+Inputs in these examples (all tables of one k, made by 'mmkt count -k 21 -t ...'):
+  hap1, hap2           the k-mers of the two haplotype assemblies of a diploid (hap1.fa, hap2.fa)
+  lane1, lane2, lane3  the k-mers of one sample's reads from three sequencing lanes
+  reads, asm           the k-mers of a sample's reads and of its assembly
+The letters follow the order of the tables: in 'both=A&.B' hap1 hap2, A is hap1 and B is hap2.
+
+Examples:
+  mmkt combine 'both=A&.B' hap1 hap2               # k-mers in both, with hap1's counts
+  mmkt combine 'only1=A-B' 'only2=B-A' hap1 hap2   # each haplotype's own k-mers, one pass
+  mmkt combine 'all=A|+B|+C' lane1 lane2 lane3     # union, counts summed
+  mmkt combine 'missing=A[5-]-B' reads asm         # solid read k-mers not in the assembly
+  mmkt combine --hist-only 'x=A&.B' reads asm      # x.hist only: read counts of asm k-mers
+  mmkt combine --hist=1:1000 'gc=A{60-}' reads     # GC-rich k-mers, table and histogram";
+
+pub const MERGE: &str = "\
+Merges the k-mer tables of separate runs over parts of one data set (e.g. one 'mmkt count' per
+lane) into the table and histogram that counting all the data at once gives: each k-mer's counts
+are summed, and clipped at 32767. As FastK's Fastmerge; the inputs are read in k-mer order,
+never loaded whole.
+
+Writes OUT.ktab (with THREADS x PARTS hidden part files) and OUT.hist. The histogram uses each
+input's .hist for the instances of k-mers clipped at 32767; without them that number is low
+(a warning says so). The tables must have one k, and should be made without a count cutoff:
+k-mers left out of an input are missing from the sums.
+
+FastK command line: mmkt compat merge [-ht] [-T<int(4)>] [-#<int(1)>] [-S<N>of<D>]
+                                      <target> <source>[.hist|.ktab] ...";
+
+pub const MERGE_AFTER: &str = "\
+Inputs in these examples:
+  lane1.fq.gz, lane2.fq.gz   one sample's reads from two sequencing lanes, counted separately
+                             into the tables lane1 and lane2 by the first two commands
+
+Examples:
+  mmkt count -k 21 -t -o lane1 lane1.fq.gz
+  mmkt count -k 21 -t -o lane2 lane2.fq.gz
+  mmkt merge -o all lane1 lane2        # all.ktab, all.hist: as counting both lanes at once
+  mmkt merge -o all --hist-only lane*.ktab";
+
+pub const SHARED: &str = "\
+Counts the distinct k-mers of each table and the k-mers shared by every pair of tables, in one
+pass over all of them (merged in k-mer order, never loaded whole). For N tables this does the
+work of N(N-1)/2 runs of 'Logex A&.B' and 'Histex'.
+
+Output (TSV, to --out or stdout), a header and one line per pair:
+  a  b  kmers_a  kmers_b  shared  jaccard  mash
+  jaccard  shared / (kmers_a + kmers_b - shared)
+  mash     -ln(2J / (1 + J)) / k, the Mash distance of the Jaccard index J (1 if none shared)
+With --matrix, a square matrix of one value, the table names heading the rows and columns:
+  shared       k-mers in both (on the diagonal: the table's k-mers)
+  jaccard      as above (diagonal 1)
+  containment  share of the row table's k-mers found in the column table
+  mash         as above (diagonal 0)
+The number of distinct k-mers in all the tables goes to stderr.
+
+A k-mer counts for a table only if its count there is in [--min-count, --max-count], e.g.
+--min-count 2 to leave out k-mers seen once (mostly errors, in reads) or --max-count 1 for
+single-copy k-mers. Tables are named after their files (without .ktab) or in --tables.";
+
+pub const SHARED_AFTER: &str = "\
+Inputs in these examples (all tables of one k, made by 'mmkt count -k 21 -t ...'):
+  hap1, hap2, asm      the k-mers of two haplotype assemblies and of a collapsed assembly
+  samples.tsv          a list of tables, one per line: NAME<TAB>PATH (e.g. 'pop1<TAB>kmers/pop1')
+  reads_a, reads_b     the k-mers of the reads of two samples
+
+Examples:
+  mmkt shared hap1 hap2 asm                       # three pairs
+  mmkt shared --tables samples.tsv --matrix mash -o mash.tsv
+  mmkt shared --min-count 3 reads_a reads_b        # leave out low-count (error) k-mers
+
+Output of 'mmkt shared a b', for two small tables a and b (k = 7):
+  a	b	kmers_a	kmers_b	shared	jaccard	mash
+  a	b	19	28	14	0.424242	0.073992";
+
+pub const WINDOWS: &str = "\
+For each window of each sequence of SEQS: how many k-mer positions have a k-mer found in each
+TABLE. All tables are done in one pass over the sequences, without profile files: per table,
+this is 'FastK -p:TABLE', 'Profex -z' and summing the runs over windows.
+
+Output (TSV, to --out or stdout), a header and one line per window:
+  #seq  start  end  kmers  TABLE ...
+  #seq        the sequence's ID
+  start, end  the window, over k-mer start positions, from 0, end not included: it holds the
+              k-mers starting at start ... end-1, which cover the bases start ... end+k-2
+  kmers       the positions in the window whose k-mer has only a, c, g, t
+  TABLE       the positions whose k-mer's count in that table is in [--min-count,
+              --max-count]; with --sum, the sum of those counts
+Columns are named after the tables' files (without .ktab), or as in --tables.
+
+A sequence of length L has L-k+1 k-mer positions. Windows start at 0, STEP, 2 STEP, ... while
+the start is below that, so the last ones are cut short by the sequence's end (--min-len drops
+them). Sequences shorter than k have no windows. Long sequences are profiled --batch bases at a
+time, so memory stays bounded whatever their length.";
+
+pub const WINDOWS_AFTER: &str = "\
+Inputs in these examples:
+  chr1.fa      one chromosome of the hap1 assembly (FASTA)
+  asm.fa       a whole assembly (FASTA)
+  hap1, hap2   the tables of the k-mers of the two haplotype assemblies of a diploid, made by
+               'mmkt count -k 21 -t hap1.fa' and 'mmkt count -k 21 -t hap2.fa'
+  tables.tsv   a list of tables, one per line: NAME<TAB>PATH (NAME heads the column)
+
+Examples:
+  mmkt windows chr1.fa hap1 hap2 -w 100k -s 50k > chr1_windows.tsv
+  mmkt windows asm.fa hap1 hap2 -w 1M --max-count 1    # single-copy k-mers only
+  mmkt windows asm.fa --tables tables.tsv -w 10k --min-len 10k
+
+Output of 'mmkt windows a.fa a b -w 10 -s 5', where a.fa holds two short sequences (r1 and r2),
+a is the table of a.fa and b the table of another sequence (k = 7), first lines:
+  #seq	start	end	kmers	a	b
+  r1	0	10	10	10	10
+  r1	5	15	10	10	10
+  r1	10	20	10	10	8";
+
+pub const ENRICH: &str = "\
+For every k-mer in the union of the tables (count 0 where absent), the log2 ratio of its
+normalised counts:
+    E = log2((a + α) / N_A) - log2((b + α) / N_B)
+a, b: its counts in tables A and B; α: --pseudocount; N_A, N_B: normalisers, by default each
+table's sum of counts (its k-mer instances), or from --norm (e.g. sequence lengths). Kept: the
+k-mers with |E| >= --min-abs-log2 (default 1, two-fold) that pass --min-max and --min-sum.
+
+Made to find the k-mers that tell apart the subgenomes of an allopolyploid: count each
+chromosome, then compare homeologous chromosomes. K-mers absent from one side are kept (they
+are the strongest markers): the floor --min-max applies to the larger count, not to each.
+Counts stop at 32767; k-mers at that count are flagged in the saturated column and counted on
+stderr, as their ratios are bounds, not values.
+
+  pair     two tables: kmer, count_A, count_B, E, saturated (., A, B or AB)
+  matrix   many tables and groups of homeologs: kmer, log2((count + α) / N) per table,
+           saturated (the tables at the cap, or .)";
+
+pub const ENRICH_AFTER: &str = "\
+Inputs in these examples:
+  chr12, chr19     tables of single chromosomes of an allopolyploid assembly, made by e.g.
+                   'mmkt count -k 21 -t chr12.fa'
+  chroms.tsv       the chromosome tables, NAME<TAB>PATH per line (e.g. 'chr12<TAB>kmers/chr12')
+  homeologs.tsv    groups of homeologous chromosomes, one group per line: NAME<TAB>NAME...
+                   (e.g. 'chr12<TAB>chr19')
+
+Examples:
+  mmkt enrich pair chr12 chr19 --min-max 100 > chr12_vs_chr19.tsv
+  mmkt enrich matrix --tables chroms.tsv --pairs homeologs.tsv --min-max 100 -o markers.tsv";
+
+pub const ENRICH_PAIR: &str = "\
+Writes, for each kept k-mer of the union of tables A and B, in k-mer order:
+  kmer  count_A  count_B  E  saturated
+E = log2((count_A + α) / N_A) - log2((count_B + α) / N_B); saturated is '.', or the tables
+(A, B, AB) where the count is at the cap of 32767. See 'mmkt enrich --help'.";
+
+pub const ENRICH_MATRIX: &str = "\
+Compares many tables at once, in one pass: --tables lists them and --pairs gives groups of
+homeologous chromosomes (two or more table names per line; every pair in a group is compared).
+A k-mer is kept if its largest count over all tables is at least --min-max, and it is enriched
+(|E| >= --min-abs-log2, and count_A + count_B >= --min-sum) in at least one compared pair, or
+in every pair with --require-all-pairs. For each kept k-mer it writes:
+  kmer  log2((count + α) / N) for each table  saturated
+so that E for any pair is the difference of two columns. saturated is '.' or the names of the
+tables where the count is at the cap, comma-separated. See 'mmkt enrich --help'.
+
+--tables:  one table per line: PATH, NAME<TAB>PATH, or NAME<TAB>PATH<TAB>NORMALISER
+--pairs:   one group per line: two or more table NAMEs, tab-separated";
+
+pub const COMPAT: &str = "\
+Runs a FastK command line with mmkt: the arguments, defaults, output files, printed output and
+messages are those of the FastK program (messages start 'mmkt:' rather than the program's
+name). Scripts written for FastK work with 'mmkt compat <command>' in place of the program.
+
+  FastK      ->  mmkt compat count     [-k<int(40)>] [-t[<int(1)>]] [-p[:<table>[.ktab]]] [-v]
+                                       [-N<path>] [-P<dir>] [-M<int(12)>] [-T<int(4)>]
+                                       <source> ...
+  Histex     ->  mmkt compat hist      [-AGk] [-h[<int(1)>:]<int(100)>] <source>[.hist]
+  Tabex      ->  mmkt compat table     [-AC] [-t<int>] <source>[.ktab] [<addr>[-<addr>]]
+  Profex     ->  mmkt compat prof      [-Az] <source>[.prof] <read>[-(<read>|#)] ...
+  Logex      ->  mmkt compat combine   [-T<int(4)>] [-[hH][<int(1)>:]<int(32767)>]
+                                       <name=expr> ... <source>[.ktab] ...
+  Fastmerge  ->  mmkt compat merge     [-ht] [-T<int(4)>] [-#<int(1)>] [-P<dir>] [-S<N>of<D>]
+                                       <target> <source>[.hist|.ktab] ...
+
+As FastK, 'compat count' writes one table and profile part per thread (-T), k defaults to 40
+(mmkt's k is at most 32, so give -k), and -P is accepted but unused (mmkt makes no temporary
+files). Not supported: -c, -bc, the -1 output, and BAM/CRAM/SAM or Dazzler inputs.
+
+Where FastK has a bug, mmkt gives the correct result instead (e.g. FastK's Fastmerge with two or
+three inputs, inputs without a final newline, Tabex -A printing 'Nothing found' to stdout);
+notes/fastk_review.md in the source lists them.";
+
+pub const COMPAT_AFTER: &str = "\
+Inputs in these examples:
+  reads.fq.gz          a sample's sequencing reads (FASTQ, gzipped); the first command writes
+                       its histogram and table, kmers/reads.hist and kmers/reads.ktab
+  kmers/hap1, /hap2    tables of the k-mers of the two haplotype assemblies of a diploid
+
+Examples:
+  mmkt compat count -k21 -t1 -T8 -Nkmers/reads reads.fq.gz
+  mmkt compat hist -h1:1000 -A kmers/reads
+  mmkt compat combine -T8 'both=A&.B' kmers/hap1 kmers/hap2";
+
+pub const COMPAT_COUNT: &str = "\
+Runs a FastK command line:
+  mmkt compat count [-k<int(40)>] [-t[<int(1)>]] [-p[:<table>[.ktab]]] [-v] [-N<path>]
+                    [-P<dir>] [-M<int(12)>] [-T<int(4)>] <source> ...
+Run it without arguments for FastK's usage message.
+
+FastK option      mmkt count option
+  -k<int>           -k <K>            (FastK's default 40 is above mmkt's limit of 32)
+  -t[<int>]         -t[=N]            (table of k-mers seen at least N times)
+  -p                -p                (profiles of the input against its own counts)
+  -p:<table>        'mmkt profile -t <table>' (k taken from the table)
+  -N<path>          -o <PREFIX>
+  -M<int>           --mem <GB>
+  -T<int>           -T <N> --parts <N> (FastK writes one part file per thread)
+  -v                -v
+  -P<dir>           (accepted, unused: mmkt makes no temporary files)
+  -c, -bc<int>      (not supported)";
+
+pub const COMPAT_HIST: &str = "\
+Runs a Histex command line:
+  mmkt compat hist [-AGk] [-h[<int(1)>:]<int(100)>] <source>[.hist]
+Run it without arguments for Histex's usage message.
+
+Histex option     mmkt hist option
+  -h[<low>:]<high>  -r [LOW:]HIGH
+  -A                -A, --ascii
+  -G                -G, --genescope
+  -k                -i, --instances
+  -1                (not supported)";
+
+pub const COMPAT_TABLE: &str = "\
+Runs a Tabex command line:
+  mmkt compat table [-AC] [-t<int>] <source>[.ktab] [<address>[-<address>]]
+Run it without arguments for Tabex's usage message.
+
+Tabex option      mmkt table option
+  -A                -A, --ascii
+  -C                -C, --check
+  -t<int>           -t, --min-count <N>
+  <address>         [ADDRESS] (the same forms)
+  -1                (not supported)";
+
+pub const COMPAT_PROF: &str = "\
+Runs a Profex command line:
+  mmkt compat prof [-Az] <source>[.prof] <read>[-(<read>|#)] ...
+Run it without arguments for Profex's usage message.
+
+Profex option     mmkt prof option
+  -A                -A, --ascii
+  -z                -z, --runs
+  <read> ...        [READS]... (the same forms)
+  -1                (not supported)";
+
+pub const COMPAT_COMBINE: &str = "\
+Runs a Logex command line:
+  mmkt compat combine [-T<int(4)>] [-[hH][<int(1)>:]<int(32767)>] <name=expr> ... <source> ...
+Run it without arguments for Logex's usage message. The expressions are as in Logex; see
+'mmkt combine --help'.
+
+Logex option      mmkt combine option
+  -T<int>           -T <N>
+  -h[<range>]       --hist[=RANGE]
+  -H[<range>]       --hist-only [--hist=RANGE]";
+
+pub const COMPAT_MERGE: &str = "\
+Runs a Fastmerge command line:
+  mmkt compat merge [-ht] [-T<int(4)>] [-#<int(1)>] [-P<dir>] [-S<N>of<D>]
+                    <target> <source>[.hist|.ktab] ...
+Run it without arguments for Fastmerge's usage message.
+
+Fastmerge option  mmkt merge option
+  <target>          -o <OUT>
+  -h -t             (the default: table and histogram)
+  -h                --hist-only
+  -t                --table-only
+  -T<int>           -T <N>
+  -#<int>           --parts <N>
+  -S<N>of<D>        --slice N/D
+  -P<dir>           (accepted, unused)";
