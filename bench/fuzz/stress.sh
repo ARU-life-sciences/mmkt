@@ -15,7 +15,8 @@
 # Prints PASS/FAIL lines and timings (max RSS from /usr/bin/time).
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-F=${FASTK_DIR:-/lustre/scratch122/tol/teams/blaxter/users/mb39/mmkt/ref/FASTK}
+root=$(cd "$here/../.." && pwd)
+F=${FASTK_DIR:-$root/ref/FASTK}
 M=${MMKT_SHIM_DIR:-$here/snap}
 G="python3 $here/gen_stress.py"
 export TMPDIR=/tmp

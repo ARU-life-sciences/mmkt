@@ -1,13 +1,14 @@
 # mmkt fuzz and stress report
 
-Tested: the copy of mmkt in `/lustre/scratch122/tol/teams/blaxter/users/mb39/mmkt-fuzz`, taken on
+Tested: a copy of mmkt made for the run (`mmkt-fuzz`), taken on
 2 Dec 2026 at 19:17 GMT (`COPIED_AT`), release build (snapshot in `bench/fuzz/snap`) and debug build
 (`bench/fuzz/dsnap`, overflow checks on). Reference: FastK, Histex, Tabex, Profex and Logex in
-`mmkt/ref/FASTK`. Every repro below is a `run.sh` that builds its own inputs in a scratch directory
+`ref/FASTK`. Every repro below is a `run.sh` that builds its own inputs in a scratch directory
 in the current directory (deleted on exit), runs both tools and prints both outputs; run it from
 any writable directory. They use
-`bench/fuzz/snap` (override with `MMKT_SHIM_DIR=dir-of-FastK/Tabex/...-symlinks`) and FastK from
-`FASTK_DIR`.
+the current build through `bench/bin` (override with `MMKT_SHIM_DIR=dir-of-FastK/Tabex/...-wrappers`;
+the bugs below are fixed there, so the mmkt side shows the fixed behaviour) and FastK from `ref/FASTK`
+(override with `FASTK_DIR`).
 
 Bugs are ordered by severity as asked (wrong result > crash/panic > hang > bad error message), with
 the practical impact weighed within each tier. FastK's own bugs found on the way are listed

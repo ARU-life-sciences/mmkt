@@ -4,7 +4,8 @@
 # index bucket: libfastk.c GoTo_Kmer_Index); the full listing is right.
 # mmkt's Tabex (on FastK's own table) prints the listing's k-mer.
 here=$(cd "$(dirname "$0")" && pwd)
-F=${FASTK_DIR:-/lustre/scratch122/tol/teams/blaxter/users/mb39/mmkt/ref/FASTK}; M=${MMKT_SHIM_DIR:-$here/../../../bench/fuzz/snap}
+root=$(cd "$here/../../../../.." && pwd)
+F=${FASTK_DIR:-$root/ref/FASTK}; M=${MMKT_SHIM_DIR:-$root/bench/bin}
 d=$(mktemp -d ./tabex.XXXX); cd $d
 $F/FastK -k14 -T1 -t -P. -Nt "$here/in.fq.gz"
 echo "full listing, entry 229749: $($F/Tabex t | sed -n '229751p')"

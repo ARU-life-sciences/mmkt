@@ -10,4 +10,4 @@ both Tabex t 3-acg
 both Tabex -A t 5-3
 both Tabex t 3--1
 both Tabex t 3--2
-D=$here/../bench/fuzz/dsnap; [ -x $D/Tabex ] && { echo "\$ (debug build) Tabex t 3--1"; $D/Tabex t 3--1 2>&1 | head -2; }
+D=$root/bench/fuzz/dsnap; [ -x $D/Tabex ] && { echo "\$ (debug build) Tabex t 3--1"; $D/Tabex t 3--1 2>&1 | head -2; }

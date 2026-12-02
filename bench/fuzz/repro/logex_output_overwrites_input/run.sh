@@ -4,7 +4,8 @@
 # them, then dies with SIGBUS (exit 135); the input table is destroyed.
 # FastK asks "Output table ./x.ktab already exists, continue?" instead.
 here=$(cd "$(dirname "$0")" && pwd)
-M=${MMKT_SHIM_DIR:-$here/../../bench/fuzz/snap}
+root=$(cd "$here/../../../.." && pwd)
+M=${MMKT_SHIM_DIR:-$root/bench/bin}
 d=$(mktemp -d ./lx.XXXX); cd $d
 python3 -c "
 import random; r=random.Random(9)

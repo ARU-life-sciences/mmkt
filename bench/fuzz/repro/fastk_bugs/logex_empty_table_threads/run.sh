@@ -3,7 +3,8 @@
 # over 20 runs some segfault and some write a different (wrong) table and
 # histogram; -T1 is stable and equals mmkt's output at any -T.
 here=$(cd "$(dirname "$0")" && pwd)
-F=${FASTK_DIR:-/lustre/scratch122/tol/teams/blaxter/users/mb39/mmkt/ref/FASTK}; M=${MMKT_SHIM_DIR:-$here/../../../bench/fuzz/snap}
+root=$(cd "$here/../../../../.." && pwd)
+F=${FASTK_DIR:-$root/ref/FASTK}; M=${MMKT_SHIM_DIR:-$root/bench/bin}
 d=$(mktemp -d ./lx.XXXX); cd $d
 python3 -c "
 import random; r=random.Random(7)

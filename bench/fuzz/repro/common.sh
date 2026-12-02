@@ -1,8 +1,9 @@
 # sourced by the repro scripts: FastK and mmkt shims, a scratch dir with a
 # small table t (k=5) made by FastK, and `both CMD ARGS...` to show each tool
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-F=${FASTK_DIR:-/lustre/scratch122/tol/teams/blaxter/users/mb39/mmkt/ref/FASTK}
-M=${MMKT_SHIM_DIR:-$here/../../bin}
+root=$(cd "$here/../../.." && pwd)
+F=${FASTK_DIR:-$root/ref/FASTK}
+M=${MMKT_SHIM_DIR:-$root/bench/bin}
 scratch=$(mktemp -d "$PWD/repro.XXXX"); trap 'rm -rf "$scratch"' EXIT; cd "$scratch"
 printf '>a\nacgtacgatcgatcgatgctagctagcatcgatcgactagcatcgatcgatcgatcgtagctagctagcatcgatcgac\n' > a.fa
 $F/FastK -k5 -t1 -p -P. -Nt a.fa

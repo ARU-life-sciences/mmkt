@@ -6,7 +6,7 @@
 # release exit status. Fixes for all of them (wrapping or u128 checks):
 # bench/fuzz/patches/robustness.diff.
 source "$(dirname "$0")/../common.sh"
-D=$here/../bench/fuzz/dsnap
+D=$root/bench/fuzz/dsnap
 show() { local tool=$1; shift
   echo "\$ $tool $*"
   echo "  debug:   $($D/$tool "$@" 2>&1 >/dev/null | grep -m1 -A1 panicked | tail -1)"

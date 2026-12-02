@@ -16,4 +16,4 @@ export MMKT_SHIM_DIR=${MMKT_SHIM_DIR:-$here/snap}
 work=$(mktemp -d /tmp/mmkt-fuzz-$fuzzer-$seed.XXXXXX)
 trap 'rm -rf "$work"' EXIT
 echo "# $(hostname) seed=$seed iters=$iters shim=$MMKT_SHIM_DIR $(date)"
-python3 "$here/fuzz_$fuzzer.py" --seed "$seed" --iters "$iters" --work "$work" --repro "$here/../../repro/auto" "$@"
+python3 "$here/fuzz_$fuzzer.py" --seed "$seed" --iters "$iters" --work "$work" --repro "$here/repro/auto" "$@"

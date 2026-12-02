@@ -12,7 +12,7 @@ import subprocess
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
-FK = os.environ.get("FASTK_DIR", "/lustre/scratch122/tol/teams/blaxter/users/mb39/mmkt/ref/FASTK")
+FK = os.environ.get("FASTK_DIR", os.path.join(ROOT, "ref", "FASTK"))
 # directory of FastK/Histex/Tabex/Profex/Logex/Fastmerge wrappers running `mmkt compat`
 MK = os.environ.get("MMKT_SHIM_DIR", os.path.join(ROOT, "bench", "bin"))
 MMKT = os.environ.get("MMKT_BIN", os.path.join(MK, "FastK"))

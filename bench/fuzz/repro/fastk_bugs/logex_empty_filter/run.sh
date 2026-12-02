@@ -6,7 +6,8 @@
 # behaves as {0} / [0]. mmkt treats the list as empty and keeps nothing.
 # Rejecting [] and {} as syntax errors would be the clean choice for mmkt.
 here=$(cd "$(dirname "$0")" && pwd)
-F=${FASTK_DIR:-/lustre/scratch122/tol/teams/blaxter/users/mb39/mmkt/ref/FASTK}; M=${MMKT_SHIM_DIR:-$here/../../../bench/fuzz/snap}
+root=$(cd "$here/../../../../.." && pwd)
+F=${FASTK_DIR:-$root/ref/FASTK}; M=${MMKT_SHIM_DIR:-$root/bench/bin}
 d=$(mktemp -d "$PWD/lx.XXXX"); cd $d
 printf '>a\naaaaaaaaaaaaaaaaaaaaaacgtacgatcgatcgatgctagctagcatcgatcgactagcatcgatcgatcgtagctagctagcatcgatcgac\n' > a.fa
 $F/FastK -k5 -t1 -P. -Nt a.fa

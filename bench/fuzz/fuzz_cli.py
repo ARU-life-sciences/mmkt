@@ -5,7 +5,7 @@ shims and its native subcommands): it must never crash (signal), panic
 
 Runs the debug snapshot (overflow checks on) by default:
 
-    bench/snapshot.sh   # after cargo build (debug) / cargo build --release
+    bench/fuzz/snapshot.sh   # after cargo build (debug) / cargo build --release
     bench/fuzz/fuzz_cli.py --seed 1 --iters 2000 [--shim bench/fuzz/dsnap] [--work DIR] [--repro DIR]
 
 Every run happens in a fresh case directory with small fixture inputs

@@ -4,7 +4,8 @@
 # and mmkt aborts (SIGABRT, exit 134). FastK's Tabex prints garbage or
 # nothing but does not crash on the same file.
 here=$(cd "$(dirname "$0")" && pwd)
-F=${FASTK_DIR:-/lustre/scratch122/tol/teams/blaxter/users/mb39/mmkt/ref/FASTK}; M=${MMKT_SHIM_DIR:-$here/../../bench/fuzz/snap}
+root=$(cd "$here/../../../.." && pwd)
+F=${FASTK_DIR:-$root/ref/FASTK}; M=${MMKT_SHIM_DIR:-$root/bench/bin}
 d=$(mktemp -d ./ktab.XXXX); cd $d
 printf '>a\nacgtacgatcgatcgatgctagctagcatcgatcgactagcatcgatcgatcgatcgtagctagctagcatcgatcgac\n' > a.fa
 $M/FastK -k5 -t1 -Nt a.fa

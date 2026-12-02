@@ -1,6 +1,7 @@
 #!/bin/bash
 # FastK -p:TABLE gives 0 for the last k-mer of "caactctat" (atagag, count 10 in the table); mmkt gives 10.
-F=${FASTK_DIR:-/lustre/scratch122/tol/teams/blaxter/users/mb39/mmkt/ref/FASTK}; here=$(cd "$(dirname "$0")" && pwd); M=${MMKT_SHIM_DIR:-$here/../../../bench/bin}
+here=$(cd "$(dirname "$0")" && pwd); root=$(cd "$here/../../../../.." && pwd)
+F=${FASTK_DIR:-$root/ref/FASTK}; M=${MMKT_SHIM_DIR:-$root/bench/bin}
 d=$(mktemp -d ./relprof.XXXX); cp "$here"/*.fa $d; cd $d
 $F/FastK -k6 -T1 -t1 -P. -Nref ref.fa
 $F/Tabex ref atagag | tail -1
