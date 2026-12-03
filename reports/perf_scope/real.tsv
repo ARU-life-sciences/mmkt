@@ -1,0 +1,8 @@
+work	FastK s	mmkt s	speed-up	FastK GB	mmkt GB
+count the HiFi reads, all counts (-t1)	435.8	910.7	0.48x	8.9	45.4
+profile the assembly against the reads table	62.7	52.3	1.20x	8.7	6.1
+profile 2,000 reads against the reads table	27.5	18.5	1.49x	0.7	0.7
+count the assembly with its own profiles (-p)	49.9	41.3	1.21x	8.5	9.5
+Logex, 4 expressions with tables, reads & assembly	43.8	49.1	0.89x	0.9	3.3
+Logex -h2:100, 1 expression with a table	13.4	20.2	0.66x	0.6	0.6
+Fastmerge -ht: reads, assembly, chr1, chr2	67.4	17.6	3.83x	0.7	1.1

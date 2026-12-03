@@ -470,6 +470,21 @@ mmkt agrees with a naive model.
   runs out of file descriptors (many threads). mmkt matches the int reading for -h and refuses -T
   above 4096.
 
+### FK-43 Table parts over 2 GiB lose 4,087 bytes (found by bench/validate/real_reads.sh, 2026-12-03)
+- *Code.* table.c caps its output buffer at `0x7ffffff8` bytes (`BUFLEN_UINT8`, l. 370) and flushes it
+  with one `write(afile,abuf,c)` of up to 2^31-9 bytes (a whole number of entries), checking only
+  `< 0`. Linux writes at most `0x7ffff000` bytes per call (MAX_RW_COUNT), so 4,087 bytes of that
+  flush are dropped, while `anum += c` puts the full count in the part's header.
+- *Hits* a part file over 0x7ffff000 bytes whose buffer is over 0x7ffff000 bytes, i.e.
+  SORT_MEMORY/((NPARTS+1)*T) beyond it: with the default -M12, `-T1` (and `-T2` with one block).
+- *Seen:* `FastK -k31 -t1 -T1` on ddMalSylv1 hap1 (GCA_965277935.2, 604.5 Mb): the header says
+  370,290,613 entries (2,592,034,303 bytes) but the part has 2,592,030,216 bytes, on Lustre and on
+  node-local /tmp alike; it first differs from mmkt's at byte 12 + 0x7ffff000 + 1. Entries past that
+  point are misaligned (4,087 is not a multiple of 7), so Tabex/Logex/-p:TABLE read garbage there.
+  mmkt refuses the table ("part should hold 370290613 entries of 7 bytes"); its own T1 table has the
+  right size and the same stub and hist as FastK's.
+- Recommendation: loop on short writes (as `write_all` does).
+
 ---
 
 ## mmkt-specific findings (from running mmkt on the same inputs)

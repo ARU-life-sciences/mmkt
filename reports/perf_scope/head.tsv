@@ -1,0 +1,19 @@
+work	threads	FastK s	mmkt s	speed-up	FastK GB	mmkt GB
+assembly, count k23	1	78.6	32.1	2.45x	3.7	3.6
+assembly, count k23	4	40.0	9.9	4.03x	4.2	3.5
+assembly, count k23	16	26.5	6.0	4.43x	4.2	3.5
+assembly, count k31	1	84.6	46.6	1.81x	4.6	8.8
+assembly, count k31	4	41.0	13.9	2.95x	6.0	8.9
+assembly, count k31	16	21.3	6.2	3.43x	6.0	9.1
+HiFi 3 Gb sample, count k31	1	152.2	189.6	0.80x	6.4	12.4
+HiFi all 26.8 Gb, count k31	7	435.8	910.7	0.48x	8.9	45.4
+chr1 self -p k23	1	7.6	4.4	1.74x	0.7	0.6
+chr1 self -p k31	1	7.8	5.3	1.47x	0.8	0.9
+chr1 self -p k31	16	3.8	1.0	3.66x	0.8	1.0
+chr1 -p:assembly table k31	4	12.2	3.0	4.03x	1.0	0.7
+chr1 -p:assembly table k31	16	8.0	2.2	3.67x	1.0	0.9
+Logex chr1 &. chr2, k31	1	1.9	1.6	1.20x	0.0	0.0
+Logex assembly &. chr1, k31	4	5.1	4.1	1.26x	0.3	0.6
+Logex assembly &. chr1, k31	8	2.8	2.8	1.01x	0.3	0.6
+Logex assembly &. chr1, k31	16	2.1	2.5	0.83x	0.3	0.6
+Fastmerge 4 tables, k31	1	9.0	4.5	2.00x	0.3	0.5

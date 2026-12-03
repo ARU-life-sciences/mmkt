@@ -1,0 +1,621 @@
+#### mmkt_prof_t1.406683
+host node-14-15 AMD EPYC 7713 64-Core Processor
+## count, k23, T1
+RUN fk chr1 k23            wall    7.02 user    5.35 sys   1.61 rss    478 MB rc 0
+RUN mk chr1 k23            wall    2.21 user    1.59 sys   0.59 rss    283 MB rc 0
+      pass1        0.131s
+      scatter      0.595s
+      sort         0.846s
+      hist         0.087s
+      w:index      0.089s
+      w:parts      0.318s
+      w:stub       0.001s
+RUN fk genome k23          wall   78.61 user   63.85 sys  14.61 rss   3798 MB rc 0
+RUN mk genome k23          wall   32.06 user   25.58 sys   6.35 rss   3655 MB rc 0
+      pass1        1.255s
+      scatter      8.378s
+      sort        14.981s
+      hist         0.977s
+      w:index      1.106s
+      w:parts      2.609s
+      w:stub       0.322s
+RUN mk genome k23 (no table) wall   28.07 user   24.45 sys   3.57 rss   3172 MB rc 0
+      pass1        1.274s
+      scatter      8.508s
+      sort        14.936s
+      hist         0.966s
+## profiles, k23, T1
+RUN fk chr1 self -p k23    wall    7.57 user    6.62 sys   0.93 rss    715 MB rc 0
+RUN mk chr1 self -p k23    wall    4.36 user    3.76 sys   0.59 rss    605 MB rc 0
+      pass1        0.088s
+      scatter      0.597s
+      sort         0.852s
+      hist         0.084s
+      pass1        0.086s
+      scatter      0.591s
+      lookup       1.149s
+      replay       0.657s
+RUN fk chr1 -p:chr2 k23    wall    9.71 user    8.41 sys   1.27 rss    717 MB rc 0
+RUN mk chr1 -p:chr2 k23    wall    2.34 user    1.98 sys   0.35 rss    379 MB rc 0
+      pass1        0.087s
+      scatter      0.561s
+      lookup       0.899s
+      replay       0.616s
+## tables, k23, T1
+RUN fk Logex A&.B k23      wall    1.69 user    1.53 sys   0.15 rss      4 MB rc 0
+RUN mk Logex A&.B k23      wall    1.29 user    1.14 sys   0.13 rss     21 MB rc 0
+RUN fk Fastmerge 4 k23     wall    7.59 user    5.22 sys   2.34 rss    133 MB rc 0
+RUN mk Fastmerge 4 k23     wall    3.31 user    2.61 sys   0.69 rss     39 MB rc 0
+RUN mk shared 4 k23        wall    2.62 user    2.50 sys   0.11 rss     42 MB rc 0
+## count, k31, T1
+RUN fk chr1 k31            wall    7.36 user    5.43 sys   1.91 rss    645 MB rc 0
+RUN mk chr1 k31            wall    2.38 user    1.62 sys   0.74 rss    452 MB rc 0
+      pass1        0.080s
+      scatter      0.492s
+      sort         1.001s
+      hist         0.094s
+      w:index      0.126s
+      w:parts      0.469s
+      w:stub       0.001s
+RUN fk genome k31          wall   84.58 user   66.37 sys  18.06 rss   4689 MB rc 0
+RUN mk genome k31          wall   46.63 user   33.85 sys  12.25 rss   9031 MB rc 0
+      pass1        1.383s
+      scatter      8.397s
+      sort        21.603s
+      scatter      2.479s
+      sort         2.527s
+      hist         1.755s
+      w:index      1.342s
+      w:parts      4.075s
+      w:stub       0.287s
+RUN mk genome k31 (no table) wall   40.88 user   32.19 sys   8.55 rss   9032 MB rc 0
+      pass1        1.191s
+      scatter      9.161s
+      sort        21.301s
+      scatter      2.402s
+      sort         2.390s
+      hist         1.816s
+## profiles, k31, T1
+RUN fk chr1 self -p k31    wall    7.78 user    6.73 sys   1.02 rss    813 MB rc 0
+RUN mk chr1 self -p k31    wall    5.31 user    4.44 sys   0.85 rss    954 MB rc 0
+      pass1        0.081s
+      scatter      0.527s
+      sort         1.037s
+      hist         0.095s
+      pass1        0.083s
+      scatter      0.535s
+      lookup       2.323s
+      replay       0.352s
+RUN fk chr1 -p:chr2 k31    wall   10.58 user    9.04 sys   1.52 rss    814 MB rc 0
+RUN mk chr1 -p:chr2 k31    wall    2.84 user    2.27 sys   0.55 rss    507 MB rc 0
+      pass1        0.086s
+      scatter      0.520s
+      lookup       1.603s
+      replay       0.414s
+## tables, k31, T1
+RUN fk Logex A&.B k31      wall    1.89 user    1.72 sys   0.15 rss      4 MB rc 0
+RUN mk Logex A&.B k31      wall    1.58 user    1.42 sys   0.15 rss     22 MB rc 0
+RUN fk Fastmerge 4 k31     wall    8.96 user    5.47 sys   3.46 rss    261 MB rc 0
+RUN mk Fastmerge 4 k31     wall    4.49 user    3.25 sys   1.23 rss    464 MB rc 0
+RUN mk shared 4 k31        wall    3.03 user    2.82 sys   0.21 rss     44 MB rc 0
+## reading only (mmft stats, all bases parsed)
+RUN mmft stats genome.gz   wall    1.57 user    1.48 sys   0.04 rss     20 MB rc 0
+RUN zcat genome.gz         wall    3.88 user    3.79 sys   0.08 rss      3 MB rc 0
+## perf
+ Performance counter stats for 'bench/bin/FastK -k31 -t1 -T1 -N/tmp/mmkt-prof.Z8rQvA/q /tmp/mmkt-prof.Z8rQvA/chr1.fa':
+     7,243,801,092      cycles                                                        (74.95%)
+    11,181,640,315      instructions              #    1.54  insn per cycle           (75.06%)
+        25,198,188      cache-misses                                                  (75.00%)
+        78,845,096      branch-misses                                                 (74.98%)
+       2.581231089 seconds time elapsed
+       1.750145000 seconds user
+       0.825239000 seconds sys
+--- perf count_k31: top symbols (self %)
+    19.48%  [.] mmkt::radix::leaf_sort::<u64>                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    -      -            
+    10.72%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::zip::ZipProducer<rayon::slice::IterProducer<core::ops::range::Range<usize>>, rayon::vec::DrainProducer<alloc::vec::Vec<usize>>>, rayon::iter::for_each::ForEachConsumer<<mmkt::count::Layout>::scatter_off<u64, 8>::{closure#0}>>                                                                                                                                                                                                                                                         -      -            
+     6.55%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::len::MaxLenProducer<rayon::vec::DrainProducer<(&mut [u64], &mut [u16], &mut [u32])>>, rayon::iter::map::MapConsumer<rayon::iter::collect::consumer::CollectConsumer<(usize, u64)>, <mmkt::count::Layout>::sort<u64>::{closure#0}>>                                                                                                                                                                                                                                                        -      -            
+     6.41%  [.] <mmkt::count::Runs<u64>>::feed                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   -      -            
+     3.00%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::slice::IterProducer<core::ops::range::Range<usize>>, rayon::iter::map::MapConsumer<rayon::iter::collect::consumer::CollectConsumer<alloc::vec::Vec<u32>>, <mmkt::count::Layout>::new::{closure#0}>>                                                                                                                                                                                                                                                                                             -      -            
+     2.91%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::len::MinLenProducer<rayon::range::IterProducer<usize>>, rayon::iter::fold::FoldConsumer<rayon::iter::reduce::ReduceConsumer<mmkt::count::engine<u64, 8>::{closure#6}, mmkt::count::engine<u64, 8>::{closure#5}>, mmkt::count::engine<u64, 8>::{closure#3}, mmkt::count::engine<u64, 8>::{closure#4}>>                                                                                                                                                                                     -      -            
+     2.61%  [k] 0xffffffffb7cc1907                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               -      -            
+     2.55%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::slice::IterProducer<mmkt::fastk::ktab::Piece>, rayon::iter::map::MapConsumer<rayon::iter::collect::consumer::CollectConsumer<alloc::vec::Vec<(usize, u64)>>, mmkt::fastk::ktab::write_ktab::{closure#2}>>                                                                                                                                                                                                                                                                                       -      -            
+     2.53%  [.] __memmove_avx_unaligned_erms                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     -      -            
+     2.38%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::len::MaxLenProducer<rayon::iter::zip::ZipProducer<rayon::iter::zip::ZipProducer<rayon::slice::IterProducer<core::ops::range::Range<usize>>, rayon::slice::IterProducer<(usize, u64)>>, rayon::slice::IterProducer<u64>>>, rayon::iter::map::MapConsumer<rayon::iter::try_reduce::TryReduceConsumer<rayon::iter::ParallelIterator::try_for_each::ok<core::result::Result<(), mmkt::error::Error>>, <() as core::default::Default>::default>, mmkt::fastk::ktab::write_ktab::{closure#6}>>  -      -            
+     1.44%  [k] 0xffffffffb8401217                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               -      -            
+     1.38%  [k] 0xffffffffb8400be0                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               -      -            
+     1.04%  [.] mmkt::radix::msd_sort::<u64>                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     -      -            
+     0.85%  [k] 0xffffffffb7cc1f7e                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               -      -            
+     0.68%  [k] 0xffffffffb792fff9                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               -      -            
+     0.68%  [k] 0xffffffffb7742691                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               -      -            
+     0.57%  [k] 0xffffffffb790ae20                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               -      -            
+     0.36%  [k] 0xffffffffb792dede                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               -      -            
+     0.31%  [.] mmkt::seqs::push_bases                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           -      -            
+     0.29%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::slice::IterProducer<core::ops::range::Range<usize>>, rayon::iter::map::MapConsumer<rayon::iter::collect::consumer::CollectConsumer<u64>, mmkt::fastk::ktab::write_ktab::{closure#1}>>                                                                                                                                                                                                                                                                                                           -      -            
+     0.29%  [k] 0xffffffffb83f0c60                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               -      -            
+     0.26%  [k] 0xffffffffb78c2e21                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               -      -            
+     0.24%  [k] 0xffffffffb77b6bc7                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               -      -            
+     0.24%  [k] 0xffffffffb7932377                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               -      -            
+     0.22%  [k] 0xffffffffb792e2ce                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               -      -            
+--- perf count_k23: top symbols (self %)
+    23.37%  [.] mmkt::radix::leaf_sort::<u32>                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        -      -            
+    21.57%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::zip::ZipProducer<rayon::slice::IterProducer<core::ops::range::Range<usize>>, rayon::vec::DrainProducer<alloc::vec::Vec<usize>>>, rayon::iter::for_each::ForEachConsumer<<mmkt::count::Layout>::scatter_off<u32, 16>::{closure#0}>>                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            -      -            
+     8.70%  [.] <mmkt::count::Runs<u32>>::feed                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       -      -            
+     4.07%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::slice::IterProducer<core::ops::range::Range<usize>>, rayon::iter::map::MapConsumer<rayon::iter::collect::consumer::CollectConsumer<alloc::vec::Vec<u32>>, <mmkt::count::Layout>::new::{closure#0}>>                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 -      -            
+     3.55%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::len::MinLenProducer<rayon::range::IterProducer<usize>>, rayon::iter::fold::FoldConsumer<rayon::iter::reduce::ReduceConsumer<mmkt::count::engine<u32, 16>::{closure#6}, mmkt::count::engine<u32, 16>::{closure#5}>, mmkt::count::engine<u32, 16>::{closure#3}, mmkt::count::engine<u32, 16>::{closure#4}>>                                                                                                                                                                                                                                                                                                                                                                                                                                     -      -            
+     3.03%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::len::MaxLenProducer<rayon::vec::DrainProducer<(&mut [u32], &mut [u16], &mut [u32])>>, rayon::iter::map::MapConsumer<rayon::iter::collect::consumer::CollectConsumer<(usize, u64)>, <mmkt::count::Layout>::sort<u32>::{closure#0}>>                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            -      -            
+     2.67%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::slice::IterProducer<mmkt::fastk::ktab::Piece>, rayon::iter::map::MapConsumer<rayon::iter::collect::consumer::CollectConsumer<alloc::vec::Vec<(usize, u64)>>, mmkt::fastk::ktab::write_ktab::{closure#2}>>                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           -      -            
+     2.36%  [k] 0xffffffffb7cc1907                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   -      -            
+     2.12%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::len::MaxLenProducer<rayon::iter::zip::ZipProducer<rayon::iter::zip::ZipProducer<rayon::slice::IterProducer<core::ops::range::Range<usize>>, rayon::slice::IterProducer<(usize, u64)>>, rayon::slice::IterProducer<u64>>>, rayon::iter::map::MapConsumer<rayon::iter::try_reduce::TryReduceConsumer<rayon::iter::ParallelIterator::try_for_each::ok<core::result::Result<(), mmkt::error::Error>>, <() as core::default::Default>::default>, mmkt::fastk::ktab::write_ktab::{closure#6}>>                                                                                                                                                                                                                                                      -      -            
+     1.43%  [k] 0xffffffffb8401217                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   -      -            
+     1.41%  [k] 0xffffffffb8400be0                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   -      -            
+     0.81%  [k] 0xffffffffb792fff9                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   -      -            
+     0.80%  [.] __memmove_avx_unaligned_erms                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         -      -            
+     0.52%  [.] mmkt::radix::msd_sort::<u32>                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         -      -            
+     0.47%  [k] 0xffffffffb790ae20                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   -      -            
+     0.46%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::slice::IterProducer<core::ops::range::Range<usize>>, rayon::iter::map::MapConsumer<rayon::iter::collect::consumer::CollectConsumer<u64>, mmkt::fastk::ktab::write_ktab::{closure#1}>>                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               -      -            
+     0.45%  [k] 0xffffffffb790ddd2                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   -      -            
+     0.36%  [k] 0xffffffffb797f5c2                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   -      -            
+     0.35%  [.] mmkt::seqs::push_bases                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               -      -            
+     0.32%  [k] 0xffffffffb7cc1f7e                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   -      -            
+     0.27%  [k] 0xffffffffb793000b                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   -      -            
+     0.24%  [.] mmkt::fastk::ktab::write_ktab                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        -      -            
+     0.21%  [k] 0xffffffffb7985a7f                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   -      -            
+     0.20%  [k] 0xffffffffb7986a29                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   -      -            
+     0.18%  [k] 0xffffffffb7cc5339                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   -      -            
+--- perf selfprof_k23: top symbols (self %)
+    24.38%  [.] <mmkt::profile::Answerer>::answer_in_place::<u32>                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    -      -            
+    12.56%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::zip::ZipProducer<rayon::slice::IterProducer<core::ops::range::Range<usize>>, rayon::vec::DrainProducer<alloc::vec::Vec<usize>>>, rayon::iter::for_each::ForEachConsumer<mmkt::profile::profile_engine<mmkt::count::Counts, u32, 16>::{closure#3}>>                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            -      -            
+    11.18%  [.] mmkt::radix::leaf_sort::<u32>                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        -      -            
+    10.75%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::zip::ZipProducer<rayon::slice::IterProducer<core::ops::range::Range<usize>>, rayon::vec::DrainProducer<alloc::vec::Vec<usize>>>, rayon::iter::for_each::ForEachConsumer<<mmkt::count::Layout>::scatter_off<u32, 16>::{closure#0}>>                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            -      -            
+    10.63%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::zip::ZipProducer<rayon::slice::IterProducer<core::ops::range::Range<usize>>, rayon::vec::DrainProducer<alloc::vec::Vec<usize>>>, rayon::iter::for_each::ForEachConsumer<<mmkt::count::Layout>::scatter_off<u32, 16>::{closure#0}>>                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            -      -            
+     3.93%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::slice::IterProducer<core::ops::range::Range<usize>>, rayon::iter::map::MapConsumer<rayon::iter::collect::consumer::CollectConsumer<alloc::vec::Vec<u32>>, <mmkt::count::Layout>::new::{closure#0}>>                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 -      -            
+     3.88%  [.] <mmkt::count::Runs<u32>>::feed                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       -      -            
+     1.83%  [.] mmkt::profile::encode_profile                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        -      -            
+     1.73%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::len::MinLenProducer<rayon::range::IterProducer<usize>>, rayon::iter::fold::FoldConsumer<rayon::iter::reduce::ReduceConsumer<mmkt::count::engine<u32, 16>::{closure#6}, mmkt::count::engine<u32, 16>::{closure#5}>, mmkt::count::engine<u32, 16>::{closure#3}, mmkt::count::engine<u32, 16>::{closure#4}>>                                                                                                                                                                                                                                                                                                                                                                                                                                     -      -            
+     1.66%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::len::MaxLenProducer<rayon::vec::DrainProducer<(&mut [u32], &mut [u16], &mut [u32])>>, rayon::iter::map::MapConsumer<rayon::iter::collect::consumer::CollectConsumer<(usize, u64)>, <mmkt::count::Layout>::sort<u32>::{closure#0}>>                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            -      -            
+     1.42%  [k] 0xffffffffb8401217                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   -      -            
+     1.30%  [k] 0xffffffffb7cc1907                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   -      -            
+     1.13%  [k] 0xffffffffb8400be0                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   -      -            
+     0.71%  [.] <mmkt::count::Counts as mmkt::profile::Sealed>::segment                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              -      -            
+     0.43%  [.] __memmove_avx_unaligned_erms                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         -      -            
+     0.32%  [k] 0xffffffffb790ddd2                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   -      -            
+     0.25%  [k] 0xffffffffb790ae20                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   -      -            
+     0.22%  [.] __memset_avx2_unaligned_erms                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         -      -            
+     0.21%  [k] 0xffffffffb792fff9                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   -      -            
+     0.21%  [.] mmkt::radix::msd_sort::<u32>                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         -      -            
+     0.16%  [k] 0xffffffffb791b8c2                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   -      -            
+     0.16%  [k] 0xffffffffb8400be3                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   -      -            
+     0.15%  [k] 0xffffffffb797f5c2                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   -      -            
+     0.13%  [k] 0xffffffffb793000b                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   -      -            
+     0.12%  [k] 0xffffffffb83f0c60                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   -      -            
+
+#### mmkt_prof_tn.406703
+host node-13-10 AMD EPYC 7713 64-Core Processor, 16 cpus
+## genome k31 T4
+RUN fk count T4                    wall   40.99 user   86.43 sys  21.58 rss   6143 MB rc 0
+RUN mk count T4 (tmp, T parts)     wall   13.91 user   35.36 sys  12.41 rss   9090 MB rc 0
+      pass1        0.338s
+      scatter      2.289s
+      sort         5.357s
+      scatter      0.620s
+      sort         0.648s
+      hist         0.969s
+      w:index      0.441s
+      w:parts      1.519s
+      w:stub       0.302s
+RUN mk count T4 (lustre, T parts)  wall   13.96 user   33.41 sys  11.98 rss   9088 MB rc 0
+      pass1        0.281s
+      scatter      2.191s
+      sort         5.086s
+      scatter      0.565s
+      sort         0.630s
+      hist         0.958s
+      w:index      0.445s
+      w:parts      2.091s
+      w:stub       0.333s
+RUN mk count T4 (lustre, 1 part)   wall   15.30 user   35.13 sys  16.09 rss   9071 MB rc 0
+      pass1        0.319s
+      scatter      2.318s
+      sort         5.395s
+      scatter      0.633s
+      sort         0.652s
+      hist         1.006s
+      w:index      0.472s
+      w:parts      2.849s
+      w:stub       0.269s
+RUN mk count T4 (no table)         wall   12.39 user   32.60 sys   7.89 rss   9098 MB rc 0
+      pass1        0.473s
+      scatter      2.392s
+      sort         5.529s
+      scatter      0.641s
+      sort         0.642s
+      hist         1.269s
+RUN fk -p:table chr1 T4            wall   12.21 user   27.46 sys   7.85 rss   1029 MB rc 0
+RUN mk -p:table chr1 T4            wall    3.03 user    8.49 sys   1.48 rss    730 MB rc 0
+      pass1        0.032s
+      scatter      0.211s
+      lookup       1.991s
+      replay       0.140s
+RUN fk self -p chr1 T4             wall    4.50 user    9.30 sys   2.36 rss    813 MB rc 0
+RUN mk self -p chr1 T4             wall    1.85 user    4.88 sys   1.28 rss    982 MB rc 0
+      pass1        0.034s
+      scatter      0.155s
+      sort         0.271s
+      hist         0.030s
+      w:index      0.022s
+      w:parts      0.163s
+      w:stub       0.001s
+      pass1        0.031s
+      scatter      0.136s
+      lookup       0.598s
+      replay       0.099s
+RUN fk Logex genome&chr1 T4        wall    5.13 user   13.14 sys   2.11 rss    347 MB rc 0
+RUN mk Logex genome&chr1 T4        wall    4.08 user    7.96 sys   1.83 rss    614 MB rc 0
+## genome k31 T8
+RUN fk count T8                    wall   31.84 user   93.31 sys  22.86 rss   6147 MB rc 0
+RUN mk count T8 (tmp, T parts)     wall    8.67 user   35.99 sys  13.95 rss   9157 MB rc 0
+      pass1        0.188s
+      scatter      1.281s
+      sort         2.858s
+      scatter      0.321s
+      sort         0.350s
+      hist         0.990s
+      w:index      0.295s
+      w:parts      0.853s
+      w:stub       0.301s
+RUN mk count T8 (lustre, T parts)  wall    8.74 user   35.99 sys  12.49 rss   9155 MB rc 0
+      pass1        0.188s
+      scatter      1.237s
+      sort         2.836s
+      scatter      0.337s
+      sort         0.366s
+      hist         0.898s
+      w:index      0.284s
+      w:parts      1.053s
+      w:stub       0.328s
+RUN mk count T8 (lustre, 1 part)   wall   11.22 user   35.64 sys  20.91 rss   9156 MB rc 0
+      pass1        0.172s
+      scatter      1.249s
+      sort         2.881s
+      scatter      0.335s
+      sort         0.332s
+      hist         1.024s
+      w:index      0.307s
+      w:parts      3.254s
+      w:stub       0.419s
+RUN mk count T8 (no table)         wall    7.50 user   35.05 sys   7.58 rss   9168 MB rc 0
+      pass1        0.200s
+      scatter      1.252s
+      sort         2.937s
+      scatter      0.352s
+      sort         0.369s
+      hist         0.983s
+RUN fk -p:table chr1 T8            wall    9.87 user   33.12 sys   8.60 rss   1031 MB rc 0
+RUN mk -p:table chr1 T8            wall    2.14 user    9.40 sys   1.50 rss    794 MB rc 0
+      pass1        0.021s
+      scatter      0.115s
+      lookup       1.295s
+      replay       0.069s
+RUN fk self -p chr1 T8             wall    4.15 user   10.41 sys   2.93 rss    814 MB rc 0
+RUN mk self -p chr1 T8             wall    1.24 user    5.16 sys   1.68 rss   1009 MB rc 0
+      pass1        0.018s
+      scatter      0.091s
+      sort         0.148s
+      hist         0.026s
+      w:index      0.013s
+      w:parts      0.104s
+      w:stub       0.001s
+      pass1        0.017s
+      scatter      0.081s
+      lookup       0.368s
+      replay       0.048s
+RUN fk Logex genome&chr1 T8        wall    2.80 user   10.85 sys   1.99 rss    348 MB rc 0
+RUN mk Logex genome&chr1 T8        wall    2.77 user    8.78 sys   1.92 rss    615 MB rc 0
+## genome k31 T16
+RUN fk count T16                   wall   21.34 user   80.18 sys  23.06 rss   6155 MB rc 0
+RUN mk count T16 (tmp, T parts)    wall    6.22 user   35.91 sys  19.02 rss   9284 MB rc 0
+      pass1        0.121s
+      scatter      0.717s
+      sort         1.652s
+      scatter      0.166s
+      sort         0.197s
+      hist         0.982s
+      w:index      0.400s
+      w:parts      0.528s
+      w:stub       0.250s
+RUN mk count T16 (lustre, T parts) wall    6.59 user   36.35 sys  15.76 rss   9298 MB rc 0
+      pass1        0.116s
+      scatter      0.705s
+      sort         1.623s
+      scatter      0.170s
+      sort         0.189s
+      hist         0.871s
+      w:index      0.582s
+      w:parts      0.837s
+      w:stub       0.358s
+RUN mk count T16 (lustre, 1 part)  wall    9.37 user   36.70 sys  40.55 rss   9267 MB rc 0
+      pass1        0.142s
+      scatter      0.698s
+      sort         1.592s
+      scatter      0.168s
+      sort         0.212s
+      hist         1.050s
+      w:index      0.505s
+      w:parts      3.090s
+      w:stub       0.534s
+RUN mk count T16 (no table)        wall    5.54 user   33.34 sys  10.92 rss   9267 MB rc 0
+      pass1        0.122s
+      scatter      0.722s
+      sort         1.597s
+      scatter      0.167s
+      sort         0.212s
+      hist         1.106s
+RUN fk -p:table chr1 T16           wall    7.96 user   31.59 sys   8.65 rss   1034 MB rc 0
+RUN mk -p:table chr1 T16           wall    2.17 user    9.88 sys   1.86 rss    908 MB rc 0
+      pass1        0.017s
+      scatter      0.092s
+      lookup       1.355s
+      replay       0.045s
+RUN fk self -p chr1 T16            wall    3.77 user    9.79 sys   2.82 rss    817 MB rc 0
+RUN mk self -p chr1 T16            wall    1.03 user    5.39 sys   1.50 rss   1053 MB rc 0
+      pass1        0.018s
+      scatter      0.085s
+      sort         0.094s
+      hist         0.021s
+      w:index      0.021s
+      w:parts      0.088s
+      w:stub       0.001s
+      pass1        0.017s
+      scatter      0.079s
+      lookup       0.227s
+      replay       0.032s
+RUN fk Logex genome&chr1 T16       wall    2.10 user   11.19 sys   2.01 rss    351 MB rc 0
+RUN mk Logex genome&chr1 T16       wall    2.54 user    9.16 sys   2.34 rss    620 MB rc 0
+## genome k23 T4
+RUN fk count T4                    wall   40.01 user   83.21 sys  17.30 rss   4334 MB rc 0
+RUN mk count T4 (tmp, T parts)     wall    9.92 user   27.33 sys   6.62 rss   3579 MB rc 0
+      pass1        0.340s
+      scatter      2.240s
+      sort         3.902s
+      hist         0.227s
+      w:index      0.472s
+      w:parts      0.839s
+      w:stub       0.248s
+RUN mk count T4 (lustre, T parts)  wall   11.36 user   28.35 sys   9.05 rss   3623 MB rc 0
+      pass1        0.381s
+      scatter      2.779s
+      sort         4.158s
+      hist         0.371s
+      w:index      0.738s
+      w:parts      1.218s
+      w:stub       0.358s
+RUN mk count T4 (lustre, 1 part)   wall   12.13 user   29.05 sys   8.53 rss   3558 MB rc 0
+      pass1        0.447s
+      scatter      2.411s
+      sort         3.977s
+      hist         0.227s
+      w:index      0.576s
+      w:parts      2.818s
+      w:stub       0.355s
+RUN mk count T4 (no table)         wall    8.79 user   26.92 sys   3.47 rss   3200 MB rc 0
+      pass1        0.401s
+      scatter      2.559s
+      sort         4.033s
+      hist         0.226s
+RUN fk -p:table chr1 T4            wall   12.20 user   26.31 sys   5.77 rss    925 MB rc 0
+RUN mk -p:table chr1 T4            wall    2.46 user    6.98 sys   1.08 rss    586 MB rc 0
+      pass1        0.048s
+      scatter      0.198s
+      lookup       1.470s
+      replay       0.205s
+RUN fk self -p chr1 T4             wall    5.44 user   10.36 sys   1.97 rss    715 MB rc 0
+RUN mk self -p chr1 T4             wall    1.50 user    4.36 sys   0.74 rss    633 MB rc 0
+      pass1        0.044s
+      scatter      0.189s
+      sort         0.233s
+      hist         0.024s
+      w:index      0.030s
+      w:parts      0.101s
+      w:stub       0.001s
+      pass1        0.032s
+      scatter      0.172s
+      lookup       0.285s
+      replay       0.151s
+RUN fk Logex genome&chr1 T4        wall    4.48 user   10.96 sys   1.47 rss    340 MB rc 0
+RUN mk Logex genome&chr1 T4        wall    3.62 user    6.92 sys   1.57 rss    606 MB rc 0
+## genome k23 T8
+RUN fk count T8                    wall   26.74 user   85.72 sys  17.18 rss   4338 MB rc 0
+RUN mk count T8 (tmp, T parts)     wall    6.11 user   27.59 sys   8.29 rss   3587 MB rc 0
+      pass1        0.182s
+      scatter      1.269s
+      sort         1.939s
+      hist         0.161s
+      w:index      0.622s
+      w:parts      0.536s
+      w:stub       0.232s
+RUN mk count T8 (lustre, T parts)  wall    6.55 user   28.43 sys   7.44 rss   3501 MB rc 0
+      pass1        0.180s
+      scatter      1.332s
+      sort         1.984s
+      hist         0.172s
+      w:index      0.396s
+      w:parts      0.806s
+      w:stub       0.386s
+RUN mk count T8 (lustre, 1 part)   wall    7.65 user   27.94 sys  14.87 rss   3544 MB rc 0
+      pass1        0.188s
+      scatter      1.292s
+      sort         1.971s
+      hist         0.161s
+      w:index      0.415s
+      w:parts      1.908s
+      w:stub       0.292s
+RUN mk count T8 (no table)         wall    5.18 user   26.79 sys   3.86 rss   3253 MB rc 0
+      pass1        0.270s
+      scatter      1.319s
+      sort         2.045s
+      hist         0.175s
+RUN fk -p:table chr1 T8            wall   10.26 user   24.99 sys   5.80 rss    926 MB rc 0
+RUN mk -p:table chr1 T8            wall    1.49 user    6.49 sys   1.04 rss    632 MB rc 0
+      pass1        0.024s
+      scatter      0.131s
+      lookup       0.662s
+      replay       0.088s
+RUN fk self -p chr1 T8             wall    4.09 user   10.35 sys   2.28 rss    717 MB rc 0
+RUN mk self -p chr1 T8             wall    1.07 user    4.70 sys   1.21 rss    668 MB rc 0
+      pass1        0.026s
+      scatter      0.128s
+      sort         0.112s
+      hist         0.019s
+      w:index      0.022s
+      w:parts      0.076s
+      w:stub       0.001s
+      pass1        0.023s
+      scatter      0.124s
+      lookup       0.177s
+      replay       0.093s
+RUN fk Logex genome&chr1 T8        wall    3.11 user   10.13 sys   1.57 rss    341 MB rc 0
+RUN mk Logex genome&chr1 T8        wall    2.90 user    8.13 sys   1.56 rss    608 MB rc 0
+## genome k23 T16
+RUN fk count T16                   wall   26.51 user   76.43 sys  18.95 rss   4346 MB rc 0
+RUN mk count T16 (tmp, T parts)    wall    5.98 user   29.75 sys   8.38 rss   3624 MB rc 0
+      pass1        0.253s
+      scatter      1.292s
+      sort         1.252s
+      hist         0.095s
+      w:index      0.518s
+      w:parts      0.547s
+      w:stub       0.314s
+RUN mk count T16 (lustre, T parts) wall    6.50 user   29.90 sys  10.17 rss   3610 MB rc 0
+      pass1        0.191s
+      scatter      1.190s
+      sort         1.230s
+      hist         0.099s
+      w:index      0.993s
+      w:parts      0.747s
+      w:stub       0.402s
+RUN mk count T16 (lustre, 1 part)  wall    7.16 user   29.94 sys  19.70 rss   3572 MB rc 0
+      pass1        0.172s
+      scatter      0.945s
+      sort         1.023s
+      hist         0.094s
+      w:index      0.575s
+      w:parts      2.508s
+      w:stub       0.358s
+RUN mk count T16 (no table)        wall    3.62 user   27.35 sys   4.39 rss   3334 MB rc 0
+      pass1        0.146s
+      scatter      0.846s
+      sort         0.993s
+      hist         0.125s
+RUN fk -p:table chr1 T16           wall    7.11 user   25.97 sys   7.22 rss    929 MB rc 0
+RUN mk -p:table chr1 T16           wall    1.33 user    7.33 sys   2.51 rss    747 MB rc 0
+      pass1        0.032s
+      scatter      0.185s
+      lookup       0.418s
+      replay       0.056s
+RUN fk self -p chr1 T16            wall    4.09 user    9.81 sys   2.23 rss    720 MB rc 0
+RUN mk self -p chr1 T16            wall    1.06 user    5.10 sys   2.02 rss    738 MB rc 0
+      pass1        0.028s
+      scatter      0.175s
+      sort         0.062s
+      hist         0.010s
+      w:index      0.027s
+      w:parts      0.063s
+      w:stub       0.001s
+      pass1        0.021s
+      scatter      0.139s
+      lookup       0.106s
+      replay       0.060s
+RUN fk Logex genome&chr1 T16       wall    1.83 user    9.66 sys   1.64 rss    343 MB rc 0
+RUN mk Logex genome&chr1 T16       wall    2.43 user    8.31 sys   2.27 rss    612 MB rc 0
+
+#### mmkt_prof_rounds.407245
+file	n_seqs	total_bp	gc_pct	n_pct	min_len
+/tmp/mmkt-rounds.QYjGug/r.fa	205798	3000015161	34.66	0.00	96
+RUN fk k31 T1                wall  152.25 user  126.14 sys  25.94 rss   6580 MB rc 0
+RUN mk k31 T1 -M4            wall  189.55 user  172.21 sys  17.04 rss  12654 MB rc 0
+      hist          1.25s  (1 times)
+      pass1         5.50s  (1 times)
+      scatter      78.36s  (6 times)
+      sort         93.28s  (6 times)
+      w:index       2.16s  (1 times)
+      w:parts       5.19s  (1 times)
+      w:stub        0.24s  (1 times)
+RUN mk k31 T1 -M12           wall  195.12 user  167.36 sys  27.51 rss  21044 MB rc 0
+      hist          3.66s  (1 times)
+      pass1         5.29s  (1 times)
+      scatter      62.07s  (2 times)
+      sort        110.47s  (2 times)
+      w:index       2.88s  (1 times)
+      w:parts       6.37s  (1 times)
+      w:stub        0.34s  (1 times)
+RUN mk k31 T1 -M32           wall  229.34 user  191.35 sys  37.61 rss  25728 MB rc 0
+      hist          0.72s  (1 times)
+      pass1         7.97s  (1 times)
+      scatter      59.93s  (1 times)
+      sort        141.30s  (1 times)
+      w:index       3.10s  (1 times)
+      w:parts       6.56s  (1 times)
+      w:stub        0.33s  (1 times)
+RUN mk k23 T1 -M4            wall  210.63 user  192.18 sys  18.13 rss  10582 MB rc 0
+      hist          1.51s  (1 times)
+      pass1        10.01s  (1 times)
+      scatter      91.78s  (3 times)
+      sort         96.12s  (3 times)
+      w:index       2.13s  (1 times)
+      w:parts       3.89s  (1 times)
+      w:stub        0.41s  (1 times)
+
+#### mmkt_real.404230 (validation job bench/validate/real_reads.sh, 7 threads, TIME lines)
+host node-14-15, 7 threads, temp /tmp/mmkt-real.Jv58yt (1169G free on /tmp)
+reads /lustre/scratch122/tol/data/d/8/7/6/7/4/Malva_sylvestris/genomic_data/ddMalSylv1/pacbio/fasta/m84047_250109_115558_s1.ccs.bc2026.trim.fasta.gz
+asm   /lustre/scratch122/tol/data/d/8/7/6/7/4/Malva_sylvestris/assembly/release/GCA_965277935.2/insdc/GCA_965277935.2.fa.gz
+TIME fk_reads: 435.82s, 9092 MB peak, rc=0
+TIME mk_reads: 910.68s, 46460 MB peak, rc=0
+TIME mn_reads: 907.11s, 46307 MB peak, rc=0
+reads table: 888,381,857 entries
+TIME fk_asm_rel: 62.66s, 8905 MB peak, rc=0
+TIME mk_asm_rel: 52.29s, 6220 MB peak, rc=0
+TIME fk_sample_rel: 27.52s, 705 MB peak, rc=0
+TIME mk_sample_rel: 18.49s, 688 MB peak, rc=0
+TIME fk_asm_self: 49.89s, 8670 MB peak, rc=0
+TIME mk_asm_self: 41.28s, 9751 MB peak, rc=0
+TIME fk_logex: 43.77s, 971 MB peak, rc=0
+TIME fk_logex_h: 13.41s, 580 MB peak, rc=0
+TIME mk_logex: 49.07s, 3340 MB peak, rc=0
+TIME mk_logex_h: 20.24s, 646 MB peak, rc=0
+TIME fk_merge: 67.39s, 709 MB peak, rc=0
+TIME mk_merge: 17.60s, 1092 MB peak, rc=0
+TIME fk_merqury: 162.30s, 8905 MB peak, rc=0
+TIME mk_merqury: 166.02s, 8905 MB peak, rc=0
+TIME fk_genomescope: 5.15s, 186 MB peak, rc=0
+TIME mk_genomescope: 4.87s, 186 MB peak, rc=0
+
+#### mmkt_prof_full.408551 (bench/out/prof_scope/fullreads.sh, 8 threads, node-13-13)
+host node-13-13, reads /lustre/scratch122/tol/data/d/8/7/6/7/4/Malva_sylvestris/genomic_data/ddMalSylv1/pacbio/fasta/m84047_250109_115558_s1.ccs.bc2026.trim.fasta.gz (4.5G)
+## mmkt count k31 T8 --mem 4
+mmkt: 888381857 distinct 31-mers, 26764506641 instances
+mmkt: read 29.69s, count 779.87s, write 9.04s, total 818.60s on 8 threads, peak memory 48.13 GB
+TIME wall 820.59 s user 5637.82 sys 174.15 rss 48128268 KB
+      hist          1.50s  (1 times)
+      scatter     586.41s  (51 times)
+      w:index       1.15s  (1 times)
+      w:stub        0.38s  (1 times)
+      sort        174.60s  (51 times)
+      w:parts       7.27s  (1 times)
+      pass1        12.29s  (1 times)
+## mmkt count k31 T8 --mem 32
+mmkt: 888381857 distinct 31-mers, 26764506641 instances
+mmkt: read 33.64s, count 299.92s, write 8.95s, total 342.51s on 8 threads, peak memory 78.01 GB
+TIME wall 343.68 s user 2190.22 sys 166.75 rss 78006852 KB
+      hist          5.86s  (1 times)
+      scatter     134.57s  (7 times)
+      w:index       1.15s  (1 times)
+      w:stub        0.29s  (1 times)
+      sort        145.15s  (7 times)
+      w:parts       7.46s  (1 times)
+      pass1         9.95s  (1 times)
+
+
+#### mmkt_prof_full.408239 (first full-read job: mmkt runs failed on -M; only the mmft read time is kept)
+host node-11-1-2
+TIME mmft stats -j8: 8.01 s, 105352 KB
