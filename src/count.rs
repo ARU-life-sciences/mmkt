@@ -79,13 +79,24 @@ pub struct Counter {
     k: usize,
     threads: usize,
     memory: usize,
+    reference: Option<std::path::PathBuf>,
 }
 
 impl Counter {
     /// A counter for k-mers of length `k` (5..=32), on all available threads.
     pub fn new(k: usize) -> Result<Counter> {
         check_k(k)?;
-        Ok(Counter { k, threads: default_threads(), memory: DEFAULT_MEMORY })
+        Ok(Counter { k, threads: default_threads(), memory: DEFAULT_MEMORY, reference: None })
+    }
+
+    /// The reference FASTA that CRAM inputs' mapped reads are stored
+    /// against, for [`count_files`](Counter::count_files) (see
+    /// [`ReadOptions::reference`](crate::ReadOptions::reference); without
+    /// one, the file named by the CRAM header's `@SQ UR:` tags, or the
+    /// copies in `REF_PATH`).
+    pub fn reference(mut self, fasta: impl Into<std::path::PathBuf>) -> Counter {
+        self.reference = Some(fasta.into());
+        self
     }
 
     /// About how many bytes the k-mer sorting buffer may take (FastK's
@@ -128,13 +139,15 @@ impl Counter {
         let pool = self.pool()?;
         let (words32, mode) = choose(self.k);
         if mode.rescan || std::env::var_os("MMKT_STREAM").is_some_and(|v| v == "0") {
-            let seqs = Sequences::read_files(paths, self.threads)?;
+            let opts = crate::ReadOptions { threads: self.threads, reference: self.reference.clone() };
+            let seqs = Sequences::read_files_with(paths, &opts)?;
             return Ok(pool.install(|| count_in_memory(self.k, self.threads, Input::Owned(seqs), self.memory)));
         }
+        let r = self.reference.as_deref();
         if words32 {
-            count_streamed::<u32, 16, P>(self.k, self.threads, self.memory, mode, paths, &pool)
+            count_streamed::<u32, 16, P>(self.k, self.threads, self.memory, mode, paths, r, &pool)
         } else {
-            count_streamed::<u64, 8, P>(self.k, self.threads, self.memory, mode, paths, &pool)
+            count_streamed::<u64, 8, P>(self.k, self.threads, self.memory, mode, paths, r, &pool)
         }
     }
 
@@ -1346,7 +1359,16 @@ fn choose(k: usize) -> (bool, Mode) {
 /// ([`Sequences::read_files_batched`]), each counted into a [`Filler`] with
 /// the same buckets. If the input fits in one batch it is counted as
 /// [`engine`] counts a set in memory.
-fn count_streamed<W: Storable, const N: usize, P: AsRef<Path>>(k: usize, threads: usize, memory: usize, mode: Mode, paths: &[P], pool: &rayon::ThreadPool) -> Result<Counts> {
+#[allow(clippy::too_many_arguments)]
+fn count_streamed<W: Storable, const N: usize, P: AsRef<Path>>(
+    k: usize,
+    threads: usize,
+    memory: usize,
+    mode: Mode,
+    paths: &[P],
+    reference: Option<&Path>,
+    pool: &rayon::ThreadPool,
+) -> Result<Counts> {
     let words = ((memory / std::mem::size_of::<W>()) as u64).max(1);
     let target = words as usize;
     // bigger than a batch: sized as for a few batches
@@ -1362,7 +1384,7 @@ fn count_streamed<W: Storable, const N: usize, P: AsRef<Path>>(k: usize, threads
         Ok(batch)
     };
     let mut b = Batcher { target, overlap: k - 1, sink: &mut sink, handed: 0 };
-    let last = Sequences::read_files_batched(paths, threads, &mut b)?;
+    let last = Sequences::read_files_batched(paths, threads, reference, &mut b)?;
     Ok(pool.install(|| match filler {
         None => engine::<W, N>(k, threads, Input::Owned(last), memory, mode),
         Some(mut f) => {
@@ -1430,6 +1452,10 @@ fn engine<W: Storable, const N: usize>(k: usize, threads: usize, seqs: Input, me
         }
         ph.mark("scatter");
         let (l, c) = lay.sort(&mut buf, &mut cs, &mut ends, &st, &scratch);
+        // each bucket's distinct k-mers stay at its start; the rest of the
+        // bucket, written by the scatter, is not needed again
+        let gaps: Vec<_> = (0..nb).map(|b| st[b] + l[b]..st[b + 1]).collect();
+        buf.release(&gaps);
         ph.mark("sort");
         start.copy_from_slice(&st[..nb]);
         len = l;

@@ -166,7 +166,8 @@ the crate docs, and every help says what the command's example inputs are.
 4. Logex (expression parser and multi-table merge) + `merge`.
 5. Shim binaries; switch ploidyspec over and check its outputs are unchanged.
 6. u128 words (k <= 64); native formats; engine 2 for read sets; `-c`, `-bc`;
-   BAM/CRAM input; Python bindings if ploidyspec wants in-process counting.
+   Python bindings if ploidyspec wants in-process counting. (SAM/BAM/CRAM
+   input: done, with mmst.)
 
 ## Status
 
@@ -245,11 +246,39 @@ See bottom of this file and `~/hub/projects/mmkt.md`.
   - bench/validate/real_reads.sh on the final build (T7, node-13-27): all 51
     comparisons identical, the only DIFFs FastK's (FK-43, FK-24). Faster than
     FastK at every step (reads 1.7x, -p:TABLE 3.9-11x, -p 1.4x, Logex
-    2.7-4.0x, Fastmerge 3.3x). Open: assembly count+self -p peaks at 11.2 GB
-    (9.5 on 2067aeb, FastK 8.5); compat count's -M12 peaks at 24 GB on reads.
+    2.7-4.0x, Fastmerge 3.3x). Open: compat count's -M12 peaks at 24 GB on
+    reads. (The assembly count+self -p peak of 11.2 GB is fixed, below.)
   - Not done: super-mer bins (breaks the bucket layout; hashing removed the
     repeat cost), 2-bit input (input no longer held), reusing the scatter
     between count and self -p (~3% at T1).
+
+- 2026-12-03 (evening): self-profile memory; SAM/BAM/CRAM input.
+  - The one-round sort left each bucket's unused tail resident (604 M k-mers,
+    370 M distinct: 1.74 GiB) through the profile. Those pages are now given
+    back after the sort (madvise; util::Buf::release): assembly count+self -p
+    peak 11.24 -> 9.51-9.56 GiB, as 2067aeb (FastK 8.5); outputs identical
+    (bench/perf/selfprof_mem.sh; mmkt_spm* in reports/perf_results/runs.txt).
+  - SAM/BAM/CRAM read with mmst 0.2.2 (src/seqs/align.rs), sniffed by content;
+    FastK's rules (see Deliberate differences); CRAM references from
+    --reference, the @SQ UR file, or REF_PATH by M5 (as htslib). Decoded on
+    its own thread, overlapping the count. tests/align.rs writes SAM, BGZF
+    SAM, BAM and CRAM 3.0/3.1 and checks records, bases and counts against
+    FASTA, plus REF_PATH and errors. New FastK bugs FK-44 (SAM), FK-45 (CRAM).
+  - bench/perf/count_aln.sh, k31 -t1 T7, hist and table entries identical to
+    FastK: ddMalSylv1 HiFi BAM (9 GB) 205 s vs FastK 275 s (mmkt on the
+    FASTA copy 183 s; 23 GB peak, FastK 9); Hi-C CRAM, first 2 GB (4,120
+    containers) 90 s vs 157 s. Before the overlap the BAM took 268 s:
+    mmst's BAM reader inflates ~0.8 GB/s on 7 threads (note left for mmst).
+  - mmst 0.2.2 (its faster BAM reader; it also turns on flate2's
+    runtime_detection, without which zlib-rs inflated without AVX2, mmft's
+    gzip reading included). Same node (node-14-20), both versions twice:
+    decoding the BAM alone 54.0/52.1 -> 28.9/28.2 s (user 230 -> 165 s), the
+    count 176/189 -> 167/171 s (user 994 -> 876 s), outputs identical. Peak
+    22.9 -> 26.1 GB: mmst's own part is 0.6 GB (decoding alone 2.44 -> 3.01
+    GB); the FASTA copy peaks at 24.8 GB, so the rest is probably where
+    batches fall (not pinned down). FASTA.gz: no clear change (wall noise
+    149 vs 192 s with equal user time). Logs: mmkt_mmst022, mmkt_bamphase,
+    mmkt_readrss in reports/perf_results/runs.txt.
 
 ## Deliberate differences from FastK
 
@@ -262,6 +291,16 @@ otherwise identical. Regression tests: tests/regress.rs.
   types are allowed, and inputs are never deleted (FK-01). Inputs with no
   k-mer give valid empty outputs instead of a segfault (FK-06).
   Multi-line FASTQ is an error, not misparsed (FK-15).
+- SAM, BAM and CRAM (read with mmst; FK-28): secondary and supplementary
+  records are skipped in CRAM too (FastK keeps them there, FK-45c, so the
+  same records count alike in all three formats); records without SEQ are
+  skipped in SAM as in BAM, and one-letter names and records without tags
+  are read (FastK stops, FK-44); CRAM 3.1, files of any number of
+  containers, and reference-based CRAM (with `--reference`, the UR tag's
+  file, or REF_PATH by M5, as htslib) are read (FastK fails or crashes,
+  FK-45a/b). SAM bases keep FastK's
+  table (N and most IUPAC letters read as `a`), so SAM counts match
+  FastK's; in BAM and CRAM, N breaks k-mers, as in FastK. Not from stdin.
 - No temp files (FK-02); a failed run never deletes earlier outputs (FK-07).
 - Outputs are written so a stub on disk means a complete output: the old
   stub is removed first, parts written, the stub written last via rename
@@ -293,5 +332,5 @@ otherwise identical. Regression tests: tests/regress.rs.
   at 32767), so a huge `-hL:H` needs one histogram's memory; when even that
   fails it says FastK's "Out of memory (Allocating histogram)".
 - Still to do from the review: a memory preflight (M-7), case-sensitive
-  `-c` and FastK's BAM flag rules when those land (FK-27, FK-28),
+  `-c` when it lands (FK-27),
   magic/version/checksum in native formats.

@@ -42,8 +42,7 @@
 //! outputs, and refuses the output name. They are listed in the
 //! repository's `PLAN.md` ("Deliberate differences from FastK"). Not yet
 //! supported: FastK's homopolymer compression (`-c`), bar codes (`-bc`),
-//! SAM/BAM/CRAM and Dazzler database input, 1-code output (`-1`), and
-//! k above 32.
+//! Dazzler database input, 1-code output (`-1`), and k above 32.
 //!
 //! ## FastK programs, mmkt commands and this library
 //!
@@ -96,8 +95,12 @@
 //! Functions that open files take the prefix with or without the
 //! extension. The stub is written last, so a stub on disk means a complete
 //! output. Inputs are FASTA, FASTQ or GenBank/EMBL, plain, gzip, BGZF or
-//! zstd (detected from the bytes, not the name), read with
-//! [mmft](https://docs.rs/mmft).
+//! zstd, read with [mmft](https://docs.rs/mmft), or SAM, BAM or CRAM, read
+//! with [mmst](https://docs.rs/mmst) (all detected from the bytes, not the
+//! name). From alignment files, secondary and supplementary records are
+//! skipped and the rest taken as stored, as FastK does; a CRAM's mapped
+//! reads need its reference ([`ReadOptions::reference`],
+//! [`Counter::reference`]).
 //!
 //! ## Conventions
 //!
@@ -530,6 +533,6 @@ pub use error::{Error, Result};
 pub use hist::{print_hist, HistStyle, Histogram, HistOptions, MAX_COUNT};
 pub use kmer::{Kmer, MAX_K, MIN_K};
 pub use profile::{decode_profile, encode_profile, print_profiles, KmerCounts, ProfStyle, ProfileOptions, Profiles};
-pub use seqs::Sequences;
+pub use seqs::{ReadOptions, Sequences};
 pub use table::{print_table, Table, TableStyle};
 pub use util::default_threads;

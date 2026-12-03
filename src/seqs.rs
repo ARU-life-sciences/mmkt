@@ -1,9 +1,10 @@
 //! Sequences held in memory: all bases of all records in one arena.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::{Error, Result};
 
+mod align;
 mod par;
 
 /// Where [`Sequences::read_files_batched`] hands its batches.
@@ -13,7 +14,7 @@ pub(crate) struct Batcher<'f> {
     /// bases of a record cut at a batch's end that the next batch repeats
     pub(crate) overlap: usize,
     /// takes a batch, and gives back a set whose memory is used again
-    pub(crate) sink: &'f mut dyn FnMut(Sequences) -> anyhow::Result<Sequences>,
+    pub(crate) sink: &'f mut (dyn FnMut(Sequences) -> anyhow::Result<Sequences> + Send),
     /// records (or pieces of records) handed over so far
     pub(crate) handed: usize,
 }
@@ -27,6 +28,19 @@ impl Batcher<'_> {
         back.ends.clear();
         Ok(back)
     }
+}
+
+/// How [`Sequences::read_files_with`] reads.
+#[derive(Clone, Debug, Default)]
+pub struct ReadOptions {
+    /// Threads (0 = [`default_threads`](crate::default_threads)).
+    pub threads: usize,
+    /// The reference FASTA (plain, gzip, or BGZF; read through its `.fai`
+    /// if it has one, else into memory) that CRAM files' mapped reads are
+    /// stored against. Without one, as samtools finds it: the file named by
+    /// a CRAM header's `@SQ UR:` tags, if it exists, or else the copies
+    /// named by its `@SQ M5:` tags in `REF_PATH`'s local directories.
+    pub reference: Option<PathBuf>,
 }
 
 /// A set of sequences (reads, contigs, chromosomes) in input order, held
@@ -88,16 +102,30 @@ impl Sequences {
     /// # Ok(()) }
     /// ```
     pub fn read_files<P: AsRef<Path>>(paths: &[P], threads: usize) -> Result<Sequences> {
+        Sequences::read_files_with(paths, &ReadOptions { threads, reference: None })
+    }
+
+    /// [`read_files`](Sequences::read_files) with [`ReadOptions`]: for
+    /// CRAM, the reference its mapped reads are stored against.
+    ///
+    /// ```no_run
+    /// # fn main() -> mmkt::Result<()> {
+    /// use mmkt::{ReadOptions, Sequences};
+    /// let opts = ReadOptions { threads: 8, reference: Some("asm.fa".into()) };
+    /// let reads = Sequences::read_files_with(&["hic.cram"], &opts)?;
+    /// # Ok(()) }
+    /// ```
+    pub fn read_files_with<P: AsRef<Path>>(paths: &[P], opts: &ReadOptions) -> Result<Sequences> {
         let mut s = Sequences::new();
         for p in paths {
-            s.read_file(p.as_ref(), threads)?;
+            s.read_file_with(p.as_ref(), opts.threads, opts.reference.as_deref(), None)?;
         }
         Ok(s)
     }
 
     /// Appends every record of one file.
     pub fn read_file(&mut self, path: impl AsRef<Path>, threads: usize) -> Result<()> {
-        self.read_file_with(path.as_ref(), threads, None)
+        self.read_file_with(path.as_ref(), threads, None, None)
     }
 
     /// Reads files as [`read_files`](Sequences::read_files) does, but hands
@@ -106,10 +134,15 @@ impl Sequences {
     /// batch then starts with the record's last `b.overlap` bases again, so
     /// that with an overlap of k - 1 every k-mer is in exactly one batch
     /// (right for counting, not for profiles).
-    pub(crate) fn read_files_batched<P: AsRef<Path>>(paths: &[P], threads: usize, b: &mut Batcher) -> Result<Sequences> {
+    pub(crate) fn read_files_batched<P: AsRef<Path>>(
+        paths: &[P],
+        threads: usize,
+        reference: Option<&Path>,
+        b: &mut Batcher,
+    ) -> Result<Sequences> {
         let mut s = Sequences::new();
         for p in paths {
-            s.read_file_with(p.as_ref(), threads, Some(b))?;
+            s.read_file_with(p.as_ref(), threads, reference, Some(b))?;
             if s.bases.len() >= b.target {
                 // between files: whole records only
                 s = b.hand_over(s).map_err(|e| Error::Input { path: p.as_ref().to_path_buf(), source: e })?;
@@ -118,7 +151,7 @@ impl Sequences {
         Ok(s)
     }
 
-    fn read_file_with(&mut self, path: &Path, threads: usize, batch: Option<&mut Batcher>) -> Result<()> {
+    fn read_file_with(&mut self, path: &Path, threads: usize, reference: Option<&Path>, batch: Option<&mut Batcher>) -> Result<()> {
         let input = |e: anyhow::Error| Error::Input { path: path.to_path_buf(), source: e };
         let stdin = path == Path::new("-");
         let size = match stdin {
@@ -130,6 +163,10 @@ impl Sequences {
             },
         };
         let threads = crate::util::threads_or_default(threads);
+        // SAM, BAM and CRAM, told by their first bytes (not from stdin)
+        if !stdin && let Some(kind) = align::sniff(path).map_err(input)? {
+            return align::read(self, path, kind, threads, reference, batch).map_err(input);
+        }
         // in batches even on one thread, so that memory stays bounded
         let res = if (threads > 1 || batch.is_some()) && size.is_none_or(|n| n >= par::MIN_SIZE) {
             par::read_file(self, path, stdin, size, threads, batch)
@@ -140,7 +177,13 @@ impl Sequences {
             }
             mmft::open_with_threads(path, threads.clamp(1, 8)).and_then(|mut r| self.append(&mut r))
         };
-        res.map_err(input)
+        res.map_err(|e| match stdin {
+            // a parse error at the start of stdin may be an alignment file
+            true if e.to_string().contains("at byte 0") => {
+                input(anyhow::anyhow!("{e:#} (SAM, BAM and CRAM are read only from files, not stdin)"))
+            }
+            _ => input(e),
+        })
     }
 
     /// Appends the rest of `r`'s records, one at a time on this thread.

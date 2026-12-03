@@ -2879,3 +2879,369 @@ Genome Unique Length          336,566,153 bp    337,541,533 bp
 Model Fit                     82.1694%          97.828%
 Read Error Rate               0.073987%         0.073987%
 ### overall rc=1  (16:18:30)
+
+#### mmkt_spm.578806
+host node-14-12  AMD EPYC 7713 64-Core Processor, 7 threads, input /lustre/scratch122/tol/data/d/8/7/6/7/4/Malva_sylvestris/assembly/release/GCA_965277935.2/insdc/GCA_965277935.2.fa.gz
+RUN old        rep 1 wall   31.71 peak   9.50 GiB rc 0 md5 fd9eb6ded9
+      pass1          0.227s  peak during   0.61 GiB
+      scatter        1.607s  peak during   4.53 GiB
+      sort           3.719s  peak during   8.33 GiB
+      scatter        0.391s  peak during   8.47 GiB
+      sort           0.517s  peak during   8.91 GiB
+      hist           1.159s  peak during   8.19 GiB
+      w:index        0.536s  peak during   4.46 GiB
+      w:parts        0.958s  peak during   4.47 GiB
+      w:stub         0.308s  peak during   4.59 GiB
+      pass1          0.311s  peak during   4.34 GiB
+      scatter        1.529s  peak during   8.34 GiB
+      lookup        12.650s  peak during   8.37 GiB
+      replay         1.401s  peak during   9.49 GiB
+      scatter        0.466s  peak during   9.50 GiB
+      lookup         1.752s  peak during   9.50 GiB
+      replay         0.461s  peak during   9.50 GiB
+      (after)                peak during   9.22 GiB
+RUN new        rep 1 wall   27.97 peak  11.25 GiB rc 0 md5 fd9eb6ded9
+      pass1          0.317s  peak during   0.69 GiB
+      scatter        1.656s  peak during   5.13 GiB
+      sort           2.405s  peak during   6.08 GiB
+      hist           0.275s  peak during   6.08 GiB
+      w:index        0.384s  peak during   6.10 GiB
+      w:parts        0.813s  peak during   6.21 GiB
+      w:stub         0.190s  peak during   6.21 GiB
+      pass1          0.251s  peak during   6.09 GiB
+      scatter        1.573s  peak during  10.07 GiB
+      lookup        13.109s  peak during  10.13 GiB
+      replay         1.325s  peak during  11.24 GiB
+      scatter        0.570s  peak during  11.25 GiB
+      lookup         1.735s  peak during  11.25 GiB
+      replay         0.396s  peak during  11.25 GiB
+      profile       19.666s  peak during  11.18 GiB
+      encode         0.682s  peak during   7.25 GiB
+      (after)                peak during   6.92 GiB
+RUN old        rep 2 wall   31.61 peak   9.52 GiB rc 0 md5 fd9eb6ded9
+      pass1          0.288s  peak during   0.57 GiB
+      scatter        1.694s  peak during   4.57 GiB
+      sort           3.964s  peak during   8.44 GiB
+      scatter        0.412s  peak during   8.47 GiB
+      sort           0.530s  peak during   8.91 GiB
+      hist           1.075s  peak during   8.17 GiB
+      w:index        0.413s  peak during   4.46 GiB
+      w:parts        0.937s  peak during   4.51 GiB
+      w:stub         0.285s  peak during   4.64 GiB
+      pass1          0.286s  peak during   4.39 GiB
+      scatter        1.622s  peak during   8.31 GiB
+      lookup        11.947s  peak during   8.39 GiB
+      replay         1.458s  peak during   9.48 GiB
+      scatter        0.488s  peak during   9.52 GiB
+      lookup         1.638s  peak during   9.52 GiB
+      replay         0.731s  peak during   9.52 GiB
+      (after)                peak during   9.34 GiB
+RUN new        rep 2 wall   28.50 peak  11.24 GiB rc 0 md5 fd9eb6ded9
+      pass1          0.262s  peak during   0.64 GiB
+      scatter        1.725s  peak during   5.11 GiB
+      sort           2.685s  peak during   6.08 GiB
+      hist           0.496s  peak during   6.09 GiB
+      w:index        0.582s  peak during   6.07 GiB
+      w:parts        0.685s  peak during   6.20 GiB
+      w:stub         0.153s  peak during   6.20 GiB
+      pass1          0.337s  peak during   6.08 GiB
+      scatter        1.477s  peak during   9.92 GiB
+      lookup        11.911s  peak during  10.12 GiB
+      replay         1.370s  peak during  11.24 GiB
+      scatter        0.525s  peak during  11.24 GiB
+      lookup         1.728s  peak during  11.24 GiB
+      replay         0.600s  peak during  11.24 GiB
+      profile       18.832s  peak during  11.05 GiB
+      encode         0.839s  peak during   7.24 GiB
+      (after)                peak during   7.24 GiB
+
+#### mmkt_spm2.579483
+host node-14-26  AMD EPYC 7713 64-Core Processor, 7 threads, input /lustre/scratch122/tol/data/d/8/7/6/7/4/Malva_sylvestris/assembly/release/GCA_965277935.2/insdc/GCA_965277935.2.fa.gz
+RUN old        rep 1 wall   39.90 peak   9.54 GiB rc 0 md5 fd9eb6ded9
+      pass1          0.292s  peak during   0.63 GiB
+      scatter        3.135s  peak during   4.57 GiB
+      sort           5.376s  peak during   8.41 GiB
+      scatter        0.431s  peak during   8.46 GiB
+      sort           0.519s  peak during   8.89 GiB
+      hist           1.273s  peak during   8.54 GiB
+      w:index        1.020s  peak during   4.47 GiB
+      w:parts        1.969s  peak during   4.53 GiB
+      w:stub         0.328s  peak during   4.65 GiB
+      pass1          0.220s  peak during   4.41 GiB
+      scatter        2.230s  peak during   8.37 GiB
+      lookup        14.197s  peak during   8.42 GiB
+      replay         1.141s  peak during   9.53 GiB
+      scatter        0.424s  peak during   9.54 GiB
+      lookup         2.127s  peak during   9.54 GiB
+      replay         0.580s  peak during   9.54 GiB
+      (after)                peak during   9.19 GiB
+RUN before     rep 1 wall   40.43 peak  11.26 GiB rc 0 md5 fd9eb6ded9
+      pass1          0.272s  peak during   0.59 GiB
+      scatter        1.937s  peak during   5.10 GiB
+      sort           2.220s  peak during   6.02 GiB
+      hist           0.277s  peak during   6.06 GiB
+      w:index        0.266s  peak during   6.07 GiB
+      w:parts        0.903s  peak during   6.17 GiB
+      w:stub         0.158s  peak during   6.17 GiB
+      pass1          0.356s  peak during   6.17 GiB
+      scatter        2.466s  peak during  10.03 GiB
+      lookup        23.000s  peak during  10.13 GiB
+      replay         1.276s  peak during  11.25 GiB
+      scatter        0.470s  peak during  11.26 GiB
+      lookup         1.723s  peak during  11.26 GiB
+      replay         0.437s  peak during  11.26 GiB
+      profile       31.052s  peak during  11.26 GiB
+      encode         0.774s  peak during   7.26 GiB
+      (after)                peak during   6.98 GiB
+RUN fix        rep 1 wall   34.66 peak   9.51 GiB rc 0 md5 fd9eb6ded9
+      pass1          0.319s  peak during   0.66 GiB
+      scatter        2.215s  peak during   5.11 GiB
+      sort           2.375s  peak during   6.08 GiB
+      hist           0.294s  peak during   4.35 GiB
+      w:index        0.401s  peak during   4.36 GiB
+      w:parts        1.517s  peak during   4.45 GiB
+      w:stub         0.174s  peak during   4.45 GiB
+      pass1          0.357s  peak during   4.33 GiB
+      scatter        3.149s  peak during   8.30 GiB
+      lookup        15.038s  peak during   8.39 GiB
+      replay         1.311s  peak during   9.47 GiB
+      scatter        0.675s  peak during   9.51 GiB
+      lookup         1.896s  peak during   9.51 GiB
+      replay         0.578s  peak during   9.51 GiB
+      profile       24.479s  peak during   9.28 GiB
+      encode         0.914s  peak during   5.51 GiB
+      (after)                peak during   5.31 GiB
+RUN old        rep 2 wall   33.48 peak   9.52 GiB rc 0 md5 fd9eb6ded9
+      pass1          0.220s  peak during   0.62 GiB
+      scatter        2.106s  peak during   4.52 GiB
+      sort           4.186s  peak during   8.41 GiB
+      scatter        0.406s  peak during   8.47 GiB
+      sort           0.480s  peak during   8.88 GiB
+      hist           1.149s  peak during   8.52 GiB
+      w:index        0.745s  peak during   4.49 GiB
+      w:parts        0.948s  peak during   4.51 GiB
+      w:stub         0.416s  peak during   4.64 GiB
+      pass1          0.287s  peak during   4.39 GiB
+      scatter        2.041s  peak during   8.37 GiB
+      lookup        11.925s  peak during   8.40 GiB
+      replay         1.155s  peak during   9.46 GiB
+      scatter        0.466s  peak during   9.52 GiB
+      lookup         1.869s  peak during   9.52 GiB
+      replay         0.675s  peak during   9.52 GiB
+      (after)                peak during   9.04 GiB
+RUN before     rep 2 wall   26.37 peak  11.23 GiB rc 0 md5 fd9eb6ded9
+      pass1          0.282s  peak during   0.65 GiB
+      scatter        1.832s  peak during   5.12 GiB
+      sort           2.035s  peak during   6.07 GiB
+      hist           0.259s  peak during   6.07 GiB
+      w:index        0.274s  peak during   6.08 GiB
+      w:parts        0.810s  peak during   6.18 GiB
+      w:stub         0.190s  peak during   6.18 GiB
+      pass1          0.233s  peak during   6.11 GiB
+      scatter        1.901s  peak during  10.05 GiB
+      lookup        11.502s  peak during  10.10 GiB
+      replay         1.132s  peak during  11.18 GiB
+      scatter        0.369s  peak during  11.23 GiB
+      lookup         1.422s  peak during  11.23 GiB
+      replay         0.490s  peak during  11.23 GiB
+      profile       18.013s  peak during  11.08 GiB
+      encode         0.652s  peak during   7.23 GiB
+      (after)                peak during   6.45 GiB
+RUN fix        rep 2 wall   30.05 peak   9.56 GiB rc 0 md5 fd9eb6ded9
+      pass1          0.189s  peak during   0.65 GiB
+      scatter        1.826s  peak during   5.14 GiB
+      sort           2.415s  peak during   6.09 GiB
+      hist           0.234s  peak during   4.37 GiB
+      w:index        0.264s  peak during   4.34 GiB
+      w:parts        0.961s  peak during   4.50 GiB
+      w:stub         0.167s  peak during   4.50 GiB
+      pass1          0.267s  peak during   4.37 GiB
+      scatter        1.736s  peak during   8.29 GiB
+      lookup        13.763s  peak during   8.43 GiB
+      replay         1.478s  peak during   9.56 GiB
+      scatter        0.616s  peak during   9.56 GiB
+      lookup         1.622s  peak during   9.56 GiB
+      replay         0.490s  peak during   9.56 GiB
+      profile       21.145s  peak during   9.49 GiB
+      encode         0.728s  peak during   5.56 GiB
+      (after)                peak during   5.04 GiB
+
+
+#### mmkt_aln.582507
+host node-13-12  AMD EPYC 7713 64-Core Processor, 7 threads, input /lustre/scratch122/tol/data/d/8/7/6/7/4/Malva_sylvestris/genomic_data/ddMalSylv1/pacbio/m84047_250109_115558_s1.ccs.bc2026.bam
+RUN fastk  wall   237.02 user    857.77 sys   102.24 rss   9141 MB rc 0
+      hist    80f9f91b9fcc5663945adb01b75f1f56
+      entries 41bb457564e40257b64f9c12451a9ed2
+      table parts 6.22 GB
+RUN mmkt   wall   268.04 user    944.40 sys   175.08 rss  24189 MB rc 0
+      hist    80f9f91b9fcc5663945adb01b75f1f56
+      entries 41bb457564e40257b64f9c12451a9ed2
+      table parts 6.22 GB
+host node-13-12  AMD EPYC 7713 64-Core Processor, 7 threads, input /lustre/scratch122/tol/data/d/8/7/6/7/4/Malva_sylvestris/genomic_data/ddMalSylv1/hic-arima2/47489_4#1.cram (first 2000335337 bytes)
+RUN fastk  wall   156.77 user    413.92 sys    61.14 rss   9931 MB rc 0
+      hist    00bea380b194ea1136d3481316ff3f59
+      entries 771fd7e25eeba42de2c416d0fa179168
+      table parts 5.74 GB
+RUN mmkt   wall    90.43 user    249.15 sys   118.61 rss  22232 MB rc 0
+      hist    00bea380b194ea1136d3481316ff3f59
+      entries 771fd7e25eeba42de2c416d0fa179168
+      table parts 5.74 GB
+
+#### mmkt_bamread.585192
+flags T7 window 2x: 1838066 records, 0 bases, 2138 chunks, 51.5s
+seq T7 window 2x: 1838066 records, 26819829521 bases, 2138 chunks, 61.4s
+seq T7 window 8x: 1838066 records, 26819829521 bases, 2138 chunks, 68.6s
+## readtime BAM
+read 69.144 s  records 1838066  bases 26819829521  digest 64fdad0a20b4c028  (digest 6.10 s, free 3.38 s)
+## readtime FASTA
+read 10.146 s  records 1838066  bases 26819648621  digest f03120a89f552038  (digest 4.66 s, free 2.95 s)
+## count BAM
+  hashadd      0.295s
+  scatter      0.262s
+  hashadd      0.263s
+  scatter      0.251s
+  hashadd      0.251s
+  pass1        2.717s
+  scatter      0.373s
+  hashadd      0.397s
+  scatter      0.255s
+  hashadd      0.334s
+  scatter      0.248s
+  hashadd      0.332s
+  scatter      0.281s
+  hashadd      0.342s
+  scatter      0.268s
+  hashadd      0.299s
+  scatter      0.266s
+  hashadd      0.369s
+  scatter      0.220s
+  hashadd      0.265s
+  scatter      0.230s
+  hashadd      0.187s
+  gather      16.884s
+  hist         0.484s
+  w:index      0.712s
+  w:parts      6.837s
+  w:stub       0.149s
+mmkt: 888412641 distinct 31-mers, 26764687541 instances
+mmkt: read and count 253.54s, write 7.81s, total 261.35s on 7 threads, peak memory 24.72 GB
+263.33 s 24715412 KB
+
+#### mmkt_aln3.588782
+host node-13-19  AMD EPYC 7713 64-Core Processor, 7 threads, input /lustre/scratch122/tol/data/d/8/7/6/7/4/Malva_sylvestris/genomic_data/ddMalSylv1/pacbio/m84047_250109_115558_s1.ccs.bc2026.bam
+RUN fastk  wall   274.75 user    915.59 sys   102.99 rss   9141 MB rc 0
+      hist    80f9f91b9fcc5663945adb01b75f1f56
+      entries 41bb457564e40257b64f9c12451a9ed2
+      table parts 6.22 GB
+RUN mmkt   wall   205.27 user   1054.28 sys   157.47 rss  23024 MB rc 0
+      hist    80f9f91b9fcc5663945adb01b75f1f56
+      entries 41bb457564e40257b64f9c12451a9ed2
+      table parts 6.22 GB
+## mmkt on the FASTA copy
+32debe0a0beb7bcdd671d92d8fc9169f  -
+
+#### mmkt_mmst022.598725
+host node-13-25  AMD EPYC 7713 64-Core Processor, 7 threads, input /lustre/scratch122/tol/data/d/8/7/6/7/4/Malva_sylvestris/genomic_data/ddMalSylv1/pacbio/m84047_250109_115558_s1.ccs.bc2026.bam
+RUN fastk          wall   271.98 user    796.65 sys   104.21 rss   9142 MB rc 0
+      hist    80f9f91b9fcc5663945adb01b75f1f56
+      entries 41bb457564e40257b64f9c12451a9ed2
+      table parts 6.22 GB
+RUN mmkt-mmst021   wall   239.56 user    934.28 sys   153.03 rss  22929 MB rc 0
+      hist    80f9f91b9fcc5663945adb01b75f1f56
+      entries 41bb457564e40257b64f9c12451a9ed2
+      table parts 6.22 GB
+RUN mmkt-mmst022   wall   254.17 user    940.80 sys   173.33 rss  26186 MB rc 0
+      hist    80f9f91b9fcc5663945adb01b75f1f56
+      entries 41bb457564e40257b64f9c12451a9ed2
+      table parts 6.22 GB
+host node-13-25  AMD EPYC 7713 64-Core Processor, 7 threads, input /lustre/scratch122/tol/data/d/8/7/6/7/4/Malva_sylvestris/genomic_data/ddMalSylv1/hic-arima2/47489_4#1.cram (first 2000335337 bytes)
+RUN mmkt-mmst021   wall   114.50 user    282.35 sys   124.24 rss  23859 MB rc 0
+      hist    00bea380b194ea1136d3481316ff3f59
+      entries 771fd7e25eeba42de2c416d0fa179168
+      table parts 5.74 GB
+RUN mmkt-mmst022   wall   112.44 user    295.44 sys   157.04 rss  23869 MB rc 0
+      hist    00bea380b194ea1136d3481316ff3f59
+      entries 771fd7e25eeba42de2c416d0fa179168
+      table parts 5.74 GB
+## the gzipped FASTA copy
+RUN mmkt-mmst021 wall 217.11 user 804.03 sys 150.88 rss 25387836 KB
+32debe0a0beb7bcdd671d92d8fc9169f  -
+RUN mmkt-mmst022 wall 202.87 user 773.34 sys 118.35 rss 25407696 KB
+32debe0a0beb7bcdd671d92d8fc9169f  -
+
+#### mmkt_bamphase.601279
+host node-14-20
+021 READ wall 54.03 user 230.63 sys 20.09 records 1838066 bases 26819829521
+022 READ wall 28.91 user 167.99 sys 13.94 records 1838066 bases 26819829521
+021 READ wall 52.13 user 228.32 sys 16.28 records 1838066 bases 26819829521
+022 READ wall 28.16 user 162.89 sys 12.99 records 1838066 bases 26819829521
+RUN 021 bam wall 176.06 user 983.79 sys 72.77 rss 22944 MB hist 80f9f91b
+      gather        15.15s  (1 times)
+      hashadd       63.01s  (199 times)
+      hist           0.43s  (1 times)
+      pass1         17.67s  (17 times)
+      scatter       59.77s  (201 times)
+      sortmerge      6.40s  (2 times)
+      tohash        10.07s  (1 times)
+      w:index        0.42s  (1 times)
+      w:parts        1.67s  (1 times)
+      w:stub         0.15s  (1 times)
+RUN 022 bam wall 167.46 user 869.57 sys 90.90 rss 26102 MB hist 80f9f91b
+      gather        13.10s  (1 times)
+      hashadd       46.13s  (184 times)
+      hist           0.74s  (1 times)
+      pass1         20.34s  (17 times)
+      scatter       57.58s  (186 times)
+      sortmerge     11.36s  (2 times)
+      tohash        12.23s  (1 times)
+      w:index        0.66s  (1 times)
+      w:parts        3.71s  (1 times)
+      w:stub         0.15s  (1 times)
+RUN 021 bam wall 188.98 user 1004.50 sys 85.69 rss 22966 MB hist 80f9f91b
+      gather        18.95s  (1 times)
+      hashadd       65.03s  (199 times)
+      hist           0.55s  (1 times)
+      pass1         20.36s  (17 times)
+      scatter       59.73s  (201 times)
+      sortmerge      7.17s  (2 times)
+      tohash        12.87s  (1 times)
+      w:index        0.55s  (1 times)
+      w:parts        1.71s  (1 times)
+      w:stub         0.14s  (1 times)
+RUN 022 bam wall 171.14 user 882.56 sys 89.36 rss 26127 MB hist 80f9f91b
+      gather        16.39s  (1 times)
+      hashadd       46.27s  (184 times)
+      hist           0.59s  (1 times)
+      pass1         22.37s  (17 times)
+      scatter       56.95s  (186 times)
+      sortmerge     12.34s  (2 times)
+      tohash        12.28s  (1 times)
+      w:index        0.77s  (1 times)
+      w:parts        1.72s  (1 times)
+      w:stub         0.14s  (1 times)
+RUN 021 gz wall 149.09 user 785.84 sys 70.51 rss 24803 MB hist 32debe0a
+      gather        14.73s  (1 times)
+      hashadd       43.53s  (176 times)
+      hist           0.37s  (1 times)
+      pass1         18.18s  (17 times)
+      scatter       43.13s  (178 times)
+      sortmerge     12.13s  (2 times)
+      tohash        12.90s  (1 times)
+      w:index        1.04s  (1 times)
+      w:parts        1.73s  (1 times)
+      w:stub         0.14s  (1 times)
+RUN 022 gz wall 191.82 user 796.33 sys 75.14 rss 24793 MB hist 32debe0a
+      gather        28.26s  (1 times)
+      hashadd       57.35s  (176 times)
+      hist           0.40s  (1 times)
+      pass1         22.79s  (17 times)
+      scatter       52.61s  (178 times)
+      sortmerge     11.70s  (2 times)
+      tohash        13.44s  (1 times)
+      w:index        0.95s  (1 times)
+      w:parts        2.05s  (1 times)
+      w:stub         0.17s  (1 times)
+
+#### mmkt_readrss.602970
+READ wall 77.48 user 224.79 sys 44.22 records 1838066 bases 26819829521 021 rss 2443444 KB wall 77.89 
+READ wall 50.77 user 160.42 sys 29.35 records 1838066 bases 26819829521 022 rss 3010204 KB wall 51.26 

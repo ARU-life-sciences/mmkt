@@ -485,6 +485,30 @@ mmkt agrees with a naive model.
   right size and the same stub and hist as FastK's.
 - Recommendation: loop on short writes (as `write_all` does).
 
+### FK-44 Valid SAM records stop FastK; SAM N counts as a (found adding SAM/BAM/CRAM input, 2026-12-03)
+- *Code.* `sam_record_scan` (io.c:1430-1490): SEQ `*` is fatal ("No sequence for read?", l. 1456)
+  even on records the 0x900 test (l. 1466) would skip, so SAM with secondary alignments stored without
+  SEQ (minimap2's default) cannot be read; a one-character QNAME (or `*`) is "Empty header name"
+  (`qlen <= 1`, l. 1440); a record with qualities and no optional fields is "No auxilliary tags in SAM
+  record" (l. 1481). SEQ goes through `IUPAC_2_DNA` (l. 1398), which makes every byte below 0x80 a
+  base (N and most letters read as `a`), while BAM's N breaks k-mers: one 100 bp read with an N gives
+  80 distinct 21-mers as SAM, 59 as BAM.
+- mmkt: skips records without SEQ (as BAM), accepts one-letter names and records without tags, and
+  keeps FastK's SAM base table so that SAM counts match FastK's.
+
+### FK-45 CRAM input (found adding SAM/BAM/CRAM input, 2026-12-03)
+- *a, code.* `genes_cram_index` (io.c:1760-1780): when the file ends within the first nine container
+  scans (8 or fewer data containers), the copy loop `for (j = 0; j < i; i++) zoff[j] = cash[i];`
+  increments `i`; FastK stops with only "*** Error Exit 1 ***". samtools writes 10,000 reads per
+  container, so every CRAM of up to ~80,000 reads fails.
+- *b, seen.* CRAM 3.1 and 2.1 files segfault (the bundled htslib is 1.10.2), and so does a
+  reference-based CRAM whose reference cannot be found (htslib's "Unable to fetch reference", then a
+  crash); decoding errors are not checked (io.c:1876-1900).
+- *c, code.* The CRAM loop has no `flags & 0x900` test, unlike BAM (l. 1357) and SAM (l. 1466): the
+  same records give 2,400 profiled reads as BAM and 3,000 as CRAM.
+- mmkt (mmst's CRAM 3.0/3.1 reader): skips 0x900 records in CRAM too, so CRAM, BAM and SAM agree; on
+  the CRAMs FastK can read (3.0, unaligned, which hold no 0x900 records) the counts are FastK's.
+
 ---
 
 ## mmkt-specific findings (from running mmkt on the same inputs)

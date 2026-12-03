@@ -1,6 +1,6 @@
 # FastK bug reproductions
 
-Reproductions for the FastK bugs listed in `notes/fastk_review.md` (FK-01..FK-43), written so
+Reproductions for the FastK bugs listed in `notes/fastk_review.md` (FK-01..FK-45), written so
 that each can be pasted into a GitHub issue on https://github.com/thegenemyers/FASTK.
 
 **FastK version tested:** thegenemyers/FASTK commit `0e24fb4` (v1.2), built with its Makefile on
@@ -11,8 +11,8 @@ x86_64 Linux (Ubuntu 22.04, gcc 11.4).
 shows the bug. Every tool that takes a temporary directory gets `-P"$d"`. The files stay in `$d` for
 inspection (`rm -rf "$d"` afterwards), except FK-43, which deletes its 2.6 GB at the end. The
 destructive cases (FK-01, FK-07, FK-14b, FK-14d) only touch files the block made in `$d`. A few
-blocks need Python 3.9 or later (seeded random inputs), and FK-19, FK-36 and FK-41 use `valgrind`
-for one extra line.
+blocks need Python 3.9 or later (seeded random inputs), FK-19, FK-36 and FK-41 use `valgrind`
+for one extra line, and FK-44 and FK-45 need `samtools`.
 
 **How the outputs were captured.** Each "Observed" block is the verbatim output of running the
 block with `bash repro.sh` against the 0e24fb4 binaries, with the temporary directory written as
@@ -78,6 +78,8 @@ are related to existing issues, as noted in each entry.
 | FK-42a | Integer options and indices wrap at 2^32 | yes | yes | none |
 | FK-42b | Logex segfaults when out of file descriptors | yes | yes | none |
 | FK-43 | Table parts over 2 GiB lose 4,087 bytes | yes | yes | none |
+| FK-44 | Valid SAM records stop FastK; SAM N counts as `a` | yes | yes | none |
+| FK-45 | CRAM: <= 8 containers fail, 3.1/2.1 and a missing reference crash, 0x900 records counted | yes | yes (one or three) | none |
 
 ---
 
@@ -1842,6 +1844,205 @@ Expected: `missing: 0` and `Table is OK`.
 
 Reproduced: **yes**. Upstream: none.
 
+## FK-44: valid SAM records stop FastK, and SAM bases are read differently from BAM
+
+**Suggested title:** SAM input: secondary records without SEQ, one-letter names and records without
+optional fields stop FastK; N counts as `a`
+
+`sam_record_scan` (io.c:1430-1490) stops the run on three kinds of valid SAM record:
+
+- SEQ `*` on a secondary or supplementary record: "No sequence for read?" (io.c:1456) is checked
+  before the `flags & 0x900` skip (io.c:1466). Aligners write secondary alignments without SEQ
+  (minimap2 does by default), so FastK cannot read their SAM output, while the same records in BAM
+  are skipped (io.c:1357).
+- A one-character QNAME: "Empty header name" (`qlen <= 1`, io.c:1440). SAM allows one-character
+  names, and `*` for none.
+- A record with qualities and no optional fields: "No auxilliary tags in SAM record, file
+  corrupted?" (io.c:1481). The 11 mandatory fields make a whole record. (Records with QUAL `*` and
+  no optional fields got through in these tests.)
+
+SAM bases also go through `IUPAC_2_DNA` (io.c:1398), which makes every byte below 0x80 a base: N,
+and every other letter except B/C/S/Y (`c`), G/K (`g`) and T (`t`), is read as `a`. In BAM, N and
+the other IUPAC codes are not acgt and break k-mers, as in FASTA. So the same reads count
+differently as SAM and as BAM: one 100 bp read with an N in the middle gives 80 distinct 21-mers
+from SAM and 59 from BAM (only 59 of its 21-mers avoid the N).
+
+Suggested fix: skip 0x900 records before looking at SEQ; skip a record without SEQ with the existing
+warning instead of stopping; accept one-character names and records without optional fields; break
+k-mers at non-ACGT bases in SAM as in BAM and FASTA.
+
+The block needs `samtools` on `PATH` for the BAM (tested with samtools 1.20).
+
+```bash
+d=$(mktemp -d)
+python3 - "$d" <<'EOF'
+import random, sys
+random.seed(44)
+d = sys.argv[1]
+r = ''.join(random.choice('ACGT') for _ in range(100))
+H = '@HD\tVN:1.6\tSO:unsorted\n@SQ\tSN:c\tLN:1000\n@RG\tID:x\n'
+def rec(name, flag, pos, s, qual='*', tags='\tRG:Z:x'):
+    return f'{name}\t{flag}\tc\t{pos}\t60\t100M\t*\t0\t0\t{s}\t{qual}{tags}\n'
+files = {
+    'ok':        rec('read1', 0, 1, r),
+    'secondary': rec('read1', 0, 1, r) + rec('read1', 256, 201, '*'),   # SEQ * on a secondary
+    'onechar':   rec('r', 0, 1, r),                                     # a one-letter QNAME
+    'notags':    rec('read1', 0, 1, r, qual='I' * 100, tags=''),        # no optional fields
+    'n':         rec('read1', 0, 1, r[:50] + 'N' + r[51:]),             # one N (also as BAM below)
+}
+for name, body in files.items():
+    open(f'{d}/{name}.sam', 'w').write(H + body)
+EOF
+for f in ok secondary onechar notags; do
+  FastK -k21 -t1 -P"$d" -N"$d/$f" "$d/$f.sam"; echo "$f.sam: exit $?"
+done
+samtools view -b -o "$d/n.bam" "$d/n.sam"
+for f in n.sam n.bam; do
+  FastK -k21 -t1 -P"$d" -N"$d/${f/./_}" "$d/$f"
+  echo "$f: $(Tabex "$d/${f/./_}" -A | wc -l) distinct 21-mers"
+done
+```
+
+Observed:
+
+```
+ok.sam: exit 0
+
+FastK: No sequence for read?
+
+*** Error Exit 1 ***
+secondary.sam: exit 1
+
+FastK: Empty header name
+
+*** Error Exit 1 ***
+onechar.sam: exit 1
+
+FastK: No auxilliary tags in SAM record, file corrupted?
+
+*** Error Exit 1 ***
+notags.sam: exit 1
+n.sam: 80 distinct 21-mers
+n.bam: 59 distinct 21-mers
+```
+
+Expected: every file read (exit 0), the secondary record skipped, and the same count from `n.sam`
+as from `n.bam`.
+
+Reproduced: **yes**. Upstream: none.
+
+## FK-45: CRAM input: small files fail, CRAM 3.1 and 2.1 crash, a missing reference crashes, every record is counted
+
+**Suggested titles** (one issue each, or one with the three points):
+
+- FK-45a: "CRAM files of 8 or fewer containers fail without a message (genes_cram_index increments
+  i, not j)"
+- FK-45b: "CRAM 3.1 and 2.1 files, and CRAMs whose reference cannot be found, segfault"
+- FK-45c: "CRAM input counts secondary and supplementary records; BAM and SAM input skip them"
+
+**FK-45a.** `genes_cram_index` (io.c:1760-1780) scans the first nine containers into `cash[10]`.
+If the file ends among them (eight or fewer data containers), it copies them with
+`for (j = 0; j < i; i++) zoff[j] = cash[i];`, which increments `i` instead of `j` and reads past
+`cash`; FastK then stops with only `*** Error Exit 1 ***`. samtools puts 10,000 reads in a
+container by default, so every CRAM of up to about 80,000 reads fails (in a separate test, 800
+reads at 100 per container failed and 900 worked). Fix: `for (j = 0; j < i; j++) zoff[j] = cash[j];`.
+
+**FK-45b.** CRAM 3.1 files (htslib 1.10.2, which FastK bundles, reports "Failure to decode slice")
+and CRAM 2.1 files (no message) segfault. So does a reference-based CRAM whose reference htslib
+cannot find (the file named by `@SQ UR:` moved, no `REF_PATH`): htslib reports "Unable to fetch
+reference" and FastK goes on to crash rather than stop with a message. The CRAM reading loop
+(io.c:1876-1900) does not check for decoding errors. Suggested fix: refuse versions the bundled
+htslib cannot read (or update it), and stop with a message when a slice cannot be decoded.
+
+**FK-45c.** The CRAM loop takes every record `cram_get_seq` returns; unlike the BAM (io.c:1357)
+and SAM (io.c:1466) readers it has no `flags & 0x900` test. In this block 600 of the 3,000 records
+are secondary or supplementary: FastK profiles 2,400 reads from the BAM and 3,000 from each CRAM it
+can read, and the counts differ. Suggested fix: skip records with `flags & 0x900`, as for BAM.
+
+The block needs `samtools` on `PATH` (tested with samtools 1.20) and Python 3.
+
+```bash
+d=$(mktemp -d)
+python3 - "$d" <<'EOF'
+import hashlib, os, random, sys
+random.seed(45)
+d = sys.argv[1]
+seq = lambda n: ''.join(random.choice('ACGT') for _ in range(n))
+refs = {'chrA': seq(3000), 'chrB': seq(2000)}
+with open(f'{d}/ref.fa', 'w') as f:
+    for n, s in refs.items():
+        f.write(f'>{n}\n{s}\n')
+# a REF_PATH cache, as htslib looks references up by their MD5
+os.mkdir(f'{d}/cache')
+for s in refs.values():
+    open(f'{d}/cache/' + hashlib.md5(s.encode()).hexdigest(), 'w').write(s)
+H = '@HD\tVN:1.6\tSO:unsorted\n@RG\tID:x\n' + ''.join(f'@SQ\tSN:{n}\tLN:{len(s)}\n' for n, s in refs.items())
+with open(f'{d}/reads.sam', 'w') as f:
+    f.write(H)
+    for i in range(3000):
+        n = random.choice(list(refs)); p = random.randrange(len(refs[n]) - 100)
+        flag = [0, 16, 256, 2048, 0, 16, 0, 16, 0, 16][i % 10]
+        f.write(f'read{i}\t{flag}\t{n}\t{p+1}\t60\t100M\t*\t0\t0\t{refs[n][p:p+100]}\t*\tRG:Z:x\n')
+EOF
+cd "$d"
+samtools faidx ref.fa
+samtools view -b -o reads.bam reads.sam
+opt="--output-fmt-option seqs_per_slice=100"
+samtools view -C --output-fmt-option no_ref=1 -o few.cram reads.sam               # one container
+samtools view -C --output-fmt-option no_ref=1 $opt -o noref.cram reads.sam         # 30 containers
+samtools view -C -T ref.fa $opt -o ref.cram reads.sam                              # against ref.fa
+samtools view -C --output-fmt-option no_ref=1 $opt --output-fmt-option version=3.1 -o v31.cram reads.sam
+samtools view -C --output-fmt-option no_ref=1 $opt --output-fmt-option version=2.1 -o v21.cram reads.sam
+reads() { Profex "$1" 1-# | grep -c '^Read'; }
+same() { cmp -s "$1.hist" reads_bam.hist && echo "same counts as reads.bam" || echo "counts DIFFER from reads.bam"; }
+for f in reads.bam noref.cram few.cram ref.cram v31.cram v21.cram; do
+  FastK -k21 -t1 -p -P"$d" -N"${f/./_}" "$f"; rc=$?
+  [ $rc = 0 ] && echo "$f: exit 0, $(reads ${f/./_}) reads profiled, $(same ${f/./_})" || echo "$f: exit $rc"
+done
+# the reference moved away: found by neither the UR tag nor the working directory
+mkdir elsewhere; mv ref.fa ref.fa.fai elsewhere/
+FastK -k21 -t1 -p -P"$d" -Nmoved ref.cram; echo "ref.cram, reference moved: exit $?"
+REF_PATH="$d/cache/%s" FastK -k21 -t1 -p -P"$d" -Nref_path ref.cram; rc=$?
+echo "ref.cram, REF_PATH: exit $rc, $(reads ref_path) reads profiled, $(same ref_path)"
+```
+
+Observed:
+
+```
+reads.bam: exit 0, 2400 reads profiled, same counts as reads.bam
+noref.cram: exit 0, 3000 reads profiled, counts DIFFER from reads.bam
+
+*** Error Exit 1 ***
+few.cram: exit 1
+ref.cram: exit 0, 3000 reads profiled, counts DIFFER from reads.bam
+[E::cram_next_slice] Failure to decode slice
+[E::cram_next_slice] Failure to decode slice
+repro.sh: line N: PID Segmentation fault      FastK -k21 -t1 -p -P"$d" -N"${f/./_}" "$f"
+v31.cram: exit 139
+repro.sh: line N: PID Segmentation fault      FastK -k21 -t1 -p -P"$d" -N"${f/./_}" "$f"
+v21.cram: exit 139
+[E::fai_build3_core] Failed to open the file $d/ref.fa
+[E::refs_load_fai] Failed to open reference file '$d/ref.fa'
+[E::cram_get_ref] Failed to populate reference for id 0
+[E::cram_decode_slice] Unable to fetch reference #0:1005-2917
+
+[E::cram_next_slice] Failure to decode slice
+[E::fai_build3_core] Failed to open the file $d/ref.fa
+[E::refs_load_fai] Failed to open reference file '$d/ref.fa'
+[E::cram_get_ref] Failed to populate reference for id 0
+[E::cram_decode_slice] Unable to fetch reference #0:1005-2917
+
+[E::cram_next_slice] Failure to decode slice
+repro.sh: line N: PID Segmentation fault      FastK -k21 -t1 -p -P"$d" -Nmoved ref.cram
+ref.cram, reference moved: exit 139
+ref.cram, REF_PATH: exit 0, 3000 reads profiled, counts DIFFER from reads.bam
+```
+
+Expected: every file read, 2,400 reads profiled from each with the same counts as `reads.bam`, and
+a message rather than a crash when the reference cannot be found.
+
+Reproduced: **yes**. Upstream: none.
+
 ---
 
 ## Entries that are not bugs
@@ -1849,7 +2050,8 @@ Reproduced: **yes**. Upstream: none.
 **FK-28 (BAM/SAM semantics).** A design note: FastK keeps unmapped, QC-fail and duplicate records,
 drops secondary and supplementary ones, and takes SEQ as stored (reverse-strand reads are not
 reverse-complemented, so their profiles are in reference orientation). Not worth an issue, but one
-sentence in the README on this would help people who profile aligned reads.
+sentence in the README on this would help people who profile aligned reads. (CRAM input skips
+nothing: see FK-45c.)
 
 **FK-29 (Histex output conventions).** Default range 1..100, the last row of `-A` output holds
 everything >= HIGH with no marker, zero rows are omitted, `-G` replaces the last row. These are

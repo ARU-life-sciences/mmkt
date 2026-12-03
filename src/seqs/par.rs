@@ -965,7 +965,7 @@ mod tests {
             Ok(b)
         };
         let mut b = Batcher { target, overlap: k - 1, sink: &mut sink, handed: 0 };
-        let last = Sequences::read_files_batched(paths, threads, &mut b)?;
+        let last = Sequences::read_files_batched(paths, threads, None, &mut b)?;
         windows(&last, k, &mut got);
         Ok((got, batches))
     }

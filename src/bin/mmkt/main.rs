@@ -108,10 +108,17 @@ struct CountArgs {
     /// parts are no faster to read, but are written faster on Lustre (8 parts: about 2.5x).
     #[arg(long, default_value_t = 1, value_name = "N", value_parser = parse_parts)]
     parts: usize,
+    /// Reference FASTA for CRAM input [default: as samtools: the @SQ UR file, or REF_PATH]
+    ///
+    /// CRAM stores mapped reads' bases as differences from the reference. Plain, gzip or BGZF;
+    /// read through its .fai if it has one, else into memory.
+    #[arg(long, value_name = "FASTA")]
+    reference: Option<PathBuf>,
     /// Report counts, timings and peak memory on stderr
     #[arg(short, long)]
     verbose: bool,
-    /// Sequence files: FASTA, FASTQ or GenBank/EMBL; plain, gzip, BGZF or zstd; '-' is stdin
+    /// Sequence files: FASTA, FASTQ, GenBank/EMBL (plain, gzip, BGZF or zstd; '-' is stdin), SAM,
+    /// BAM or CRAM
     #[arg(required = true, value_name = "SEQS")]
     inputs: Vec<PathBuf>,
 }
@@ -135,10 +142,17 @@ struct ProfileArgs {
     /// FastK writes one pair per thread; give FastK's -T to get the same part files as FastK.
     #[arg(long, default_value_t = 1, value_name = "N", value_parser = parse_parts)]
     parts: usize,
+    /// Reference FASTA for CRAM input [default: as samtools: the @SQ UR file, or REF_PATH]
+    ///
+    /// CRAM stores mapped reads' bases as differences from the reference. Plain, gzip or BGZF;
+    /// read through its .fai if it has one, else into memory.
+    #[arg(long, value_name = "FASTA")]
+    reference: Option<PathBuf>,
     /// Report timings and peak memory on stderr
     #[arg(short, long)]
     verbose: bool,
-    /// Sequence files: FASTA, FASTQ or GenBank/EMBL; plain, gzip, BGZF or zstd; '-' is stdin
+    /// Sequence files: FASTA, FASTQ, GenBank/EMBL (plain, gzip, BGZF or zstd; '-' is stdin), SAM,
+    /// BAM or CRAM
     #[arg(required = true, value_name = "SEQS")]
     inputs: Vec<PathBuf>,
 }
@@ -680,11 +694,13 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Cmd::Count(a) => {
             let out = compat::out_prefix(a.out.as_deref(), &a.inputs)?;
             let mem = a.mem.map(|g| (g * (1u64 << 30) as f64) as usize);
-            count(&a.inputs, a.k, a.table, a.profile, a.threads, Some(a.parts), mem, &out, a.verbose)?;
+            let io = Io { reference: a.reference.as_deref() };
+            count(&a.inputs, a.k, a.table, a.profile, a.threads, Some(a.parts), mem, &out, a.verbose, io)?;
         }
         Cmd::Profile(a) => {
             let out = compat::out_prefix(a.out.as_deref(), &a.inputs)?;
-            profile_against(&a.inputs, &a.table, None, a.threads, Some(a.parts), &out, a.verbose)?;
+            let io = Io { reference: a.reference.as_deref() };
+            profile_against(&a.inputs, &a.table, None, a.threads, Some(a.parts), &out, a.verbose, io)?;
         }
         Cmd::Combine(a) => {
             let range = match (a.hist, a.hist_only) {
@@ -847,8 +863,23 @@ fn pool(threads: usize) -> anyhow::Result<rayon::ThreadPool> {
     Ok(rayon::ThreadPoolBuilder::new().num_threads(threads).build()?)
 }
 
+/// How sequence files are read (beyond threads).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Io<'a> {
+    /// CRAM's reference
+    pub(crate) reference: Option<&'a std::path::Path>,
+}
+
+impl Io<'_> {
+    fn read(&self, inputs: &[PathBuf], threads: usize) -> mmkt::Result<mmkt::Sequences> {
+        let opts = mmkt::ReadOptions { threads, reference: self.reference.map(|p| p.to_path_buf()) };
+        mmkt::Sequences::read_files_with(inputs, &opts)
+    }
+}
+
 /// Profiles `inputs` against the table at `table` (FastK -p:TABLE): writes
 /// `<out>.prof`. `k`, if given, must be the table's.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn profile_against(
     inputs: &[PathBuf],
     table: &std::path::Path,
@@ -857,6 +888,7 @@ pub(crate) fn profile_against(
     parts: Option<usize>,
     out: &std::path::Path,
     verbose: bool,
+    io: Io,
 ) -> anyhow::Result<()> {
     let threads = threads_or_default(threads);
     let t0 = Instant::now();
@@ -866,7 +898,7 @@ pub(crate) fn profile_against(
     {
         anyhow::bail!("-p table k-mer size ({}) != k-mer specified ({k})", t.k());
     }
-    let seqs = mmkt::Sequences::read_files(inputs, threads)?;
+    let seqs = io.read(inputs, threads)?;
     let t1 = Instant::now();
     t.write_profiles(&seqs, out, &ProfileOptions { parts: parts.unwrap_or(threads), threads })?;
     if verbose {
@@ -897,17 +929,21 @@ pub(crate) fn count(
     memory: Option<usize>,
     out: &std::path::Path,
     verbose: bool,
+    io: Io,
 ) -> anyhow::Result<()> {
     let threads = threads_or_default(threads);
     let t0 = Instant::now();
     let mut counter = Counter::new(k)?.threads(threads);
+    if let Some(r) = io.reference {
+        counter = counter.reference(r);
+    }
     if let Some(m) = memory {
         counter = counter.memory(m);
     }
     // profiles need the whole input; without them it is counted as it is
     // read (and never held whole if bigger than the memory)
     let (counts, seqs, t1) = if profile {
-        let seqs = mmkt::Sequences::read_files(inputs, threads)?;
+        let seqs = io.read(inputs, threads)?;
         let t1 = Instant::now();
         (counter.count(&seqs)?, Some(seqs), Some(t1))
     } else {

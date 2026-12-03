@@ -27,7 +27,7 @@ It is faster. The table gives wall-clock seconds on an AMD EPYC 7713 node, at k 
 Where FastK has a bug, mmkt gives the correct result. For example, FastK drops the last record of a FASTA file without a final newline, and crashes on input with no k-mers. Its Fastmerge writes k-mers out of order with two or three inputs. notes/fastk_review.md lists every case, and PLAN.md ("Deliberate differences from FastK") lists what mmkt does instead.
 
 Not supported yet:
-- BAM/CRAM/SAM and Dazzler (`.db`/`.dam`) inputs;
+- Dazzler (`.db`/`.dam`) inputs;
 - FastK's `-c` (homopolymer compression) and `-bc` (bar codes);
 - the `-1` (1-code) output of Histex, Tabex and Profex;
 - k above 32.
@@ -69,7 +69,7 @@ As in FastK:
 - counts stop at 32,767;
 - k is 5 to 32.
 
-Inputs are FASTA, FASTQ or GenBank/EMBL, plain or gzip/BGZF/zstd compressed. The format is detected from the content, not the file name.
+Inputs are FASTA, FASTQ or GenBank/EMBL, plain or gzip/BGZF/zstd compressed, or SAM, BAM or CRAM (read with [mmst](https://crates.io/crates/mmst)). The format is detected from the content, not the file name. From alignment files mmkt counts what FastK counts: secondary and supplementary records are skipped, and every other record is taken as stored, unmapped reads included. A CRAM's mapped reads need its reference: `--reference ref.fa`, or else, as samtools finds it, the file named by the header's `@SQ UR:` tags or the copy in `REF_PATH` named by its `M5:` tags.
 
 ## Quick start
 

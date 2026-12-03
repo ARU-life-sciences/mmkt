@@ -208,13 +208,13 @@ fn fastk(args: &[String]) -> anyhow::Result<ExitCode> {
         // as FastK: -p:TABLE makes only profiles, overriding -t; unlike
         // FastK, k defaults to the table's rather than 40
         let k = k_given.then_some(k);
-        crate::profile_against(&inputs, Path::new(&t), k, threads, Some(threads), &prefix, set.contains(&'v'))?;
+        crate::profile_against(&inputs, Path::new(&t), k, threads, Some(threads), &prefix, set.contains(&'v'), Default::default())?;
         return Ok(ExitCode::SUCCESS);
     }
     let table = (table > 0).then(|| table.min(u16::MAX as i64) as u16);
     // FastK's default -M12 (its usage line); `mmkt count` defaults to 4 GB
     let memory = memory.unwrap_or(12 << 30);
-    crate::count(&inputs, k, table, profile, threads, Some(threads), Some(memory), &prefix, set.contains(&'v'))?;
+    crate::count(&inputs, k, table, profile, threads, Some(threads), Some(memory), &prefix, set.contains(&'v'), Default::default())?;
     Ok(ExitCode::SUCCESS)
 }
 

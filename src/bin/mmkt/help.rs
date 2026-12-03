@@ -19,8 +19,8 @@ mmkt is based on FastK (https://github.com/thegenemyers/FASTK) and compatible wi
   - 'mmkt compat' runs FastK command lines unchanged.
 It is faster: counting a 604 Mb genome at k=23 took 35 s on 1 thread and 5.4 s on 16 threads
 (FastK: 84 s and 27 s); profiling a chromosome against a table took 3.2 s (FastK: 11 s).
-Not supported yet: BAM/CRAM/SAM and Dazzler (.db/.dam) inputs, FastK's -c (homopolymer
-compression) and -bc (bar codes), and the -1 (1-code) output of Histex, Tabex and Profex.
+Not supported yet: Dazzler (.db/.dam) inputs, FastK's -c (homopolymer compression) and -bc
+(bar codes), and the -1 (1-code) output of Histex, Tabex and Profex.
 
 K-mers, as in FastK: only a, c, g and t (either case) are bases, and a k-mer that touches any
 other character is skipped; a k-mer and its reverse complement are one k-mer, written in the
@@ -67,8 +67,12 @@ Counts the k-mers of the input files, together, and writes in FastK's layout:
                      each of its positions, in .PREFIX.pidx.1, .PREFIX.prof.1, ...
 PREFIX is --out, or else the first input's path without its extension (reads.fq.gz -> reads).
 
-Inputs are FASTA, FASTQ or GenBank/EMBL files, plain or gzip/BGZF/zstd compressed (known from
-the content, not the name). Several files are counted as one data set; '-' reads stdin.
+Inputs are FASTA, FASTQ or GenBank/EMBL files, plain or gzip/BGZF/zstd compressed, or SAM, BAM
+or CRAM (known from the content, not the name). Several files are counted as one data set; '-'
+reads stdin (not SAM, BAM or CRAM). From alignment files, as FastK: secondary and supplementary
+records are skipped (FastK keeps them in CRAM), and the rest are taken as stored, unmapped reads
+included. CRAM's mapped reads need the reference: --reference, or else, as samtools finds it, the
+file its @SQ UR tags name or its copy in REF_PATH (by the @SQ M5 tags).
 
 As FastK: the same input gives the same .hist, .ktab and .prof files as 'FastK -k -t -p' (the
 part files too when --parts is FastK's -T). Data with more k-mers than fit in --mem (FastK's -M)
@@ -408,7 +412,8 @@ name). Scripts written for FastK work with 'mmkt compat <command>' in place of t
 
 As FastK, 'compat count' writes one table and profile part per thread (-T), k defaults to 40
 (mmkt's k is at most 32, so give -k), and -P is accepted but unused (mmkt makes no temporary
-files). Not supported: -c, -bc, the -1 output, and BAM/CRAM/SAM or Dazzler inputs.
+files). Not supported: -c, -bc, the -1 output, and Dazzler inputs. SAM, BAM and CRAM are read;
+a CRAM's reference is found as FastK (htslib) finds it: by its @SQ UR tags, or in REF_PATH.
 
 Where FastK has a bug, mmkt gives the correct result instead (e.g. FastK's Fastmerge with two or
 three inputs, inputs without a final newline, Tabex -A printing 'Nothing found' to stdout);

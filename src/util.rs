@@ -66,6 +66,32 @@ impl<T: Copy> Buf<T> {
     }
 }
 
+impl<T: Copy> Buf<T> {
+    /// Returns the pages wholly inside each of `ranges` (element indices)
+    /// to the system, on all threads; those elements read as zero after.
+    /// For memory that is written and then no longer needed, such as the
+    /// space a sort leaves between buckets.
+    pub(crate) fn release(&mut self, ranges: &[std::ops::Range<usize>]) {
+        use rayon::prelude::*;
+        if self.mapped == 0 {
+            return;
+        }
+        // SAFETY: sysconf has no preconditions.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
+        let (base, sz, len) = (self.ptr.as_ptr() as usize, std::mem::size_of::<T>(), self.len);
+        ranges.par_iter().with_min_len(64).for_each(|r| {
+            let (s, e) = (r.start.min(len), r.end.min(len));
+            let a = (base + s * sz).next_multiple_of(page);
+            let b = (base + e * sz) / page * page;
+            if b > a {
+                // SAFETY: whole pages inside this mapping, which `&mut self`
+                // holds; advice that only zeroes them.
+                unsafe { libc::madvise(a as *mut libc::c_void, b - a, libc::MADV_DONTNEED) };
+            }
+        });
+    }
+}
+
 impl<T: Copy> Drop for Buf<T> {
     fn drop(&mut self) {
         if self.mapped > 0 {

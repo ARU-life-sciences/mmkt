@@ -228,8 +228,15 @@ differ only in their number of parts, which points to the node's load rather tha
 Two memory figures stand out. With FastK's command line the read count uses FastK's `-M12` default
 and peaks at 24 GB, most likely in the first fills, which use the whole 12 GB buffer before the switch
 to hash tables; `mmkt count` with its 4 GB default peaks at 16 GB. And counting and self-profiling the
-assembly now peaks at 11.2 GB, against 9.5 GB on 2067aeb and 8.5 GB for FastK. That increase has not
-been looked into.
+assembly peaked at 11.2 GB, against 9.5 GB on 2067aeb and 8.5 GB for FastK. Sampling the resident
+memory through each phase (`bench/perf/selfprof_mem.sh`, jobs mmkt_spm and mmkt_spm2 in runs.txt)
+put the extra memory in the sort. The new one-round sort leaves each bucket's distinct k-mers at the
+start of the bucket's share of the sort buffer, and the rest of every bucket, 234 million words of 8
+bytes (604 million k-mers, 370 million distinct), stayed resident until the end of the profile.
+Handing those pages back to the system once the sort is done (`madvise`) brings the peak back to
+that of 2067aeb: 9.51 and 9.56 GiB in two repeats, against 11.26 and 11.23 GiB before the change and
+9.54 and 9.52 GiB for 2067aeb on the same node, with the same outputs. The run in @tab-real predates
+this change.
 
 = What was left out, and what is left <sec-left>
 
@@ -241,8 +248,7 @@ held. And reusing the layout and scattered words between the count and the self-
 input (`-p`) would need the counted sequences to carry an identity that proves they are the same; it
 would save about 3% on one thread.
 
-What is left, in order of value: the 1.7 GB more that the assembly's self-profile now takes
-(@sec-real); memory on reads, which is now 16 GiB against FastK's 9 GiB and
+What is left, in order of value: memory on reads, which is now 16 GiB against FastK's 9 GiB and
 cannot go much below the 8.3 GiB of the counts held in memory (@sec-readmem); freeing the last big
 buffers, which still takes a few seconds at the end of a large count; `windows`, which still parses
 its input on one thread (it decodes gzip on four, and its inputs are mostly chromosome-scale); and
