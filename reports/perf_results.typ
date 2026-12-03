@@ -15,7 +15,9 @@
     counted 2.8--3.2 times faster than FastK on one thread and 4.0--4.5 times faster on eight, and
     17--58% faster than the last commit. Profiling a small query against the reads table, which
     decoded the whole table before, takes 0.6--4.1 s instead of 6--15 s (36--49 s for FastK).
-    #text(fill: red)[LOGEX AND REAL-DATA SENTENCES TO COME.]
+    Logex is 1.7--3.0 times faster than FastK and uses less memory. On the full validation, which runs
+    every FastK program mmkt replaces on the real data, all 51 comparisons are identical to FastK's,
+    and mmkt is faster than FastK at every step.
     Every output was checked byte for byte against FastK's.
   ],
 )
@@ -196,8 +198,38 @@ times faster on Lustre, scales to 16 threads, and uses less memory than FastK (@
 
 = The real data at 7 threads <sec-real>
 
-#text(fill: red)[TO COME: bench/validate/real_reads.sh on the final build, against the real-data table of the
-scope report.]
+`bench/validate/real_reads.sh` runs every FastK program that mmkt replaces on the ddMalSylv1 read set
+and assembly, FastK and mmkt in the same job, and compares the outputs byte for byte: 51 comparisons
+of tables, histograms, Histex, Tabex, Profex and Logex output, Fastmerge, and MerquryFK and
+GenomeScope run on each tool's reads table. On the final build all 51 are identical, as they were
+on 2067aeb. The two differences it reports are FastK's own and the same as before: FastK's one-part
+assembly table at k31 is over 2 GiB and loses 4,087 bytes (FK-43), so mmkt refuses to read it, and
+Fastmerge leaves a k-mer whose summed count is exactly 32,767 out of the top histogram bin (FK-24).
+
+#figure(
+  tsv-table(read("perf_results/real.tsv")),
+  caption: [`bench/validate/real_reads.sh` at 7 threads, k = 31, on 2067aeb (first three time columns)
+    and on the final build (the rest), each run one job on one node. "Now" is `mmkt compat`, FastK's
+    command lines, except the second row. Peak resident memory of the final run in GB. MerquryFK is
+    FastK's program in both columns, run on FastK's and on mmkt's table.],
+) <tab-real>
+
+The two runs were on different nodes, so only the ratios within a run compare (@tab-real). The
+final run's node was much busier: FastK's Logex, the same binary on the same tables, took 153 s
+against 44 s, and MerquryFK on FastK's own table 223 s against 162 s. Its absolute times are
+therefore slower than in the sections above (the read count took 259 s, against 131--148 s at 8
+threads on the benchmark nodes), and ratios between steps run minutes apart carry that noise. Even so
+mmkt is faster than FastK at every step it replaces: 1.7 times on the read count (where it was 2.1
+times slower), 3.9 and 11 times on profiles against the reads table, 1.4 times on the self-profile,
+2.7--4.0 times on Logex (where it was slower) and 3.3 times on Fastmerge. MerquryFK took 341 s on
+mmkt's table against 223 s on FastK's; on 2067aeb the same pair took 166 and 162 s, and the tables
+differ only in their number of parts, which points to the node's load rather than the table.
+
+Two memory figures stand out. With FastK's command line the read count uses FastK's `-M12` default
+and peaks at 24 GB, most likely in the first fills, which use the whole 12 GB buffer before the switch
+to hash tables; `mmkt count` with its 4 GB default peaks at 16 GB. And counting and self-profiling the
+assembly now peaks at 11.2 GB, against 9.5 GB on 2067aeb and 8.5 GB for FastK. That increase has not
+been looked into.
 
 = What was left out, and what is left <sec-left>
 
@@ -209,7 +241,8 @@ held. And reusing the layout and scattered words between the count and the self-
 input (`-p`) would need the counted sequences to carry an identity that proves they are the same; it
 would save about 3% on one thread.
 
-What is left, in order of value: memory on reads, which is now 16 GiB against FastK's 9 GiB and
+What is left, in order of value: the 1.7 GB more that the assembly's self-profile now takes
+(@sec-real); memory on reads, which is now 16 GiB against FastK's 9 GiB and
 cannot go much below the 8.3 GiB of the counts held in memory (@sec-readmem); freeing the last big
 buffers, which still takes a few seconds at the end of a large count; `windows`, which still parses
 its input on one thread (it decodes gzip on four, and its inputs are mostly chromosome-scale); and

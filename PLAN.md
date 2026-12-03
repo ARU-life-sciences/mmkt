@@ -242,6 +242,11 @@ See bottom of this file and `~/hub/projects/mmkt.md`.
     2.8-3.2x FastK at T1, 4.0-4.5x at T8. Logex 1.7-3.0x FastK (work units
     with stealing, pread streams, mapped stub). -p:TABLE with a small query
     against the reads table 0.6-4.1 s (was 6-15; FastK 36-49).
+  - bench/validate/real_reads.sh on the final build (T7, node-13-27): all 51
+    comparisons identical, the only DIFFs FastK's (FK-43, FK-24). Faster than
+    FastK at every step (reads 1.7x, -p:TABLE 3.9-11x, -p 1.4x, Logex
+    2.7-4.0x, Fastmerge 3.3x). Open: assembly count+self -p peaks at 11.2 GB
+    (9.5 on 2067aeb, FastK 8.5); compat count's -M12 peaks at 24 GB on reads.
   - Not done: super-mer bins (breaks the bucket layout; hashing removed the
     repeat cost), 2-bit input (input no longer held), reusing the scatter
     between count and self -p (~3% at T1).

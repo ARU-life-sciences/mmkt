@@ -198,11 +198,32 @@ for job, label, what in steps:
     rows.append((node, what, rng([w for w, _, _ in v], "{:.0f}"), rng([p for _, p, _ in v]), v[0][2]))
 write("memory.tsv", ("node", "hash tables", "wall s", "peak GiB", "peak during"), rows)
 
-# the real-data validation (bench/validate/real_reads.sh), if run
-real = [j for j in jobs if j.startswith("mmkt_real")]
-if real:
-    tm = {}
-    for l in jobs[real[-1]]:
-        if a := re.match(r"TIME (\S+) wall ([\d.]+) s .*rss (\d+) KB", l):
-            tm[a[1]] = (float(a[2]), int(a[3]) / 2**20)
-    (here / "real_times.txt").write_text("".join(f"{k}\t{w}\t{g:.2f}\n" for k, (w, g) in tm.items()))
+# the real-data validation (bench/validate/real_reads.sh, 7 threads): the
+# run on 2067aeb and the run on the final build, each one job on one node
+def timed(job):
+    """step -> (wall s, peak GB) from the TIME lines."""
+    out = {}
+    for l in jobs[job]:
+        if m := re.match(r"TIME (\S+): ([\d.]+)s, (\d+) MB peak, rc=0", l):
+            out[m[1]] = (float(m[2]), int(m[3]) / 1024)
+    return out
+
+
+old, new = timed("mmkt_real.404230"), timed("mmkt_real2.543840")
+steps = [
+    ("reads", "count the reads, FastK's options (-M12)"),
+    ("reads/mn", "count the reads, mmkt count (--mem 4)"),
+    ("asm_rel", "profile the assembly against the reads table"),
+    ("sample_rel", "profile 2,000 reads against the reads table"),
+    ("asm_self", "count and self-profile the assembly (-p)"),
+    ("logex", "Logex, 4 expressions with tables"),
+    ("logex_h", "Logex, a histogram only (-h2:100)"),
+    ("merge", "Fastmerge of four tables"),
+    ("merqury", "MerquryFK on each tool's reads table"),
+]
+rows = []
+for step, label in steps:
+    a, f = (step.split("/")[0], "mn") if "/" in step else (step, "mk")
+    of, om, nf, nm = old[f"fk_{a}"], old[f"{f}_{a}"], new[f"fk_{a}"], new[f"{f}_{a}"]
+    rows.append((label, f"{of[0]:.0f}", f"{om[0]:.0f}", x(of[0], om[0]), f"{nf[0]:.0f}", f"{nm[0]:.0f}", x(nf[0], nm[0]), f"{nf[1]:.1f}", f"{nm[1]:.1f}"))
+write("real.tsv", ("step", "FastK s", "2067aeb s", "speed-up", "FastK s", "now s", "speed-up", "FastK GB", "now GB"), rows)

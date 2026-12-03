@@ -1,0 +1,10 @@
+step	FastK s	2067aeb s	speed-up	FastK s	now s	speed-up	FastK GB	now GB
+count the reads, FastK's options (-M12)	436	911	0.48x	439	266	1.65x	8.9	24.2
+count the reads, mmkt count (--mem 4)	436	907	0.48x	439	259	1.70x	8.9	16.2
+profile the assembly against the reads table	63	52	1.20x	80	21	3.86x	8.7	6.2
+profile 2,000 reads against the reads table	28	18	1.49x	25	2	10.89x	0.7	0.6
+count and self-profile the assembly (-p)	50	41	1.21x	58	42	1.39x	8.5	11.2
+Logex, 4 expressions with tables	44	49	0.89x	153	58	2.65x	0.9	0.7
+Logex, a histogram only (-h2:100)	13	20	0.66x	102	25	4.04x	0.6	0.3
+Fastmerge of four tables	67	18	3.83x	94	29	3.29x	0.7	0.5
+MerquryFK on each tool's reads table	162	166	0.98x	223	341	0.66x	8.7	8.7

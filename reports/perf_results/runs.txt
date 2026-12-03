@@ -2621,3 +2621,261 @@ RUN fullfill_b               wall  156.99 user   851.02 sys  140.93 rss  19159 M
       rss w:stub       9.20
       hist  32debe0a0beb7bcdd671d92d8fc9169f
       table d7accc88abffbed74e8da955a7b41a51
+#### mmkt_real.404230
+host node-14-15, 7 threads, temp /tmp/mmkt-real.Jv58yt (1169G free on /tmp)
+reads /lustre/scratch122/tol/data/d/8/7/6/7/4/Malva_sylvestris/genomic_data/ddMalSylv1/pacbio/fasta/m84047_250109_115558_s1.ccs.bc2026.trim.fasta.gz
+asm   /lustre/scratch122/tol/data/d/8/7/6/7/4/Malva_sylvestris/assembly/release/GCA_965277935.2/insdc/GCA_965277935.2.fa.gz
+mmkt  mmkt 0.1.0 (based on FastK, https://github.com/thegenemyers/FASTK; same files, same results)
+### reads: count the reads (k31, all counts)  (23:56:58)
+TIME fk_reads: 435.82s, 9092 MB peak, rc=0
+TIME mk_reads: 910.68s, 46460 MB peak, rc=0
+TIME mn_reads: 907.11s, 46307 MB peak, rc=0
+PASS reads hist reads
+PASS reads stub reads
+PASS reads hist reads
+PASS reads stub reads (all but the number of parts)
+PASS reads entries (6218672999 bytes, 3 ways)
+PASS Histex [-A] (1078 bytes, 5 ways)
+PASS Histex [] (3409 bytes, 5 ways)
+PASS Histex [-h1:32767 -A] (259261 bytes, 5 ways)
+PASS Histex [-k] (3416 bytes, 5 ways)
+PASS Histex [-G] (9441 bytes, 5 ways)
+PASS Histex [-h5:20] (637 bytes, 5 ways)
+PASS Histex [-k -h2:100 -A] (1225 bytes, 5 ways)
+PASS Tabex [-A] whole table (30627419667 bytes, 5 ways)
+PASS Tabex [-t4 -A] (14691643943 bytes, 2 ways)
+PASS Tabex [-C] (13 bytes, 3 ways)
+reads table: 888,381,857 entries
+PASS Tabex addresses (6334534 bytes, 4 ways)
+PASS Tabex -A addresses (stdout+stderr, FK-16) (4184970 bytes, 3 ways)
+### prof: profiles against the reads table, and of the assembly  (00:57:13)
+assembly: 711 sequences; sample: 2000 reads
+TIME fk_asm_rel: 62.66s, 8905 MB peak, rc=0
+TIME mk_asm_rel: 52.29s, 6220 MB peak, rc=0
+TIME fk_sample_rel: 27.52s, 705 MB peak, rc=0
+TIME mk_sample_rel: 18.49s, 688 MB peak, rc=0
+TIME fk_asm_self: 49.89s, 8670 MB peak, rc=0
+TIME mk_asm_self: 41.28s, 9751 MB peak, rc=0
+PASS asm hist asm
+PASS asm stub asm
+PASS asm entries (2592034291 bytes, 2 ways)
+PASS Profex [-A -z] asm_rel (3285087704 bytes, 4 ways)
+PASS Profex [-z] asm_rel (4064808213 bytes, 4 ways)
+PASS Profex [-A] asm_rel (2261030677 bytes, 4 ways)
+PASS Profex [report] asm_rel, reads 711 1-3 (1993311414 bytes, 2 ways)
+PASS Profex [-A -z] sample_rel (143232290 bytes, 4 ways)
+PASS Profex [-z] sample_rel (203173798 bytes, 4 ways)
+PASS Profex [-A] sample_rel (112812337 bytes, 4 ways)
+PASS Profex [] sample_rel (410349061 bytes, 4 ways)
+PASS Profex [report] sample_rel, reads 2000 1-3 (799243 bytes, 2 ways)
+PASS Profex [-A -z] asm (2436966662 bytes, 4 ways)
+PASS Profex [-z] asm (3063579673 bytes, 4 ways)
+PASS Profex [-A] asm (1567121617 bytes, 4 ways)
+PASS Profex [report] asm, reads 711 1-3 (1993311414 bytes, 2 ways)
+### logex: expressions over the reads (A) and assembly (B) tables  (01:23:49)
+TIME fk_logex: 43.77s, 971 MB peak, rc=0
+TIME fk_logex_h: 13.41s, 580 MB peak, rc=0
+TIME mk_logex: 49.07s, 3340 MB peak, rc=0
+TIME mk_logex_h: 20.24s, 646 MB peak, rc=0
+PASS Logex both hist lx_both
+PASS Logex both stub lx_both
+PASS Logex both entries (2591897945 bytes, 2 ways)
+PASS Logex asm_only hist lx_asm_only
+PASS Logex asm_only stub lx_asm_only
+PASS Logex asm_only entries (136346 bytes, 2 ways)
+PASS Logex solid hist lx_solid
+PASS Logex solid stub lx_solid
+PASS Logex solid entries (2937777997 bytes, 2 ways)
+PASS Logex sum hist lx_sum
+PASS Logex sum stub lx_sum
+PASS Logex sum entries (6218809345 bytes, 2 ways)
+PASS Logex cn hist lx_cn
+PASS Logex cn stub lx_cn
+PASS Logex cn entries (257924317 bytes, 2 ways)
+### merge: Fastmerge of the reads, assembly, chr1 and chr2 tables  (01:27:35)
+TIME fk_merge: 67.39s, 709 MB peak, rc=0
+TIME mk_merge: 17.60s, 1092 MB peak, rc=0
+DIFF merge hist: bench/out/real/fk/merged.hist vs bench/out/real/mk/merged.hist
+PASS merge stub merged
+PASS merge entries (6218809345 bytes, 2 ways)
+### genome: bench/compare.sh on the assembly  (01:29:47)
+k31_T1: hist=same stub=same entries=DIFF part=DIFF Tabex[-A]=DIFF Tabex[]=DIFF Tabex[-t3 -A]=DIFF Tabex[-C]=DIFF
+k31_T7: hist=same stub=same entries=same
+### down: MerquryFK and GenomeScope on each tool's reads table  (01:39:20)
+TIME fk_merqury: 162.30s, 8905 MB peak, rc=0
+TIME mk_merqury: 166.02s, 8905 MB peak, rc=0
+TIME fk_genomescope: 5.15s, 186 MB peak, rc=0
+TIME mk_genomescope: 4.87s, 186 MB peak, rc=0
+PASS downstream: 11 MerquryFK and GenomeScope text files identical
+--- mq.GCA_965277935.2.qv (FastK's table; mmkt's is identical if no DIFF above)
+Assembly Only	Total	Error %	QV
+1020	47343218	0.0000	61.6
+1376	37805206	0.0000	59.3
+641	33922304	0.0000	62.1
+889	32925067	0.0000	60.6
+779	32384960	0.0000	61.1
+239	30723388	0.0000	66.0
+617	29622700	0.0000	61.7
+543	29374136	0.0000	62.2
+743	28188136	0.0000	60.7
+734	25862127	0.0000	60.4
+351	24802855	0.0000	63.4
+1035	21929045	0.0000	58.2
+715	21439261	0.0000	59.7
+556	21413870	0.0000	60.8
+299	21354096	0.0000	63.5
+574	21271826	0.0000	60.6
+471	20768140	0.0000	61.4
+305	20137728	0.0000	63.1
+534	19363216	0.0000	60.5
+--- mq.qv (FastK's table; mmkt's is identical if no DIFF above)
+Assembly	No Support	Total	Error %	QV
+GCA_965277935.2	19479	604451633	0.0001	59.8
+--- mq.completeness.stats (FastK's table; mmkt's is identical if no DIFF above)
+Assembly	Region	Found	Total	% Covered
+GCA_965277935.2	reads	369183790	405646246	91.01
+--- gs_summary.txt (FastK's table; mmkt's is identical if no DIFF above)
+GenomeScope version 2.0
+input file = reads.histo
+output directory = gs
+p = 2
+k = 31
+name prefix = gs
+property                      min               max
+Homozygous (aa)               99.5998%          99.6356%
+Heterozygous (ab)             0.364387%         0.400246%
+Genome Haploid Length         617,476,481 bp    619,265,949 bp
+Genome Repeat Length          280,910,329 bp    281,724,416 bp
+Genome Unique Length          336,566,153 bp    337,541,533 bp
+Model Fit                     82.1694%          97.828%
+Read Error Rate               0.073987%         0.073987%
+### overall rc=1  (01:44:59)
+#### mmkt_real2.543840
+host node-13-27, 7 threads, temp /tmp/mmkt-real.KjYeka (1140G free on /tmp)
+reads /lustre/scratch122/tol/data/d/8/7/6/7/4/Malva_sylvestris/genomic_data/ddMalSylv1/pacbio/fasta/m84047_250109_115558_s1.ccs.bc2026.trim.fasta.gz
+asm   /lustre/scratch122/tol/data/d/8/7/6/7/4/Malva_sylvestris/assembly/release/GCA_965277935.2/insdc/GCA_965277935.2.fa.gz
+mmkt  mmkt 0.1.0 (based on FastK, https://github.com/thegenemyers/FASTK; same files, same results)
+### reads: count the reads (k31, all counts)  (14:40:02)
+TIME fk_reads: 439.05s, 9092 MB peak, rc=0
+TIME mk_reads: 265.97s, 24757 MB peak, rc=0
+TIME mn_reads: 258.63s, 16570 MB peak, rc=0
+PASS reads hist reads
+PASS reads stub reads
+PASS reads hist reads
+PASS reads stub reads (all but the number of parts)
+PASS reads entries (6218672999 bytes, 3 ways)
+PASS Histex [-A] (1078 bytes, 5 ways)
+PASS Histex [] (3409 bytes, 5 ways)
+PASS Histex [-h1:32767 -A] (259261 bytes, 5 ways)
+PASS Histex [-k] (3416 bytes, 5 ways)
+PASS Histex [-G] (9441 bytes, 5 ways)
+PASS Histex [-h5:20] (637 bytes, 5 ways)
+PASS Histex [-k -h2:100 -A] (1225 bytes, 5 ways)
+PASS Tabex [-A] whole table (30627419667 bytes, 5 ways)
+PASS Tabex [-t4 -A] (14691643943 bytes, 2 ways)
+PASS Tabex [-C] (13 bytes, 3 ways)
+reads table: 888,381,857 entries
+PASS Tabex addresses (6334534 bytes, 4 ways)
+PASS Tabex -A addresses (stdout+stderr, FK-16) (4184970 bytes, 3 ways)
+### prof: profiles against the reads table, and of the assembly  (15:18:01)
+assembly: 711 sequences; sample: 2000 reads
+TIME fk_asm_rel: 79.58s, 8905 MB peak, rc=0
+TIME mk_asm_rel: 20.59s, 6381 MB peak, rc=0
+TIME fk_sample_rel: 24.73s, 705 MB peak, rc=0
+TIME mk_sample_rel: 2.27s, 586 MB peak, rc=0
+TIME fk_asm_self: 57.65s, 8670 MB peak, rc=0
+TIME mk_asm_self: 41.57s, 11518 MB peak, rc=0
+PASS asm hist asm
+PASS asm stub asm
+PASS asm entries (2592034291 bytes, 2 ways)
+PASS Profex [-A -z] asm_rel (3285087704 bytes, 4 ways)
+PASS Profex [-z] asm_rel (4064808213 bytes, 4 ways)
+PASS Profex [-A] asm_rel (2261030677 bytes, 4 ways)
+PASS Profex [report] asm_rel, reads 711 1-3 (1993311414 bytes, 2 ways)
+PASS Profex [-A -z] sample_rel (143232290 bytes, 4 ways)
+PASS Profex [-z] sample_rel (203173798 bytes, 4 ways)
+PASS Profex [-A] sample_rel (112812337 bytes, 4 ways)
+PASS Profex [] sample_rel (410349061 bytes, 4 ways)
+PASS Profex [report] sample_rel, reads 2000 1-3 (799243 bytes, 2 ways)
+PASS Profex [-A -z] asm (2436966662 bytes, 4 ways)
+PASS Profex [-z] asm (3063579673 bytes, 4 ways)
+PASS Profex [-A] asm (1567121617 bytes, 4 ways)
+PASS Profex [report] asm, reads 711 1-3 (1993311414 bytes, 2 ways)
+### logex: expressions over the reads (A) and assembly (B) tables  (15:45:15)
+TIME fk_logex: 152.59s, 971 MB peak, rc=0
+TIME fk_logex_h: 101.89s, 580 MB peak, rc=0
+TIME mk_logex: 57.68s, 698 MB peak, rc=0
+TIME mk_logex_h: 25.25s, 285 MB peak, rc=0
+PASS Logex both hist lx_both
+PASS Logex both stub lx_both
+PASS Logex both entries (2591897945 bytes, 2 ways)
+PASS Logex asm_only hist lx_asm_only
+PASS Logex asm_only stub lx_asm_only
+PASS Logex asm_only entries (136346 bytes, 2 ways)
+PASS Logex solid hist lx_solid
+PASS Logex solid stub lx_solid
+PASS Logex solid entries (2937777997 bytes, 2 ways)
+PASS Logex sum hist lx_sum
+PASS Logex sum stub lx_sum
+PASS Logex sum entries (6218809345 bytes, 2 ways)
+PASS Logex cn hist lx_cn
+PASS Logex cn stub lx_cn
+PASS Logex cn entries (257924317 bytes, 2 ways)
+### merge: Fastmerge of the reads, assembly, chr1 and chr2 tables  (15:53:11)
+TIME fk_merge: 94.38s, 709 MB peak, rc=0
+TIME mk_merge: 28.68s, 546 MB peak, rc=0
+DIFF merge hist: bench/out/real_final/fk/merged.hist vs bench/out/real_final/mk/merged.hist
+PASS merge stub merged
+PASS merge entries (6218809345 bytes, 2 ways)
+### genome: bench/compare.sh on the assembly  (15:56:20)
+k31_T1: hist=same stub=same entries=DIFF part=DIFF Tabex[-A]=DIFF Tabex[]=DIFF Tabex[-t3 -A]=DIFF Tabex[-C]=DIFF
+k31_T7: hist=same stub=same entries=same
+### down: MerquryFK and GenomeScope on each tool's reads table  (16:08:48)
+TIME fk_merqury: 223.22s, 8904 MB peak, rc=0
+TIME mk_merqury: 340.53s, 8905 MB peak, rc=0
+TIME fk_genomescope: 8.27s, 186 MB peak, rc=0
+TIME mk_genomescope: 7.66s, 186 MB peak, rc=0
+PASS downstream: 11 MerquryFK and GenomeScope text files identical
+--- mq.GCA_965277935.2.qv (FastK's table; mmkt's is identical if no DIFF above)
+Assembly Only	Total	Error %	QV
+1020	47343218	0.0000	61.6
+1376	37805206	0.0000	59.3
+641	33922304	0.0000	62.1
+889	32925067	0.0000	60.6
+779	32384960	0.0000	61.1
+239	30723388	0.0000	66.0
+617	29622700	0.0000	61.7
+543	29374136	0.0000	62.2
+743	28188136	0.0000	60.7
+734	25862127	0.0000	60.4
+351	24802855	0.0000	63.4
+1035	21929045	0.0000	58.2
+715	21439261	0.0000	59.7
+556	21413870	0.0000	60.8
+299	21354096	0.0000	63.5
+574	21271826	0.0000	60.6
+471	20768140	0.0000	61.4
+305	20137728	0.0000	63.1
+534	19363216	0.0000	60.5
+--- mq.qv (FastK's table; mmkt's is identical if no DIFF above)
+Assembly	No Support	Total	Error %	QV
+GCA_965277935.2	19479	604451633	0.0001	59.8
+--- mq.completeness.stats (FastK's table; mmkt's is identical if no DIFF above)
+Assembly	Region	Found	Total	% Covered
+GCA_965277935.2	reads	369183790	405646246	91.01
+--- gs_summary.txt (FastK's table; mmkt's is identical if no DIFF above)
+GenomeScope version 2.0
+input file = reads.histo
+output directory = gs
+p = 2
+k = 31
+name prefix = gs
+property                      min               max
+Homozygous (aa)               99.5998%          99.6356%
+Heterozygous (ab)             0.364387%         0.400246%
+Genome Haploid Length         617,476,481 bp    619,265,949 bp
+Genome Repeat Length          280,910,329 bp    281,724,416 bp
+Genome Unique Length          336,566,153 bp    337,541,533 bp
+Model Fit                     82.1694%          97.828%
+Read Error Rate               0.073987%         0.073987%
+### overall rc=1  (16:18:30)
