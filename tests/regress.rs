@@ -443,3 +443,42 @@ fn native_command_lines() {
     let (_, out, _) = mmkt(&d, &["compat", "hist", "--help"], None);
     assert!(out.contains("Histex option"), "{out}");
 }
+
+/// A table stub that is short, the wrong length for its index, or whose
+/// index decreases or passes the total is refused (the index is read and
+/// checked in parallel pieces).
+#[test]
+fn corrupt_stubs_are_refused() {
+    let d = dir("stubs");
+    // 300k distinct 21-mers: a 2-byte index of 65,536 entries
+    let c = Counter::new(K).unwrap().count_seqs([dna(300_000, &mut 9u64)]).unwrap();
+    let prefix = d.join("t");
+    c.write_table(&prefix, &parts(2)).unwrap();
+    let stub = d.join("t.ktab");
+    let good = std::fs::read(&stub).unwrap();
+    assert_eq!(good.len(), 16 + 8 * 65536);
+    assert_eq!(Table::open(&prefix).unwrap().len() as u64, c.len() as u64);
+    let refused = |bytes: &[u8], why: &str| {
+        std::fs::write(&stub, bytes).unwrap();
+        let e = Table::open(&prefix).err().unwrap_or_else(|| panic!("{why}: opened"));
+        assert!(e.to_string().contains(why), "{why}: {e}");
+    };
+    refused(&good[..10], "too short");
+    refused(&good[..good.len() - 8], "does not match its index size");
+    let entry = |i: usize| 16 + 8 * i;
+    for at in [1usize, 40_000, 65_534] {
+        let mut bad = good.clone();
+        let v = u64::from_le_bytes(bad[entry(at - 1)..entry(at)].try_into().unwrap());
+        assert!(v > 0, "entry {}", at - 1);
+        bad[entry(at)..entry(at + 1)].copy_from_slice(&(v - 1).to_le_bytes());
+        refused(&bad, "not monotone");
+    }
+    let mut bad = good.clone();
+    let last = bad.len() - 8;
+    let total = u64::from_le_bytes(bad[last..].try_into().unwrap());
+    bad[entry(30_000)..entry(30_001)].copy_from_slice(&(total + 1).to_le_bytes());
+    refused(&bad, "not monotone");
+    std::fs::write(&stub, &good).unwrap();
+    assert!(Table::open(&prefix).is_ok());
+    std::fs::remove_dir_all(&d).unwrap();
+}

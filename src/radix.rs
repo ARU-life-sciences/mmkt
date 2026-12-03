@@ -141,10 +141,13 @@ pub fn leaf_sort<W: Word>(src: &[W], dst: &mut [W], bits: u32) {
         // SAFETY: the digit is < radix.
         unsafe { *pos.get_unchecked_mut(((x.to_u64() >> shift) & dmask) as usize) += 1 };
     }
-    // exclusive prefix sums, the running total in a register
+    // exclusive prefix sums, the running total in a register, and the
+    // fullest slot
     let mut acc = 0u16;
+    let mut most = 0u16;
     for p in pos.iter_mut() {
         let c = *p;
+        most = most.max(c);
         *p = acc;
         acc += c;
     }
@@ -157,10 +160,34 @@ pub fn leaf_sort<W: Word>(src: &[W], dst: &mut [W], bits: u32) {
             *p += 1;
         }
     }
-    if shift > 0 {
+    if shift == 0 {
+        return;
+    }
+    if most as usize <= LEAF_SLOT_MAX {
         insertion_sort(dst);
+        return;
+    }
+    // Keys sharing their top bits crowd a slot (repeat copies that differ
+    // only near their end, many copies of a few k-mers): sort each slot's
+    // keys on their own, so that a crowded slot costs n log n rather than
+    // n^2 (a third off the sort of a plant assembly). `pos` now holds the
+    // slots' ends.
+    let mut a = 0usize;
+    for &e in pos.iter() {
+        let e = e as usize;
+        match e - a {
+            0 | 1 => {}
+            m if m <= LEAF_SLOT_MAX => insertion_sort(&mut dst[a..e]),
+            _ => dst[a..e].sort_unstable(),
+        }
+        a = e;
     }
 }
+
+/// The most keys of a [`leaf_sort`] slot that one insertion-sort pass over
+/// all of them still finishes cheaply.
+const LEAF_SLOT_MAX: usize = 16;
+
 
 /// Splits `src` 2^d ways by the top `d` of its low `bits` bits into `dst`,
 /// returning the group boundaries (`d <= 12`).
@@ -267,6 +294,23 @@ mod tests {
             }
             msd_sort(&mut v, &mut out, bits);
             assert_eq!(v, w, "msd n={n} bits={bits}");
+        }
+    }
+
+    #[test]
+    fn crowded_leaf_slots() {
+        // keys sharing their top bits (one slot), as repeat copies give
+        let mut seed = 11;
+        for &(n, crowd) in &[(600usize, 300usize), (8192, 8000), (2000, 17), (5000, 2500)] {
+            let mut v: Vec<u64> = (0..n).map(|_| lcg(&mut seed) & ((1u64 << 40) - 1)).collect();
+            for x in v.iter_mut().take(crowd) {
+                *x = (0x5A5u64 << 28) | (lcg(&mut seed) & 0xFFF_FFFF);
+            }
+            let mut w = v.clone();
+            w.sort_unstable();
+            let mut out = vec![0u64; n];
+            leaf_sort(&v, &mut out, 40);
+            assert_eq!(out, w, "n={n} crowd={crowd}");
         }
     }
 

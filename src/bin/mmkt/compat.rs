@@ -212,7 +212,9 @@ fn fastk(args: &[String]) -> anyhow::Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     let table = (table > 0).then(|| table.min(u16::MAX as i64) as u16);
-    crate::count(&inputs, k, table, profile, threads, Some(threads), memory, &prefix, set.contains(&'v'))?;
+    // FastK's default -M12 (its usage line); `mmkt count` defaults to 4 GB
+    let memory = memory.unwrap_or(12 << 30);
+    crate::count(&inputs, k, table, profile, threads, Some(threads), Some(memory), &prefix, set.contains(&'v'))?;
     Ok(ExitCode::SUCCESS)
 }
 

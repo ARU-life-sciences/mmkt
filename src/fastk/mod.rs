@@ -68,11 +68,32 @@ pub(crate) fn ktab_paths(prefix: &Path, parts: usize) -> (PathBuf, Vec<PathBuf>)
 /// directory, then renamed over `path`, so readers see the old file or the
 /// whole new one, never a partial one.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> crate::Result<()> {
+    write_atomic_parts(path, &[bytes])
+}
+
+/// [`write_atomic`] of the concatenation of `parts`, without making it.
+pub(crate) fn write_atomic_parts(path: &Path, parts: &[&[u8]]) -> crate::Result<()> {
     use crate::error::IoContext;
+    use std::io::Write;
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let tmp = path.with_file_name(format!(".{name}.tmp{}", std::process::id()));
-    std::fs::write(&tmp, bytes).at(&tmp)?;
+    let mut f = std::fs::File::create(&tmp).at(&tmp)?;
+    for p in parts {
+        f.write_all(p).at(&tmp)?;
+    }
+    drop(f);
     std::fs::rename(&tmp, path).at(path)
+}
+
+/// `xs` as the little-endian bytes FastK's files hold (`int64` indices of
+/// values below 2^63): the same memory on a little-endian machine.
+pub(crate) fn u64s_le(xs: &[u64]) -> std::borrow::Cow<'_, [u8]> {
+    if cfg!(target_endian = "little") {
+        // SAFETY: any u64 memory is valid as bytes, and the length is exact.
+        std::borrow::Cow::Borrowed(unsafe { std::slice::from_raw_parts(xs.as_ptr() as *const u8, std::mem::size_of_val(xs)) })
+    } else {
+        std::borrow::Cow::Owned(xs.iter().flat_map(|x| x.to_le_bytes()).collect())
+    }
 }
 
 /// Before rewriting a multi-file output (table or profiles) whose stub is

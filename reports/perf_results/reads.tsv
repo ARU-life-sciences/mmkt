@@ -1,0 +1,5 @@
+run	wall s	peak GB	vs FastK
+mmkt, --mem 4, input streamed (now)	131	25.2	2.46x
+mmkt, --mem 4, input held (MMKT_STREAM=0)	131	50.8	2.47x
+mmkt, --mem 12, input streamed	137	37.4	2.35x
+FastK -t1 (-M12)	322	8.9	1.00x

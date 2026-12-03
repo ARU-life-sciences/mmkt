@@ -4,6 +4,31 @@ use std::path::Path;
 
 use crate::{Error, Result};
 
+mod par;
+
+/// Where [`Sequences::read_files_batched`] hands its batches.
+pub(crate) struct Batcher<'f> {
+    /// bases per batch (about: a batch is handed over once it has as many)
+    pub(crate) target: usize,
+    /// bases of a record cut at a batch's end that the next batch repeats
+    pub(crate) overlap: usize,
+    /// takes a batch, and gives back a set whose memory is used again
+    pub(crate) sink: &'f mut dyn FnMut(Sequences) -> anyhow::Result<Sequences>,
+    /// records (or pieces of records) handed over so far
+    pub(crate) handed: usize,
+}
+
+impl Batcher<'_> {
+    /// Hands `s` over; returns the set to read into next, emptied.
+    fn hand_over(&mut self, s: Sequences) -> anyhow::Result<Sequences> {
+        self.handed += s.ends.len();
+        let mut back = (self.sink)(s)?;
+        back.bases.clear();
+        back.ends.clear();
+        Ok(back)
+    }
+}
+
 /// A set of sequences (reads, contigs, chromosomes) in input order, held
 /// in one block of memory: the input of [`Counter::count`](crate::Counter::count),
 /// [`Counts::write_profiles`](crate::Counts::write_profiles) and
@@ -46,7 +71,9 @@ impl Sequences {
 
     /// Reads every record of FASTA, FASTQ or GenBank/EMBL files (plain,
     /// gzip, BGZF or zstd, detected from the bytes; `-` is stdin), in order,
-    /// decompressing on up to `threads` threads (at most 8 are used).
+    /// on `threads` threads (0 = [`default_threads`](crate::default_threads)):
+    /// BGZF is inflated and parsed by the same workers, and the bases are
+    /// copied into place in parallel.
     /// Inside a FASTA sequence line, every byte but the line break is kept,
     /// as FastK reads it: a space or tab breaks k-mers rather than being
     /// skipped.
@@ -70,20 +97,65 @@ impl Sequences {
 
     /// Appends every record of one file.
     pub fn read_file(&mut self, path: impl AsRef<Path>, threads: usize) -> Result<()> {
-        let path = path.as_ref();
+        self.read_file_with(path.as_ref(), threads, None)
+    }
+
+    /// Reads files as [`read_files`](Sequences::read_files) does, but hands
+    /// each batch of about `b.target` bases to `b.sink` as it fills, and
+    /// returns the last batch. A batch may end inside a record: the next
+    /// batch then starts with the record's last `b.overlap` bases again, so
+    /// that with an overlap of k - 1 every k-mer is in exactly one batch
+    /// (right for counting, not for profiles).
+    pub(crate) fn read_files_batched<P: AsRef<Path>>(paths: &[P], threads: usize, b: &mut Batcher) -> Result<Sequences> {
+        let mut s = Sequences::new();
+        for p in paths {
+            s.read_file_with(p.as_ref(), threads, Some(b))?;
+            if s.bases.len() >= b.target {
+                // between files: whole records only
+                s = b.hand_over(s).map_err(|e| Error::Input { path: p.as_ref().to_path_buf(), source: e })?;
+            }
+        }
+        Ok(s)
+    }
+
+    fn read_file_with(&mut self, path: &Path, threads: usize, batch: Option<&mut Batcher>) -> Result<()> {
         let input = |e: anyhow::Error| Error::Input { path: path.to_path_buf(), source: e };
-        if path != Path::new("-")
-            && let Err(e) = std::fs::metadata(path)
-        {
-            // the OS's message ("No such file or directory"), not ErrorKind's
-            return Err(Error::io(path, e));
+        let stdin = path == Path::new("-");
+        let size = match stdin {
+            true => None,
+            false => match std::fs::metadata(path) {
+                Ok(md) => Some(md.len()),
+                // the OS's message ("No such file or directory"), not ErrorKind's
+                Err(e) => return Err(Error::io(path, e)),
+            },
+        };
+        let threads = crate::util::threads_or_default(threads);
+        // in batches even on one thread, so that memory stays bounded
+        let res = if (threads > 1 || batch.is_some()) && size.is_none_or(|n| n >= par::MIN_SIZE) {
+            par::read_file(self, path, stdin, size, threads, batch)
+        } else {
+            if let Some(n) = size {
+                // a guess that saves regrowing the arena for plain input
+                self.bases.reserve(n as usize);
+            }
+            mmft::open_with_threads(path, threads.clamp(1, 8)).and_then(|mut r| self.append(&mut r))
+        };
+        res.map_err(input)
+    }
+
+    /// Appends the rest of `r`'s records, one at a time on this thread.
+    fn append(&mut self, r: &mut mmft::Reader) -> anyhow::Result<()> {
+        self.append_skipping(r, 0)
+    }
+
+    /// [`append`](Sequences::append) after passing over `skip` records.
+    fn append_skipping(&mut self, r: &mut mmft::Reader, skip: usize) -> anyhow::Result<()> {
+        for _ in 0..skip {
+            if r.next()?.is_none() {
+                return Ok(());
+            }
         }
-        if let Ok(md) = std::fs::metadata(path) {
-            // a guess that saves regrowing the arena for plain input
-            self.bases.reserve(md.len() as usize);
-        }
-        let mut r = mmft::open_with_threads(path, crate::util::threads_or_default(threads).clamp(1, 8)).map_err(input)?;
-        while let Some(rec) = r.next().map_err(input)? {
+        while let Some(rec) = r.next()? {
             push_bases(&rec, &mut self.bases);
             self.ends.push(self.bases.len());
         }

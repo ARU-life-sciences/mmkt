@@ -71,9 +71,9 @@ Inputs are FASTA, FASTQ or GenBank/EMBL files, plain or gzip/BGZF/zstd compresse
 the content, not the name). Several files are counted as one data set; '-' reads stdin.
 
 As FastK: the same input gives the same .hist, .ktab and .prof files as 'FastK -k -t -p' (the
-part files too when --parts is FastK's -T). Data with more k-mers than fit in --mem are counted
-in rounds, each reading the input again, as FastK -M. Print the results with 'mmkt hist',
-'mmkt table' and 'mmkt prof'.
+part files too when --parts is FastK's -T). Data with more k-mers than fit in --mem (FastK's -M)
+are counted a part at a time as they are read, each part merged into the counts so far. Print
+the results with 'mmkt hist', 'mmkt table' and 'mmkt prof'.
 
 FastK command line: mmkt compat count [-k<int(40)>] [-t[<int(1)>]] [-p[:<table>]] [-v]
                                       [-N<path>] [-M<int>] [-T<int(4)>] <source> ...";

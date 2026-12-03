@@ -97,14 +97,15 @@ struct CountArgs {
     threads: usize,
     /// GB of memory for sorting k-mers [default: 4]
     ///
-    /// Data with more k-mers than fit are counted in rounds, each reading the input again
-    /// (FastK -M). The input's sequences are held in memory as well.
+    /// Data with more k-mers than fit are counted a part at a time as they are read, each part
+    /// merged into the counts so far (FastK -M); with -p the input is held whole. The counts are
+    /// held in memory as well (10-18 bytes per distinct k-mer).
     #[arg(long, value_name = "GB")]
     mem: Option<f64>,
     /// Hidden part files the table and profiles are split into
     ///
     /// FastK writes one per thread; give FastK's -T to get the same part files as FastK. More
-    /// parts are no faster to read.
+    /// parts are no faster to read, but are written faster on Lustre (8 parts: about 2.5x).
     #[arg(long, default_value_t = 1, value_name = "N", value_parser = parse_parts)]
     parts: usize,
     /// Report counts, timings and peak memory on stderr
@@ -903,13 +904,14 @@ pub(crate) fn count(
     if let Some(m) = memory {
         counter = counter.memory(m);
     }
-    let seqs = mmkt::Sequences::read_files(inputs, threads)?;
-    let t1 = Instant::now();
-    // without profiles the counter takes the input and frees it early
-    let (counts, seqs) = if profile {
-        (counter.count(&seqs)?, Some(seqs))
+    // profiles need the whole input; without them it is counted as it is
+    // read (and never held whole if bigger than the memory)
+    let (counts, seqs, t1) = if profile {
+        let seqs = mmkt::Sequences::read_files(inputs, threads)?;
+        let t1 = Instant::now();
+        (counter.count(&seqs)?, Some(seqs), Some(t1))
     } else {
-        (counter.count_owned(seqs)?, None)
+        (counter.count_files(inputs)?, None, None)
     };
     let t2 = Instant::now();
     counts.write_hist(out)?;
@@ -925,11 +927,13 @@ pub(crate) fn count(
         let mut e = std::io::stderr().lock();
         let h = counts.histogram();
         writeln!(e, "mmkt: {} distinct {k}-mers, {} instances", h.distinct(), h.instances())?;
+        let counted = match t1 {
+            Some(t1) => format!("read {:.2}s, count {:.2}s", (t1 - t0).as_secs_f64(), (t2 - t1).as_secs_f64()),
+            None => format!("read and count {:.2}s", (t2 - t0).as_secs_f64()),
+        };
         writeln!(
             e,
-            "mmkt: read {:.2}s, count {:.2}s, write {:.2}s, total {:.2}s on {threads} threads, peak memory {}",
-            (t1 - t0).as_secs_f64(),
-            (t2 - t1).as_secs_f64(),
+            "mmkt: {counted}, write {:.2}s, total {:.2}s on {threads} threads, peak memory {}",
             (t3 - t2).as_secs_f64(),
             (t3 - t0).as_secs_f64(),
             peak_memory()

@@ -41,6 +41,10 @@ impl crate::profile::Sealed for Table {
         t.release(i, j);
         (&buf.kmers, &buf.counts)
     }
+
+    fn fastk(&self) -> Option<&FastkTable> {
+        Some(&self.inner)
+    }
 }
 
 /// A sorted table of canonical k-mers and their counts, on disk, in

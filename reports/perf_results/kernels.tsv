@@ -1,0 +1,10 @@
+change	measure	before	after
+sort: one insertion sort only if no slot holds > 16 keys	assembly k31, T1: sort s	25.7--27.4	15.7--17.4
+	the same, wall s	43.1--43.8	31.1--33.9
+scatter: non-temporal stores of whole cache lines	assembly k31, T1: scatter s	11.8	9.8
+	the same, cache misses (M)	648	439
+table write: one contiguous run of >= 8 MB per thread	assembly k31, T8, Lustre, 1 part: write s	1.97--2.52	1.88--2.00
+	the same, 8 parts	0.91--1.03	0.70--0.76
+reading: chunks parsed on all threads (as mmft)	HiFi reads (26.8 Gb, gzip), T8: read s	24.6--26.3	7.0--7.8
+	assembly (gzip), T8: read s	0.64--0.66	0.31--0.33
+	HiFi reads (26.8 Gb, gzip), T4: read s	28.0--29.2	13.3--14.2

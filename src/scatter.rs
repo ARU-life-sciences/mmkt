@@ -52,6 +52,12 @@ impl Phases {
     pub(crate) fn mark(&mut self, what: &str) {
         if let Some(t) = self.0 {
             eprintln!("  {what:<10} {:7.3}s", t.elapsed().as_secs_f64());
+            if std::env::var_os("MMKT_RSS").is_some() {
+                // resident and peak memory at the end of the phase, GiB
+                let st = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+                let kb = |f: &str| st.lines().find(|l| l.starts_with(f)).and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok()).unwrap_or(0.0);
+                eprintln!("  @rss {what} {:.2} {:.2}", kb("VmRSS:") / 1048576.0, kb("VmHWM:") / 1048576.0);
+            }
             self.0 = Some(std::time::Instant::now());
         }
     }
@@ -65,14 +71,27 @@ pub(crate) fn env_bits(name: &str) -> Option<u32> {
 /// cache line and written out a line at a time, so each bucket's
 /// destination is touched once per line instead of once per value. `N`
 /// values of `T` fill a line (8 `u64`, 4 `u128`).
+///
+/// A bucket's line buffer mirrors a 64-byte line of the destination: slot
+/// `i` goes to the line's `i`th value. The first line of a bucket's region
+/// may start part-way (`lo`), and is written with normal stores; every
+/// later full line is aligned and written with non-temporal stores, which
+/// skip reading the line first (about 15% off the scatter; `MMKT_NT=0`
+/// turns them off).
 pub(crate) struct Combiner<T: Copy + Default, const N: usize> {
     lines: Vec<Line<T, N>>,
     fill: Vec<u8>,
+    /// First slot of the current line that belongs to the bucket (only the
+    /// first line can start part-way).
+    lo: Vec<u8>,
+    /// Index in `dst` of the current line's slot 0 (wrapping: it may lie
+    /// before the region, or before `dst`, for a first line).
     off: Vec<usize>,
     /// How far a bucket's offset moves per line: N, or 0 for the discard
     /// bucket (its lines all land on the same N scratch slots).
     step: Vec<usize>,
     dst: *mut T,
+    stream: bool,
 }
 
 #[repr(C, align(64))]
@@ -89,21 +108,43 @@ impl<T: Copy + Default, const N: usize> Combiner<T, N> {
         let nb = off.len();
         let mut step = vec![N; nb];
         step[nb - 1] = 0;
-        Combiner { lines: vec![Line([T::default(); N]); nb], fill: vec![0; nb], step, off, dst }
+        let sz = std::mem::size_of::<T>();
+        let lined = sz * N == 64 && 64 % sz == 0;
+        let stream = lined && cfg!(target_arch = "x86_64") && nt_stores();
+        let mut lo = vec![0u8; nb];
+        let mut fill = vec![0u8; nb];
+        if lined {
+            for b in 0..nb - 1 {
+                // the slot of the region's first value within its 64-byte line
+                let l = ((dst as usize).wrapping_add(off[b] * sz) % 64) / sz;
+                lo[b] = l as u8;
+                fill[b] = l as u8;
+                off[b] = off[b].wrapping_sub(l);
+            }
+        }
+        Combiner { lines: vec![Line([T::default(); N]); nb], fill, lo, step, off, dst, stream }
     }
 
     #[inline(always)]
     pub(crate) fn push(&mut self, b: usize, x: T) {
         // SAFETY: b < nb (callers pass a bucket index), and offsets come from
-        // pass-1 counts, so each line lands in the caller's own space.
+        // pass-1 counts, so each line's slots lo.. land in the caller's own
+        // space.
         unsafe {
             let f = *self.fill.get_unchecked(b) as usize;
             let line = self.lines.get_unchecked_mut(b);
             *line.0.get_unchecked_mut(f) = x;
             if f == N - 1 {
                 let o = self.off.get_unchecked_mut(b);
-                std::ptr::copy_nonoverlapping(line.0.as_ptr(), self.dst.add(*o), N);
-                *o += *self.step.get_unchecked(b);
+                let lo = *self.lo.get_unchecked(b) as usize;
+                let step = *self.step.get_unchecked(b);
+                if lo == 0 && step == N && self.stream {
+                    stream_line(line.0.as_ptr() as *const u8, self.dst.add(*o) as *mut u8);
+                } else {
+                    std::ptr::copy_nonoverlapping(line.0.as_ptr().add(lo), self.dst.add(o.wrapping_add(lo)), N - lo);
+                    *self.lo.get_unchecked_mut(b) = 0;
+                }
+                *o = o.wrapping_add(step);
                 *self.fill.get_unchecked_mut(b) = 0;
             } else {
                 *self.fill.get_unchecked_mut(b) = f as u8 + 1;
@@ -128,9 +169,49 @@ impl<T: Copy + Default, const N: usize> Combiner<T, N> {
             if self.step[b] == 0 {
                 continue;
             }
-            let f = self.fill[b] as usize;
-            // SAFETY: as in push.
-            unsafe { std::ptr::copy_nonoverlapping(self.lines[b].0.as_ptr(), self.dst.add(self.off[b]), f) };
+            let (lo, f) = (self.lo[b] as usize, self.fill[b] as usize);
+            if f > lo {
+                // SAFETY: as in push.
+                unsafe { std::ptr::copy_nonoverlapping(self.lines[b].0.as_ptr().add(lo), self.dst.add(self.off[b].wrapping_add(lo)), f - lo) };
+            }
+        }
+        if self.stream {
+            // non-temporal stores are weakly ordered: drain them before the
+            // values are read elsewhere
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: a fence.
+            unsafe {
+                std::arch::x86_64::_mm_sfence()
+            };
         }
     }
+}
+
+/// Whether the scatter writes full lines with non-temporal stores (unless
+/// `MMKT_NT=0`; read once).
+fn nt_stores() -> bool {
+    static NT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NT.get_or_init(|| std::env::var_os("MMKT_NT").is_none_or(|v| v != "0"))
+}
+
+/// Writes the 64 bytes at `src` (64-aligned) to `dst` (64-aligned) with
+/// non-temporal stores.
+#[inline(always)]
+unsafe fn stream_line(src: *const u8, dst: *mut u8) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: the caller passes 64-aligned lines; SSE2 is baseline x86_64.
+    unsafe {
+        use std::arch::x86_64::*;
+        let s = src as *const __m128i;
+        let d = dst as *mut __m128i;
+        _mm_stream_si128(d, _mm_load_si128(s));
+        _mm_stream_si128(d.add(1), _mm_load_si128(s.add(1)));
+        _mm_stream_si128(d.add(2), _mm_load_si128(s.add(2)));
+        _mm_stream_si128(d.add(3), _mm_load_si128(s.add(3)));
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    // SAFETY: as above.
+    unsafe {
+        std::ptr::copy_nonoverlapping(src, dst, 64)
+    };
 }

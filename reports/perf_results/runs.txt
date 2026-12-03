@@ -1,0 +1,2623 @@
+#### mmkt_cr6.524947
+host node-13-07  AMD EPYC 7713 64-Core Processor, 8 threads, reads /lustre/scratch122/tol/data/d/8/7/6/7/4/Malva_sylvestris/genomic_data/ddMalSylv1/pacbio/fasta/m84047_250109_115558_s1.ccs.bc2026.trim.fasta.gz
+RUN stream4                  wall  130.87 user   779.28 sys   85.56 rss  25807 MB rc 0
+      mmkt: 888381857 distinct 31-mers, 26764506641 instances
+      mmkt: read and count 122.46s, write 7.23s, total 129.69s on 8 threads, peak memory 26.43 GB
+      gather        14.24s  (1 times)
+      hashadd       39.61s  (48 times)
+      hist           0.27s  (1 times)
+      pass1         16.81s  (50 times)
+      scatter       41.89s  (50 times)
+      sortmerge      4.78s  (2 times)
+      tohash         4.80s  (1 times)
+      w:index        0.38s  (1 times)
+      w:parts        6.43s  (1 times)
+      w:stub         0.17s  (1 times)
+      hist  32debe0a0beb7bcdd671d92d8fc9169f
+      table d7accc88abffbed74e8da955a7b41a51
+RUN hold4                    wall  130.70 user   776.81 sys   97.43 rss  52070 MB rc 0
+      mmkt: 888381857 distinct 31-mers, 26764506641 instances
+      mmkt: read and count 122.90s, write 6.68s, total 129.57s on 8 threads, peak memory 53.32 GB
+      gather        14.62s  (1 times)
+      hashadd       43.10s  (48 times)
+      hist           0.27s  (1 times)
+      pass1          7.48s  (1 times)
+      scatter       41.01s  (50 times)
+      sortmerge      3.91s  (2 times)
+      tohash         4.44s  (1 times)
+      w:index        0.42s  (1 times)
+      w:parts        5.73s  (1 times)
+      w:stub         0.15s  (1 times)
+      hist  32debe0a0beb7bcdd671d92d8fc9169f
+      table d7accc88abffbed74e8da955a7b41a51
+RUN stream12                 wall  136.97 user   822.13 sys   99.82 rss  38335 MB rc 0
+      mmkt: 888381857 distinct 31-mers, 26764506641 instances
+      mmkt: read and count 128.66s, write 7.15s, total 135.81s on 8 threads, peak memory 39.26 GB
+      gather        14.61s  (1 times)
+      hashadd       35.50s  (15 times)
+      hist           0.28s  (1 times)
+      pass1         17.04s  (17 times)
+      scatter       42.85s  (17 times)
+      sortmerge     11.28s  (2 times)
+      tohash         7.03s  (1 times)
+      w:index        0.87s  (1 times)
+      w:parts        6.04s  (1 times)
+      w:stub         0.16s  (1 times)
+      hist  32debe0a0beb7bcdd671d92d8fc9169f
+      table d7accc88abffbed74e8da955a7b41a51
+RUN fastk                    wall  322.39 user   962.38 sys  129.63 rss   9097 MB rc 0
+      hist  32debe0a0beb7bcdd671d92d8fc9169f
+
+#### mmkt_asm_T1_k23.525121
+host node-14-26  AMD EPYC 7713 64-Core Processor, 1 threads, k23, --mem 8, opts '-t', input bench/data/genome.fa.gz
+RUN base           rep 1 wall   41.98 user   34.11 sys   7.81 rss   3656 MB rc 0 md5 h:83581b57 t:2dd9dda4 | hist=0.97 scatter=11.83 w:index=1.79 w:stub=0.38 sort=18.33 w:parts=3.71 pass1=1.81 
+RUN new            rep 1 wall   32.32 user   24.76 sys   7.49 rss   3303 MB rc 0 md5 h:83581b57 t:2dd9dda4 | hist=0.66 scatter=9.42 w:index=1.11 w:stub=0.21 sort=12.79 w:parts=3.67 pass1=1.71 
+RUN fastk          rep 1 wall    0.01 user    0.00 sys   0.00 rss      7 MB rc 1 md5 h: | 
+FastK: Cannot open /tmp/mmkt-var.sT1CDe/in as a .cram|[bs]am|f{ast}[aq][.gz]|db|dam file
+
+*** Error Exit 1 ***
+RUN base           rep 2 wall   41.59 user   32.81 sys   8.71 rss   3656 MB rc 0 md5 h:83581b57 t:2dd9dda4 | hist=0.69 scatter=13.09 w:index=1.50 w:stub=0.38 sort=16.89 w:parts=3.96 pass1=1.86 
+RUN new            rep 2 wall   33.11 user   25.20 sys   7.82 rss   3304 MB rc 0 md5 h:83581b57 t:2dd9dda4 | hist=0.66 scatter=9.89 w:index=1.09 w:stub=0.22 sort=12.92 w:parts=3.65 pass1=1.81 
+RUN fastk          rep 2 wall    0.01 user    0.00 sys   0.00 rss      7 MB rc 1 md5 h: | 
+FastK: Cannot open /tmp/mmkt-var.sT1CDe/in as a .cram|[bs]am|f{ast}[aq][.gz]|db|dam file
+
+*** Error Exit 1 ***
+
+#### mmkt_asm_T1_k31.525123
+host node-14-26  AMD EPYC 7713 64-Core Processor, 1 threads, k31, --mem 8, opts '-t', input bench/data/genome.fa.gz
+RUN base           rep 1 wall   53.61 user   41.05 sys  12.38 rss   5973 MB rc 0 md5 h:9b59696b t:4f8cb1a6 | hist=0.78 scatter=14.25 w:index=1.79 w:stub=0.40 sort=25.17 w:parts=5.60 pass1=1.83 
+RUN new            rep 1 wall   39.10 user   27.21 sys  11.78 rss   5612 MB rc 0 md5 h:9b59696b t:4f8cb1a6 | hist=0.75 scatter=11.16 w:index=1.05 w:stub=0.22 sort=14.59 w:parts=5.91 pass1=1.80 
+RUN fastk          rep 1 wall    0.01 user    0.00 sys   0.00 rss      7 MB rc 1 md5 h: | 
+FastK: Cannot open /tmp/mmkt-var.gLzLdV/in as a .cram|[bs]am|f{ast}[aq][.gz]|db|dam file
+
+*** Error Exit 1 ***
+RUN base           rep 2 wall   51.12 user   38.70 sys  12.33 rss   5973 MB rc 0 md5 h:9b59696b t:4f8cb1a6 | hist=0.77 scatter=13.99 w:index=1.85 w:stub=0.39 sort=23.13 w:parts=5.31 pass1=1.79 
+RUN new            rep 2 wall   32.43 user   22.77 sys   9.58 rss   5610 MB rc 0 md5 h:9b59696b t:4f8cb1a6 | hist=0.77 scatter=9.77 w:index=0.74 w:stub=0.17 sort=12.37 w:parts=4.12 pass1=1.42 
+RUN fastk          rep 2 wall    0.01 user    0.00 sys   0.00 rss      7 MB rc 1 md5 h: | 
+FastK: Cannot open /tmp/mmkt-var.gLzLdV/in as a .cram|[bs]am|f{ast}[aq][.gz]|db|dam file
+
+*** Error Exit 1 ***
+
+#### mmkt_asm_T8_k23.525124
+host node-14-26  AMD EPYC 7713 64-Core Processor, 8 threads, k23, --mem 8, opts '-t', input bench/data/genome.fa.gz
+RUN base           rep 1 wall    7.59 user   29.11 sys  17.72 rss   3531 MB rc 0 md5 h:83581b57 t:2dd9dda4 | hist=0.16 scatter=1.42 w:index=0.39 w:stub=0.30 sort=1.94 w:parts=1.91 pass1=0.19 
+RUN new            rep 1 wall    5.80 user   21.73 sys  13.87 rss   3524 MB rc 0 md5 h:83581b57 t:2dd9dda4 | hist=0.16 scatter=0.94 w:index=0.19 w:stub=0.16 sort=1.54 w:parts=1.71 pass1=0.19 
+RUN fastk          rep 1 wall    0.01 user    0.00 sys   0.00 rss      7 MB rc 1 md5 h: | 
+FastK: Cannot open /tmp/mmkt-var.z19uK7/in as a .cram|[bs]am|f{ast}[aq][.gz]|db|dam file
+
+*** Error Exit 1 ***
+RUN base           rep 2 wall    7.52 user   29.64 sys  16.22 rss   3488 MB rc 0 md5 h:83581b57 t:2dd9dda4 | hist=0.18 scatter=1.50 w:index=0.40 w:stub=0.28 sort=1.94 w:parts=1.69 pass1=0.20 
+RUN new            rep 2 wall    6.33 user   22.65 sys  16.56 rss   3492 MB rc 0 md5 h:83581b57 t:2dd9dda4 | hist=0.16 scatter=0.98 w:index=0.18 w:stub=0.18 sort=1.59 w:parts=2.10 pass1=0.21 
+RUN fastk          rep 2 wall    0.01 user    0.00 sys   0.00 rss      7 MB rc 1 md5 h: | 
+FastK: Cannot open /tmp/mmkt-var.z19uK7/in as a .cram|[bs]am|f{ast}[aq][.gz]|db|dam file
+
+*** Error Exit 1 ***
+
+#### mmkt_asm_T8_k31.525126
+host node-14-10  AMD EPYC 7713 64-Core Processor, 8 threads, k31, --mem 8, opts '-t', input bench/data/genome.fa.gz
+RUN base           rep 1 wall   10.51 user   32.20 sys  24.55 rss   5974 MB rc 0 md5 h:9b59696b t:4f8cb1a6 | hist=0.18 scatter=1.43 w:index=0.85 w:stub=0.34 sort=2.58 w:parts=2.90 pass1=0.20 
+RUN new            rep 1 wall    8.54 user   24.03 sys  22.59 rss   5790 MB rc 0 md5 h:9b59696b t:4f8cb1a6 | hist=0.18 scatter=1.35 w:index=0.22 w:stub=0.20 sort=1.79 w:parts=2.85 pass1=0.35 
+RUN fastk          rep 1 wall    0.01 user    0.00 sys   0.00 rss      8 MB rc 1 md5 h: | 
+FastK: Cannot open /tmp/mmkt-var.0EVgFz/in as a .cram|[bs]am|f{ast}[aq][.gz]|db|dam file
+
+*** Error Exit 1 ***
+RUN base           rep 2 wall   10.01 user   31.92 sys  27.81 rss   5975 MB rc 0 md5 h:9b59696b t:4f8cb1a6 | hist=0.18 scatter=1.50 w:index=0.60 w:stub=0.34 sort=2.77 w:parts=2.79 pass1=0.17 
+RUN new            rep 2 wall    8.52 user   24.17 sys  20.50 rss   5767 MB rc 0 md5 h:9b59696b t:4f8cb1a6 | hist=0.19 scatter=1.47 w:index=0.20 w:stub=0.15 sort=1.88 w:parts=2.80 pass1=0.22 
+RUN fastk          rep 2 wall    0.00 user    0.00 sys   0.00 rss      7 MB rc 1 md5 h: | 
+FastK: Cannot open /tmp/mmkt-var.0EVgFz/in as a .cram|[bs]am|f{ast}[aq][.gz]|db|dam file
+
+*** Error Exit 1 ***
+
+#### ptab_final.502194
+host node-13-08; T=3; cases one mb1 s2k chr1 asm; Thu  3 Dec 11:00:32 GMT 2026
+## base_one_cold
+TIME base_one_cold wall 13.27 user 12.33 sys 11.90 rss 333288 KB majflt 26117 minflt 1656797
+resident reads: 1450322/1551003  5G/5G  93.5%, asm: 0/665595  0/2G  0%
+## new_one_cold
+TIME new_one_cold wall 3.97 user 0.31 sys 6.02 rss 265732 KB majflt 8 minflt 189200
+resident reads: 730816/1551003  2G/5G  47.1%, asm: 0/665595  0/2G  0%
+CMP new_one_cold vs base: same (2 part files)
+## fk_one_cold
+TIME fk_one_cold wall 48.39 user 62.60 sys 23.75 rss 249116 KB
+resident reads: 1551003/1551003  5G/5G  100%, asm: 0/665595  0/2G  0%
+## base_one_warm
+TIME base_one_warm wall 6.01 user 12.62 sys 4.60 rss 306268 KB majflt 0 minflt 1641281
+## new_one_warm
+TIME new_one_warm wall 0.62 user 0.29 sys 0.76 rss 278896 KB majflt 0 minflt 147201
+CMP new_one_warm vs base: same (2 part files)
+## fk_one_warm
+TIME fk_one_warm wall 36.71 user 56.09 sys 19.81 rss 248812 KB
+## base_one_cold
+TIME base_one_cold wall 13.95 user 12.55 sys 12.36 rss 321408 KB majflt 23353 minflt 1691761
+resident reads: 1450322/1551003  5G/5G  93.5%, asm: 0/665595  0/2G  0%
+## new_one_cold
+TIME new_one_cold wall 4.37 user 0.29 sys 5.67 rss 265748 KB majflt 8 minflt 159156
+resident reads: 730816/1551003  2G/5G  47.1%, asm: 0/665595  0/2G  0%
+CMP new_one_cold vs base: same (2 part files)
+## fk_one_cold
+TIME fk_one_cold wall 42.80 user 67.18 sys 25.73 rss 248916 KB
+resident reads: 715328/1551003  2G/5G  46.1%, asm: 0/665595  0/2G  0%
+## base_one_warm
+TIME base_one_warm wall 8.69 user 10.77 sys 8.04 rss 330712 KB majflt 10193 minflt 1660716
+## new_one_warm
+TIME new_one_warm wall 0.62 user 0.30 sys 0.81 rss 290388 KB majflt 0 minflt 143189
+CMP new_one_warm vs base: same (2 part files)
+## fk_one_warm
+TIME fk_one_warm wall 37.00 user 62.35 sys 19.68 rss 248928 KB
+PROFEX one new vs FastK: same (cc853964cafa459112b82d0db2cfce6a  - / cc853964cafa459112b82d0db2cfce6a  -)
+## base_mb1_cold
+TIME base_mb1_cold wall 13.40 user 11.85 sys 11.40 rss 319244 KB majflt 14126 minflt 1803599
+resident reads: 1551003/1551003  5G/5G  100%, asm: 0/665595  0/2G  0%
+## new_mb1_cold
+TIME new_mb1_cold wall 3.36 user 0.50 sys 7.06 rss 265840 KB majflt 8 minflt 161121
+resident reads: 1550137/1551003  5G/5G  99.9%, asm: 0/665595  0/2G  0%
+CMP new_mb1_cold vs base: same (2 part files)
+## fk_mb1_cold
+TIME fk_mb1_cold wall 52.01 user 60.00 sys 23.15 rss 266656 KB
+resident reads: 839394/1551003  3G/5G  54.1%, asm: 0/665595  0/2G  0%
+## base_mb1_warm
+TIME base_mb1_warm wall 8.89 user 12.29 sys 7.95 rss 351644 KB majflt 4900 minflt 1779176
+## new_mb1_warm
+TIME new_mb1_warm wall 1.12 user 0.58 sys 2.13 rss 265784 KB majflt 0 minflt 134443
+CMP new_mb1_warm vs base: same (2 part files)
+## fk_mb1_warm
+TIME fk_mb1_warm wall 36.38 user 62.20 sys 21.02 rss 266768 KB
+## base_mb1_cold
+TIME base_mb1_cold wall 13.08 user 11.97 sys 11.54 rss 342896 KB majflt 23536 minflt 1784289
+resident reads: 1551003/1551003  5G/5G  100%, asm: 0/665595  0/2G  0%
+## new_mb1_cold
+TIME new_mb1_cold wall 3.39 user 0.63 sys 6.74 rss 265792 KB majflt 8 minflt 168397
+resident reads: 1550137/1551003  5G/5G  99.9%, asm: 0/665595  0/2G  0%
+CMP new_mb1_cold vs base: same (2 part files)
+## fk_mb1_cold
+TIME fk_mb1_cold wall 38.60 user 66.01 sys 23.99 rss 266748 KB
+resident reads: 1551003/1551003  5G/5G  100%, asm: 0/665595  0/2G  0%
+## base_mb1_warm
+TIME base_mb1_warm wall 6.54 user 13.97 sys 4.83 rss 312412 KB majflt 0 minflt 1777738
+## new_mb1_warm
+TIME new_mb1_warm wall 1.13 user 0.59 sys 2.07 rss 265748 KB majflt 0 minflt 135480
+CMP new_mb1_warm vs base: same (2 part files)
+## fk_mb1_warm
+TIME fk_mb1_warm wall 39.85 user 75.24 sys 20.39 rss 266804 KB
+PROFEX mb1 new vs FastK: same (9867877806814241e0fc3c382383eb27  - / 9867877806814241e0fc3c382383eb27  -)
+## base_s2k_cold
+TIME base_s2k_cold wall 16.74 user 18.50 sys 11.08 rss 587916 KB majflt 23142 minflt 1917084
+resident reads: 1551003/1551003  5G/5G  100%, asm: 0/665595  0/2G  0%
+## new_s2k_cold
+TIME new_s2k_cold wall 4.26 user 3.49 sys 6.65 rss 545992 KB majflt 8 minflt 324229
+resident reads: 1551003/1551003  5G/5G  100%, asm: 0/665595  0/2G  0%
+CMP new_s2k_cold vs base: same (6 part files)
+## fk_s2k_cold
+TIME fk_s2k_cold wall 48.55 user 83.61 sys 23.82 rss 718464 KB
+resident reads: 930905/1551003  3G/5G  60%, asm: 0/665595  0/2G  0%
+## base_s2k_warm
+TIME base_s2k_warm wall 10.87 user 18.50 sys 7.95 rss 596720 KB majflt 4855 minflt 1938768
+## new_s2k_warm
+TIME new_s2k_warm wall 2.14 user 3.31 sys 2.25 rss 535264 KB majflt 0 minflt 269708
+CMP new_s2k_warm vs base: same (6 part files)
+## fk_s2k_warm
+TIME fk_s2k_warm wall 42.08 user 79.05 sys 21.43 rss 718552 KB
+## base_s2k_cold
+TIME base_s2k_cold wall 15.41 user 19.61 sys 11.43 rss 588956 KB majflt 23587 minflt 1924337
+resident reads: 1551003/1551003  5G/5G  100%, asm: 0/665595  0/2G  0%
+## new_s2k_cold
+TIME new_s2k_cold wall 4.09 user 3.44 sys 5.99 rss 536316 KB majflt 8 minflt 310202
+resident reads: 1551003/1551003  5G/5G  100%, asm: 0/665595  0/2G  0%
+CMP new_s2k_cold vs base: same (6 part files)
+## fk_s2k_cold
+TIME fk_s2k_cold wall 49.93 user 85.01 sys 25.06 rss 718260 KB
+resident reads: 0/1551003  0/5G  0%, asm: 0/665595  0/2G  0%
+## base_s2k_warm
+TIME base_s2k_warm wall 15.52 user 18.99 sys 11.12 rss 602000 KB majflt 11039 minflt 1947658
+## new_s2k_warm
+TIME new_s2k_warm wall 2.24 user 3.59 sys 2.01 rss 550012 KB majflt 1 minflt 267835
+CMP new_s2k_warm vs base: same (6 part files)
+## fk_s2k_warm
+TIME fk_s2k_warm wall 42.07 user 77.73 sys 21.36 rss 718260 KB
+PROFEX s2k new vs FastK: same (a85271ed27eea303ed81ef1febc9b840  - / a85271ed27eea303ed81ef1febc9b840  -)
+## base_chr1_cold
+TIME base_chr1_cold wall 8.68 user 11.62 sys 5.60 rss 730660 KB majflt 6253 minflt 995101
+resident reads: 0/1551003  0/5G  0%, asm: 665595/665595  2G/2G  100%
+## new_chr1_cold
+TIME new_chr1_cold wall 3.32 user 4.52 sys 3.78 rss 689680 KB majflt 8 minflt 303139
+resident reads: 0/1551003  0/5G  0%, asm: 665595/665595  2G/2G  100%
+CMP new_chr1_cold vs base: same (2 part files)
+## fk_chr1_cold
+TIME fk_chr1_cold wall 23.56 user 39.98 sys 11.35 rss 1054836 KB
+resident reads: 0/1551003  0/5G  0%, asm: 665595/665595  2G/2G  100%
+## base_chr1_warm
+TIME base_chr1_warm wall 5.94 user 13.61 sys 2.84 rss 726000 KB majflt 1 minflt 1012540
+## new_chr1_warm
+TIME new_chr1_warm wall 2.37 user 4.42 sys 1.47 rss 689552 KB majflt 0 minflt 273129
+CMP new_chr1_warm vs base: same (2 part files)
+## fk_chr1_warm
+TIME fk_chr1_warm wall 23.66 user 40.56 sys 9.72 rss 1054796 KB
+## base_chr1_cold
+TIME base_chr1_cold wall 8.96 user 10.33 sys 5.55 rss 725964 KB majflt 8421 minflt 1022514
+resident reads: 0/1551003  0/5G  0%, asm: 665595/665595  2G/2G  100%
+## new_chr1_cold
+TIME new_chr1_cold wall 3.78 user 4.58 sys 4.37 rss 691932 KB majflt 8 minflt 302657
+resident reads: 0/1551003  0/5G  0%, asm: 665595/665595  2G/2G  100%
+CMP new_chr1_cold vs base: same (2 part files)
+## fk_chr1_cold
+TIME fk_chr1_cold wall 25.95 user 36.86 sys 12.83 rss 1054888 KB
+resident reads: 0/1551003  0/5G  0%, asm: 665595/665595  2G/2G  100%
+## base_chr1_warm
+TIME base_chr1_warm wall 5.64 user 12.66 sys 2.83 rss 730712 KB majflt 0 minflt 1005747
+## new_chr1_warm
+TIME new_chr1_warm wall 2.30 user 4.24 sys 1.55 rss 692840 KB majflt 0 minflt 272940
+CMP new_chr1_warm vs base: same (2 part files)
+## fk_chr1_warm
+TIME fk_chr1_warm wall 23.90 user 40.64 sys 9.90 rss 1054692 KB
+PROFEX chr1 new vs FastK: same (ca2753aaa2992cdd86048cec441b6c90  - / ca2753aaa2992cdd86048cec441b6c90  -)
+## base_asm_cold
+TIME base_asm_cold wall 104.49 user 261.83 sys 24.51 rss 6263216 KB majflt 17938 minflt 4853178
+resident reads: 1174164/1551003  4G/5G  75.7%, asm: 0/665595  0/2G  0%
+## new_asm_cold
+TIME new_asm_cold wall 27.94 user 60.64 sys 15.99 rss 6263936 KB majflt 8 minflt 2528828
+resident reads: 1551003/1551003  5G/5G  100%, asm: 0/665595  0/2G  0%
+CMP new_asm_cold vs base: same (6 part files)
+## fk_asm_cold
+TIME fk_asm_cold wall 134.44 user 202.98 sys 47.47 rss 9112468 KB
+resident reads: 1023715/1551003  3G/5G  66%, asm: 0/665595  0/2G  0%
+## base_asm_warm
+TIME base_asm_warm wall 103.99 user 238.27 sys 20.08 rss 6270668 KB majflt 6389 minflt 5003279
+## new_asm_warm
+TIME new_asm_warm wall 27.55 user 62.94 sys 13.43 rss 6274224 KB majflt 0 minflt 3011030
+CMP new_asm_warm vs base: same (6 part files)
+## fk_asm_warm
+TIME fk_asm_warm wall 123.87 user 196.20 sys 35.95 rss 9112260 KB
+## base_asm_cold
+TIME base_asm_cold wall 160.22 user 320.56 sys 23.29 rss 6263844 KB majflt 16508 minflt 5647310
+resident reads: 1551003/1551003  5G/5G  100%, asm: 0/665595  0/2G  0%
+## new_asm_cold
+TIME new_asm_cold wall 31.16 user 62.04 sys 19.16 rss 6275192 KB majflt 8 minflt 2938779
+resident reads: 387776/1551003  1G/5G  25%, asm: 0/665595  0/2G  0%
+CMP new_asm_cold vs base: same (6 part files)
+## fk_asm_cold
+TIME fk_asm_cold wall 163.40 user 155.08 sys 41.33 rss 9111884 KB
+resident reads: 0/1551003  0/5G  0%, asm: 0/665595  0/2G  0%
+## base_asm_warm
+TIME base_asm_warm wall 169.86 user 311.90 sys 30.75 rss 6246652 KB majflt 26229 minflt 5268513
+## new_asm_warm
+TIME new_asm_warm wall 27.78 user 61.52 sys 14.77 rss 6266124 KB majflt 5 minflt 2651750
+CMP new_asm_warm vs base: same (6 part files)
+## fk_asm_warm
+TIME fk_asm_warm wall 141.56 user 152.13 sys 42.72 rss 9112064 KB
+PROFEX asm new vs FastK: same (02ca2d6ffdf019f2a573925efb698ddd  - / 02ca2d6ffdf019f2a573925efb698ddd  -)
+done Thu  3 Dec 11:37:21 GMT 2026
+
+#### mmkt_cmpf.525167
+k21_T1: hist=same stub=same entries=same part=same
+k21_T4: hist=same stub=same entries=same
+k31_T1: hist=same stub=same entries=same part=same
+k31_T4: hist=same stub=same entries=same
+k31_T4: hist=same stub=same entries=same
+k21_T1_self: -A=same -z=same -A -z=same report=same hist=same
+k21_T1_rel: -A=same -z=same -A -z=same report=same
+k21_T4_self: -A=same -z=same -A -z=same report=same hist=same
+k21_T4_rel: -A=same -z=same -A -z=same report=same
+k31_T1_self: -A=same -z=same -A -z=same report=same hist=same
+k31_T1_rel: -A=same -z=same -A -z=same report=same
+k31_T4_self: -A=same -z=same -A -z=same report=same hist=same
+k31_T4_rel: -A=same -z=same -A -z=same report=same
+
+#### mmkt_om_T1.525927
+host node-14-10  AMD EPYC 7713 64-Core Processor, 1 threads
+MEM 4 rep 1 wall 40.30 rss 11016 MB md5 1864b3f003
+MEM 12 rep 1 wall 33.43 rss 5609 MB md5 1864b3f003
+MEM 4 rep 2 wall 41.42 rss 11005 MB md5 1864b3f003
+MEM 12 rep 2 wall 30.93 rss 5609 MB md5 1864b3f003
+         31          1          1          3
+PROF old rep 1 wall 0.44 rss 259 MB md5 cbbf1a5534
+PROF new rep 1 wall 0.26 rss 160 MB md5 cbbf1a5534
+PROF old rep 2 wall 0.43 rss 259 MB md5 cbbf1a5534
+PROF new rep 2 wall 0.28 rss 160 MB md5 cbbf1a5534
+PROF old rep 3 wall 0.43 rss 259 MB md5 cbbf1a5534
+PROF new rep 3 wall 0.26 rss 160 MB md5 cbbf1a5534
+
+#### mmkt_om_T8.525929
+host node-13-19  AMD EPYC 7713 64-Core Processor, 8 threads
+MEM 4 rep 1 wall 15.96 rss 11236 MB md5 1864b3f003
+MEM 12 rep 1 wall 9.71 rss 5793 MB md5 1864b3f003
+MEM 4 rep 2 wall 14.41 rss 11234 MB md5 1864b3f003
+MEM 12 rep 2 wall 9.52 rss 5826 MB md5 1864b3f003
+         31          1          1          3
+PROF old rep 1 wall 0.35 rss 259 MB md5 cbbf1a5534
+PROF new rep 1 wall 0.10 rss 223 MB md5 cbbf1a5534
+PROF old rep 2 wall 0.32 rss 259 MB md5 cbbf1a5534
+PROF new rep 2 wall 0.12 rss 216 MB md5 cbbf1a5534
+PROF old rep 3 wall 0.34 rss 259 MB md5 cbbf1a5534
+PROF new rep 3 wall 0.11 rss 216 MB md5 cbbf1a5534
+
+#### mmkt_asmfk_T1_k23.525370
+host node-14-20  AMD EPYC 7713 64-Core Processor, 1 threads, k23, --mem 8, opts '-t', input bench/data/genome.fa.gz
+RUN new            rep 1 wall   23.16 user   18.48 sys   4.64 rss   3304 MB rc 0 md5 h:83581b57 t:2dd9dda4 | hist=0.60 scatter=5.59 w:index=0.80 w:stub=0.15 sort=10.54 w:parts=2.33 pass1=1.20 
+RUN fastk          rep 1 wall   74.56 user   61.81 sys  12.64 rss   3798 MB rc 0 md5 h:83581b57 | 
+RUN new            rep 2 wall   24.29 user   19.01 sys   5.23 rss   3304 MB rc 0 md5 h:83581b57 t:2dd9dda4 | hist=0.68 scatter=5.81 w:index=0.76 w:stub=0.16 sort=11.12 w:parts=2.52 pass1=1.21 
+RUN fastk          rep 2 wall   77.73 user   64.73 sys  12.88 rss   3798 MB rc 0 md5 h:83581b57 | 
+
+#### mmkt_asmfk_T1_k31.525372
+# rep 1 of new: 529 s wall for 31 s CPU, all in pass1 (140 s) and scatter (202 s), the phases that first touch fresh memory: a stall on the node (memory reclaim), not mmkt; rep 2 on the same node took 30 s
+host node-14-20  AMD EPYC 7713 64-Core Processor, 1 threads, k31, --mem 8, opts '-t', input bench/data/genome.fa.gz
+RUN new            rep 1 wall  528.79 user   22.41 sys   8.59 rss   5610 MB rc 0 md5 h:9b59696b t:4f8cb1a6 | hist=0.76 scatter=202.02 w:index=0.89 w:stub=0.20 sort=12.77 w:parts=3.83 pass1=140.42 
+RUN fastk          rep 1 wall   83.03 user   64.72 sys  17.23 rss   4689 MB rc 0 md5 h:9b59696b | 
+RUN new            rep 2 wall   30.24 user   21.79 sys   8.19 rss   5609 MB rc 0 md5 h:9b59696b t:4f8cb1a6 | hist=0.77 scatter=8.49 w:index=0.90 w:stub=0.18 sort=12.69 w:parts=3.70 pass1=1.15 
+RUN fastk          rep 2 wall   83.47 user   65.70 sys  16.85 rss   4689 MB rc 0 md5 h:9b59696b | 
+
+#### mmkt_asmfk_T8_k23.525374
+host node-13-07  AMD EPYC 7713 64-Core Processor, 8 threads, k23, --mem 8, opts '-t', input bench/data/genome.fa.gz
+RUN new            rep 1 wall    5.87 user   21.46 sys  11.70 rss   3477 MB rc 0 md5 h:83581b57 t:2dd9dda4 | hist=0.15 scatter=0.97 w:index=0.17 w:stub=0.15 sort=1.60 w:parts=1.69 pass1=0.21 
+RUN fastk          rep 1 wall   26.46 user   80.03 sys  17.20 rss   4338 MB rc 0 md5 h:83581b57 | 
+RUN new            rep 2 wall    5.72 user   21.24 sys   9.97 rss   3490 MB rc 0 md5 h:83581b57 t:2dd9dda4 | hist=0.15 scatter=0.96 w:index=0.19 w:stub=0.15 sort=1.60 w:parts=1.57 pass1=0.20 
+RUN fastk          rep 2 wall   25.95 user   79.42 sys  16.75 rss   4338 MB rc 0 md5 h:83581b57 | 
+
+#### mmkt_asmfk_T8_k31.525375
+host node-14-13  AMD EPYC 7713 64-Core Processor, 8 threads, k31, --mem 8, opts '-t', input bench/data/genome.fa.gz
+RUN new            rep 1 wall    8.71 user   26.27 sys  17.99 rss   5815 MB rc 0 md5 h:9b59696b t:4f8cb1a6 | hist=0.19 scatter=1.39 w:index=0.17 w:stub=0.19 sort=1.95 w:parts=2.78 pass1=0.48 
+RUN fastk          rep 1 wall   31.41 user   93.62 sys  22.15 rss   6147 MB rc 0 md5 h:9b59696b | 
+RUN new            rep 2 wall    7.52 user   24.78 sys  16.28 rss   5788 MB rc 0 md5 h:9b59696b t:4f8cb1a6 | hist=0.18 scatter=1.27 w:index=0.17 w:stub=0.19 sort=1.71 w:parts=2.59 pass1=0.20 
+RUN fastk          rep 2 wall   30.39 user   92.40 sys  22.29 rss   6147 MB rc 0 md5 h:9b59696b | 
+
+#### mmkt_lw2.502533
+host node-14-22, 8 threads
+RUN old default rep 1 wall 10.44 | w:index=0.377s w:parts=2.522s w:stub=0.164s  11  
+RUN new default rep 1 wall 9.54 | w:index=0.161s w:parts=1.930s w:stub=0.179s  11  
+RUN old_parts parts rep 1 wall 8.65 | w:index=0.190s w:parts=0.907s w:stub=0.170s  1  
+RUN new_parts parts rep 1 wall 7.98 | w:index=0.152s w:parts=0.704s w:stub=0.149s  1  
+RUN old default rep 2 wall 9.03 | w:index=0.146s w:parts=1.968s w:stub=0.159s  11  
+RUN new default rep 2 wall 8.97 | w:index=0.145s w:parts=2.000s w:stub=0.160s  11  
+RUN old_parts parts rep 2 wall 8.20 | w:index=0.201s w:parts=0.913s w:stub=0.168s  1  
+RUN new_parts parts rep 2 wall 7.84 | w:index=0.159s w:parts=0.723s w:stub=0.158s  1  
+RUN old default rep 3 wall 9.93 | w:index=0.208s w:parts=2.470s w:stub=0.181s  11  
+RUN new default rep 3 wall 9.33 | w:index=0.429s w:parts=1.882s w:stub=0.164s  11  
+RUN old_parts parts rep 3 wall 8.51 | w:index=0.416s w:parts=1.029s w:stub=0.163s  1  
+RUN new_parts parts rep 3 wall 7.80 | w:index=0.190s w:parts=0.757s w:stub=0.169s  1  
+#### mmkt_leaf.509732
+host node-13-22  AMD EPYC 7713 64-Core Processor, 1 threads, k31, --mem 8, opts '', input bench/data/genome.fa.gz
+RUN old            rep 1 wall   43.09 user   36.09 sys   6.93 rss   5500 MB rc 0 md5 9b59696ba700 | hist=1.07 scatter=11.73 sort=25.74 pass1=1.57 
+RUN new            rep 1 wall   31.06 user   25.05 sys   5.96 rss   5499 MB rc 0 md5 9b59696ba700 | hist=0.84 scatter=9.97 sort=15.70 pass1=1.44 
+RUN old            rep 2 wall   43.76 user   36.84 sys   6.85 rss   5499 MB rc 0 md5 9b59696ba700 | hist=1.21 scatter=10.40 sort=27.00 pass1=1.68 
+RUN new            rep 2 wall   33.86 user   26.92 sys   6.88 rss   5501 MB rc 0 md5 9b59696ba700 | hist=0.85 scatter=10.76 sort=17.40 pass1=1.54 
+RUN old            rep 3 wall   43.68 user   37.33 sys   6.29 rss   5500 MB rc 0 md5 9b59696ba700 | hist=1.10 scatter=10.10 sort=27.41 pass1=1.74 
+RUN new            rep 3 wall   32.00 user   25.67 sys   6.28 rss   5499 MB rc 0 md5 9b59696ba700 | hist=0.83 scatter=10.16 sort=16.30 pass1=1.47 
+#### mmkt_sprof.505812
+host node-14-23; env: 
+  pass1        1.614s
+  scatter      9.846s
+  sort        25.375s
+  hist         1.082s
+ Performance counter stats for 'env /tmp/mmkt-sp.WeYAjz/mmkt count -k 31 -T 1 --mem 8 -o /tmp/mmkt-sp.WeYAjz/o /tmp/mmkt-sp.WeYAjz/in.fa.gz':
+   116,143,674,048      cycles                                                        (59.97%)
+   170,545,793,909      instructions              #    1.47  insn per cycle           (60.01%)
+       438,558,757      cache-misses                                                  (60.02%)
+        75,467,186      dTLB-load-misses                                              (60.01%)
+   <not supported>      dTLB-store-misses                                           
+         2,718,815      page-faults                                                 
+     2,448,369,078      L1-dcache-load-misses                                         (59.99%)
+      40.053470070 seconds time elapsed
+      33.081911000 seconds user
+       6.919197000 seconds sys
+--- top symbols (self)
+    36.26%  [.] mmkt::radix::leaf_sort::<u64>                                                                                                                                                                                                                                                                                                                                                                   
+    15.59%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::zip::ZipProducer<rayon::slice::IterProducer<core::ops::range::Range<usize>>, rayon::vec::DrainProducer<alloc::vec::Vec<usize>>>, rayon::iter::for_each::ForEachConsumer<<mmkt::count::Layout>::scatter_range<u64, 8>::{closure#0}>>                                                                                      
+     8.01%  [.] mmkt::radix::split_into::<u64>                                                                                                                                                                                                                                                                                                                                                                  
+     6.20%  [.] <mmkt::count::Runs<u64>>::feed::<u16>                                                                                                                                                                                                                                                                                                                                                           
+     4.36%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::slice::IterProducer<core::ops::range::Range<usize>>, rayon::iter::map::MapConsumer<rayon::iter::collect::consumer::CollectConsumer<alloc::vec::Vec<u32>>, <mmkt::count::Layout>::new::{closure#0}>>                                                                                                                            
+     2.78%  [.] deflate_decompress_bmi2                                                                                                                                                                                                                                                                                                                                                                         
+     2.59%  [.] mmkt::radix::msd_sort::<u64>                                                                                                                                                                                                                                                                                                                                                                    
+     2.41%  [k] 0xffffffffb5c01217                                                                                                                                                                                                                                                                                                                                                                              
+     2.02%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::len::MinLenProducer<rayon::range::IterProducer<usize>>, rayon::iter::fold::FoldConsumer<rayon::iter::reduce::ReduceConsumer<mmkt::count::engine<u64, 8>::{closure#11}, mmkt::count::engine<u64, 8>::{closure#10}>, mmkt::count::engine<u64, 8>::{closure#8}, mmkt::count::engine<u64, 8>::{closure#9}>>                  
+     1.40%  [k] 0xffffffffb5c00be0                                                                                                                                                                                                                                                                                                                                                                              
+     1.39%  [k] 0xffffffffb54c1907                                                                                                                                                                                                                                                                                                                                                                              
+     0.60%  [.] __memmove_avx_unaligned_erms                                                                                                                                                                                                                                                                                                                                                                    
+     0.48%  [k] 0xffffffffb510ae20                                                                                                                                                                                                                                                                                                                                                                              
+     0.47%  [k] 0xffffffffb5bf0c60                                                                                                                                                                                                                                                                                                                                                                              
+     0.46%  [k] 0xffffffffb510ddd2                                                                                                                                                                                                                                                                                                                                                                              
+     0.35%  [k] 0xffffffffb511b8c2                                                                                                                                                                                                                                                                                                                                                                              
+     0.33%  [k] 0xffffffffb5185aa8                                                                                                                                                                                                                                                                                                                                                                              
+     0.31%  [.] mmkt::seqs::push_bases                                                                                                                                                                                                                                                                                                                                                                          
+     0.26%  [.] __memset_avx2_unaligned_erms                                                                                                                                                                                                                                                                                                                                                                    
+     0.25%  [k] 0xffffffffb510e12e                                                                                                                                                                                                                                                                                                                                                                              
+     0.24%  [k] 0xffffffffb512fff9                                                                                                                                                                                                                                                                                                                                                                              
+     0.23%  [k] 0xffffffffb512dede                                                                                                                                                                                                                                                                                                                                                                              
+     0.22%  [k] 0xffffffffb5132377                                                                                                                                                                                                                                                                                                                                                                              
+     0.19%  [k] 0xffffffffb4f42691                                                                                                                                                                                                                                                                                                                                                                              
+     0.19%  [k] 0xffffffffb512dbbc                                                                                                                                                                                                                                                                                                                                                                              
+--- top symbols (children)
+    36.56%    36.26%  [.] mmkt::radix::leaf_sort::<u64>                                                                                                                                                                                                                                                                                                                                                         
+    25.22%    15.59%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::zip::ZipProducer<rayon::slice::IterProducer<core::ops::range::Range<usize>>, rayon::vec::DrainProducer<alloc::vec::Vec<usize>>>, rayon::iter::for_each::ForEachConsumer<<mmkt::count::Layout>::scatter_range<u64, 8>::{closure#0}>>                                                                            
+    11.75%     0.03%  [.] 0xffffffffb5c00c07                                                                                                                                                                                                                                                                                                                                                                    
+    11.48%     8.01%  [.] mmkt::radix::split_into::<u64>                                                                                                                                                                                                                                                                                                                                                        
+    10.92%     0.01%  [.] 0xffffffffb5be1977                                                                                                                                                                                                                                                                                                                                                                    
+    10.04%     0.00%  [.] 0xffffffffb4ea6119                                                                                                                                                                                                                                                                                                                                                                    
+     9.34%     0.01%  [.] 0xffffffffb5110658                                                                                                                                                                                                                                                                                                                                                                    
+     8.36%     0.01%  [.] 0xffffffffb5110295                                                                                                                                                                                                                                                                                                                                                                    
+     7.63%     6.20%  [.] <mmkt::count::Runs<u64>>::feed::<u16>                                                                                                                                                                                                                                                                                                                                                 
+     7.37%     0.00%  [.] 0x000014e6cc3e7c00                                                                                                                                                                                                                                                                                                                                                                    
+     6.67%     0.01%  [.] 0xffffffffb510e26a                                                                                                                                                                                                                                                                                                                                                                    
+     4.66%     0.00%  [.] 0x0404040404040404                                                                                                                                                                                                                                                                                                                                                                    
+     4.66%     4.36%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::slice::IterProducer<core::ops::range::Range<usize>>, rayon::iter::map::MapConsumer<rayon::iter::collect::consumer::CollectConsumer<alloc::vec::Vec<u32>>, <mmkt::count::Layout>::new::{closure#0}>>                                                                                                                  
+     3.48%     0.00%  [k] 0xffffffffb5c00124                                                                                                                                                                                                                                                                                                                                                                    
+     3.48%     0.00%  [k] 0xffffffffb5bdd69e                                                                                                                                                                                                                                                                                                                                                                    
+     3.39%     0.00%  [.] 0xffffffffb5117a52                                                                                                                                                                                                                                                                                                                                                                    
+     3.38%     0.00%  [.] __munmap                                                                                                                                                                                                                                                                                                                                                                              
+     3.38%     0.00%  [.] 0xffffffffb4e04487                                                                                                                                                                                                                                                                                                                                                                    
+     3.38%     0.00%  [.] 0xffffffffb5117f4d                                                                                                                                                                                                                                                                                                                                                                    
+     3.38%     0.00%  [.] 0xffffffffb5117e09                                                                                                                                                                                                                                                                                                                                                                    
+     3.35%     0.00%  [.] 0xffffffffb511565c                                                                                                                                                                                                                                                                                                                                                                    
+     3.35%     0.00%  [.] 0xffffffffb510c437                                                                                                                                                                                                                                                                                                                                                                    
+     3.35%     0.00%  [.] 0xffffffffb510bdb1                                                                                                                                                                                                                                                                                                                                                                    
+     3.35%     0.00%  [.] 0xffffffffb510bba1                                                                                                                                                                                                                                                                                                                                                                    
+     3.35%     0.00%  [.] 0xffffffffb510b74f                                                                                                                                                                                                                                                                                                                                                                    
+#### mmkt_sprof_nt0.505816
+host node-14-23; env: MMKT_NT=0
+  pass1        1.642s
+  scatter     11.820s
+  sort        25.802s
+  hist         1.150s
+ Performance counter stats for 'env MMKT_NT=0 /tmp/mmkt-sp.S2LwrM/mmkt count -k 31 -T 1 --mem 8 -o /tmp/mmkt-sp.S2LwrM/o /tmp/mmkt-sp.S2LwrM/in.fa.gz':
+   127,312,018,954      cycles                                                        (60.00%)
+   171,391,175,431      instructions              #    1.35  insn per cycle           (60.01%)
+       648,257,754      cache-misses                                                  (60.01%)
+        78,627,128      dTLB-load-misses                                              (59.99%)
+   <not supported>      dTLB-store-misses                                           
+         2,751,525      page-faults                                                 
+     2,681,747,061      L1-dcache-load-misses                                         (59.98%)
+      43.933588584 seconds time elapsed
+      36.371719000 seconds user
+       7.494052000 seconds sys
+--- top symbols (self)
+--- top symbols (children)
+#### readfinal_t8.501961
+host node-13-17 AMD EPYC 7713 64-Core Processor, T=8, kernel 5.15.0-202-generic
+               total        used        free      shared  buff/cache   available
+Mem:            2003         283         804           0         915        1707
+RUN mmft stats -j8 asm.fa.gz wall   0.21 user   1.36 sys   0.09 rss     95 MB rc 0 
+RUN base asm.fa.gz           wall   0.90 user   1.86 sys   0.48 rss    677 MB rc 0 | read 0.656 s  records 711  bases 604509543  digest 5813bc87ee4ac033  (digest 0.19 s, free 0.06 s) 
+RUN final asm.fa.gz          wall   0.59 user   1.79 sys   0.58 rss    752 MB rc 0 | read 0.324 s  records 711  bases 604509543  digest 5813bc87ee4ac033  (digest 0.20 s, free 0.06 s) 
+RUN mmft stats -j8 asm.fa.gz wall   0.22 user   1.37 sys   0.10 rss    106 MB rc 0 
+RUN base asm.fa.gz           wall   0.90 user   1.90 sys   0.49 rss    676 MB rc 0 | read 0.644 s  records 711  bases 604509543  digest 5813bc87ee4ac033  (digest 0.19 s, free 0.07 s) 
+RUN final asm.fa.gz          wall   0.59 user   1.85 sys   0.53 rss    756 MB rc 0 | read 0.310 s  records 711  bases 604509543  digest 5813bc87ee4ac033  (digest 0.19 s, free 0.08 s) 
+RUN mmft stats -j8 asm.fa.gz wall   0.22 user   1.35 sys   0.11 rss    103 MB rc 0 
+RUN base asm.fa.gz           wall   0.89 user   1.93 sys   0.43 rss    677 MB rc 0 | read 0.644 s  records 711  bases 604509543  digest 5813bc87ee4ac033  (digest 0.19 s, free 0.06 s) 
+RUN final asm.fa.gz          wall   0.58 user   1.91 sys   0.49 rss    740 MB rc 0 | read 0.325 s  records 711  bases 604509543  digest 5813bc87ee4ac033  (digest 0.19 s, free 0.06 s) 
+RUN mmft stats -j8 asm.fa    wall   0.03 user   0.07 sys   0.11 rss     21 MB rc 0 
+RUN base asm.fa              wall   0.82 user   0.52 sys   0.42 rss    591 MB rc 0 | read 0.558 s  records 711  bases 604509543  digest 5813bc87ee4ac033  (digest 0.20 s, free 0.06 s) 
+RUN final asm.fa             wall   0.41 user   0.65 sys   0.52 rss    733 MB rc 0 | read 0.162 s  records 711  bases 604509543  digest 5813bc87ee4ac033  (digest 0.19 s, free 0.06 s) 
+RUN mmft stats -j8 asm.fa    wall   0.03 user   0.04 sys   0.14 rss     27 MB rc 0 
+RUN base asm.fa              wall   0.80 user   0.55 sys   0.38 rss    591 MB rc 0 | read 0.554 s  records 711  bases 604509543  digest 5813bc87ee4ac033  (digest 0.19 s, free 0.06 s) 
+RUN final asm.fa             wall   0.41 user   0.56 sys   0.62 rss    729 MB rc 0 | read 0.158 s  records 711  bases 604509543  digest 5813bc87ee4ac033  (digest 0.19 s, free 0.06 s) 
+RUN mmft stats -j8 asm.fa    wall   0.03 user   0.07 sys   0.12 rss     23 MB rc 0 
+RUN base asm.fa              wall   0.81 user   0.59 sys   0.34 rss    592 MB rc 0 | read 0.555 s  records 711  bases 604509543  digest 5813bc87ee4ac033  (digest 0.20 s, free 0.06 s) 
+RUN final asm.fa             wall   0.44 user   0.57 sys   0.60 rss    749 MB rc 0 | read 0.183 s  records 711  bases 604509543  digest 5813bc87ee4ac033  (digest 0.19 s, free 0.07 s) 
+RUN mmft stats -j8 asm.gz    wall   0.70 user   4.28 sys   0.29 rss    172 MB rc 0 
+RUN base asm.gz              wall   1.28 user   4.40 sys   0.67 rss    767 MB rc 0 | read 0.974 s  records 711  bases 604509543  digest 5813bc87ee4ac033  (digest 0.24 s, free 0.06 s) 
+RUN final asm.gz             wall   1.08 user   4.57 sys   0.64 rss    758 MB rc 0 | read 0.752 s  records 711  bases 604509543  digest 5813bc87ee4ac033  (digest 0.23 s, free 0.08 s) 
+RUN mmft stats -j8 asm.gz    wall   0.71 user   4.35 sys   0.27 rss    187 MB rc 0 
+RUN base asm.gz              wall   1.18 user   4.70 sys   0.66 rss    762 MB rc 0 | read 0.908 s  records 711  bases 604509543  digest 5813bc87ee4ac033  (digest 0.19 s, free 0.07 s) 
+RUN final asm.gz             wall   1.01 user   4.61 sys   0.70 rss    728 MB rc 0 | read 0.741 s  records 711  bases 604509543  digest 5813bc87ee4ac033  (digest 0.19 s, free 0.06 s) 
+RUN mmft stats -j8 asm.gz    wall   0.69 user   4.26 sys   0.21 rss    190 MB rc 0 
+RUN base asm.gz              wall   1.17 user   4.61 sys   0.69 rss    764 MB rc 0 | read 0.910 s  records 711  bases 604509543  digest 5813bc87ee4ac033  (digest 0.19 s, free 0.07 s) 
+RUN final asm.gz             wall   1.02 user   4.60 sys   0.68 rss    769 MB rc 0 | read 0.743 s  records 711  bases 604509543  digest 5813bc87ee4ac033  (digest 0.20 s, free 0.07 s) 
+RUN mmft stats -j8 reads     wall   4.55 user  30.97 sys   0.95 rss    101 MB rc 0 
+RUN base reads               wall  32.29 user  56.15 sys  19.94 rss  25632 MB rc 0 | read 26.252 s  records 1838066  bases 26819648621  digest f03120a89f552038  (digest 3.36 s, free 2.67 s) 
+RUN final reads              wall  11.84 user  49.20 sys  16.99 rss  25736 MB rc 0 | read 7.012 s  records 1838066  bases 26819648621  digest f03120a89f552038  (digest 2.43 s, free 2.40 s) 
+RUN mmft stats -j8 reads     wall   4.44 user  29.11 sys   1.06 rss    100 MB rc 0 
+RUN base reads               wall  29.94 user  52.14 sys  19.88 rss  25634 MB rc 0 | read 24.573 s  records 1838066  bases 26819648621  digest f03120a89f552038  (digest 2.59 s, free 2.78 s) 
+RUN final reads              wall  12.46 user  52.75 sys  18.21 rss  25748 MB rc 0 | read 7.258 s  records 1838066  bases 26819648621  digest f03120a89f552038  (digest 2.38 s, free 2.82 s) 
+RUN mmft stats -j8 reads     wall   4.73 user  28.80 sys   1.47 rss     97 MB rc 0 
+RUN base reads               wall  29.52 user  52.37 sys  19.46 rss  25628 MB rc 0 | read 24.663 s  records 1838066  bases 26819648621  digest f03120a89f552038  (digest 2.37 s, free 2.49 s) 
+RUN final reads              wall  12.80 user  51.15 sys  17.36 rss  25752 MB rc 0 | read 7.803 s  records 1838066  bases 26819648621  digest f03120a89f552038  (digest 2.27 s, free 2.72 s) 
+## mmkt count -v -k31 on the assembly (read time as count reports it)
+base:  mmkt: read 0.62s, count 6.27s, write 0.00s, total 6.90s on 8 threads, peak memory 9.37 GB
+final: mmkt: read 0.35s, count 6.61s, write 0.00s, total 6.96s on 8 threads, peak memory 9.44 GB
+base:  mmkt: read 0.65s, count 5.86s, write 0.00s, total 6.51s on 8 threads, peak memory 9.37 GB
+final: mmkt: read 0.32s, count 6.03s, write 0.00s, total 6.35s on 8 threads, peak memory 9.39 GB
+asm .hist same (base vs final, this job)
+#### readfinal_t4.501963
+host node-13-09 AMD EPYC 7713 64-Core Processor, T=4, kernel 5.15.0-204-generic
+               total        used        free      shared  buff/cache   available
+Mem:            2003         310        1321           0         372        1683
+RUN mmft stats -j4 asm.fa.gz wall   0.44 user   1.62 sys   0.08 rss     53 MB rc 0 
+RUN base asm.fa.gz           wall   1.30 user   2.23 sys   0.54 rss    659 MB rc 0 | read 0.911 s  records 711  bases 604509543  digest 5813bc87ee4ac033  (digest 0.33 s, free 0.06 s) 
+RUN final asm.fa.gz          wall   0.97 user   2.27 sys   0.38 rss    655 MB rc 0 | read 0.575 s  records 711  bases 604509543  digest 5813bc87ee4ac033  (digest 0.33 s, free 0.06 s) 
+RUN mmft stats -j4 asm.fa.gz wall   0.44 user   1.63 sys   0.06 rss     55 MB rc 0 
+RUN base asm.fa.gz           wall   1.33 user   2.24 sys   0.52 rss    661 MB rc 0 | read 0.933 s  records 711  bases 604509543  digest 5813bc87ee4ac033  (digest 0.34 s, free 0.06 s) 
+RUN final asm.fa.gz          wall   0.98 user   2.22 sys   0.40 rss    671 MB rc 0 | read 0.575 s  records 711  bases 604509543  digest 5813bc87ee4ac033  (digest 0.33 s, free 0.06 s) 
+RUN mmft stats -j4 asm.fa.gz wall   0.44 user   1.61 sys   0.06 rss     49 MB rc 0 
+RUN base asm.fa.gz           wall   1.32 user   2.27 sys   0.49 rss    660 MB rc 0 | read 0.943 s  records 711  bases 604509543  digest 5813bc87ee4ac033  (digest 0.31 s, free 0.07 s) 
+RUN final asm.fa.gz          wall   1.01 user   2.30 sys   0.40 rss    663 MB rc 0 | read 0.588 s  records 711  bases 604509543  digest 5813bc87ee4ac033  (digest 0.36 s, free 0.06 s) 
+RUN mmft stats -j4 asm.fa    wall   0.07 user   0.12 sys   0.12 rss     20 MB rc 0 
+RUN base asm.fa              wall   1.03 user   0.62 sys   0.45 rss    592 MB rc 0 | read 0.642 s  records 711  bases 604509543  digest 5813bc87ee4ac033  (digest 0.33 s, free 0.06 s) 
+RUN final asm.fa             wall   0.61 user   0.65 sys   0.55 rss    666 MB rc 0 | read 0.220 s  records 711  bases 604509543  digest 5813bc87ee4ac033  (digest 0.33 s, free 0.06 s) 
+RUN mmft stats -j4 asm.fa    wall   0.06 user   0.12 sys   0.10 rss     19 MB rc 0 
+RUN base asm.fa              wall   1.05 user   0.58 sys   0.50 rss    592 MB rc 0 | read 0.633 s  records 711  bases 604509543  digest 5813bc87ee4ac033  (digest 0.36 s, free 0.06 s) 
+RUN final asm.fa             wall   0.62 user   0.64 sys   0.57 rss    662 MB rc 0 | read 0.228 s  records 711  bases 604509543  digest 5813bc87ee4ac033  (digest 0.33 s, free 0.06 s) 
+RUN mmft stats -j4 asm.fa    wall   0.06 user   0.15 sys   0.09 rss     25 MB rc 0 
+RUN base asm.fa              wall   1.08 user   0.61 sys   0.50 rss    591 MB rc 0 | read 0.669 s  records 711  bases 604509543  digest 5813bc87ee4ac033  (digest 0.35 s, free 0.06 s) 
+RUN final asm.fa             wall   0.61 user   0.63 sys   0.59 rss    662 MB rc 0 | read 0.226 s  records 711  bases 604509543  digest 5813bc87ee4ac033  (digest 0.33 s, free 0.06 s) 
+RUN mmft stats -j4 asm.gz    wall   1.41 user   5.15 sys   0.28 rss    113 MB rc 0 
+RUN base asm.gz              wall   2.03 user   5.68 sys   0.74 rss    715 MB rc 0 | read 1.622 s  records 711  bases 604509543  digest 5813bc87ee4ac033  (digest 0.33 s, free 0.07 s) 
+RUN final asm.gz             wall   2.05 user   5.72 sys   0.76 rss    675 MB rc 0 | read 1.548 s  records 711  bases 604509543  digest 5813bc87ee4ac033  (digest 0.43 s, free 0.06 s) 
+RUN mmft stats -j4 asm.gz    wall   1.44 user   5.18 sys   0.33 rss    114 MB rc 0 
+RUN base asm.gz              wall   1.99 user   5.72 sys   0.68 rss    702 MB rc 0 | read 1.599 s  records 711  bases 604509543  digest 5813bc87ee4ac033  (digest 0.34 s, free 0.06 s) 
+RUN final asm.gz             wall   1.89 user   5.52 sys   0.69 rss    668 MB rc 0 | read 1.496 s  records 711  bases 604509543  digest 5813bc87ee4ac033  (digest 0.33 s, free 0.06 s) 
+RUN mmft stats -j4 asm.gz    wall   1.39 user   5.19 sys   0.16 rss    118 MB rc 0 
+RUN base asm.gz              wall   2.00 user   5.64 sys   0.70 rss    701 MB rc 0 | read 1.599 s  records 711  bases 604509543  digest 5813bc87ee4ac033  (digest 0.33 s, free 0.07 s) 
+RUN final asm.gz             wall   1.98 user   5.57 sys   0.76 rss    661 MB rc 0 | read 1.496 s  records 711  bases 604509543  digest 5813bc87ee4ac033  (digest 0.42 s, free 0.06 s) 
+RUN mmft stats -j4 reads     wall   9.21 user  34.33 sys   1.38 rss     71 MB rc 0 
+RUN base reads               wall  36.75 user  59.47 sys  21.38 rss  25612 MB rc 0 | read 29.166 s  records 1838066  bases 26819648621  digest f03120a89f552038  (digest 5.04 s, free 2.54 s) 
+RUN final reads              wall  21.55 user  56.51 sys  20.72 rss  25671 MB rc 0 | read 14.224 s  records 1838066  bases 26819648621  digest f03120a89f552038  (digest 4.62 s, free 2.71 s) 
+RUN mmft stats -j4 reads     wall   9.03 user  33.16 sys   1.78 rss     68 MB rc 0 
+RUN base reads               wall  35.18 user  57.05 sys  20.21 rss  25612 MB rc 0 | read 28.141 s  records 1838066  bases 26819648621  digest f03120a89f552038  (digest 4.67 s, free 2.38 s) 
+RUN final reads              wall  20.18 user  54.38 sys  18.20 rss  25669 MB rc 0 | read 13.270 s  records 1838066  bases 26819648621  digest f03120a89f552038  (digest 4.44 s, free 2.47 s) 
+RUN mmft stats -j4 reads     wall   8.71 user  32.66 sys   1.05 rss     72 MB rc 0 
+RUN base reads               wall  35.26 user  56.79 sys  20.47 rss  25613 MB rc 0 | read 28.018 s  records 1838066  bases 26819648621  digest f03120a89f552038  (digest 4.77 s, free 2.47 s) 
+RUN final reads              wall  20.45 user  55.15 sys  18.55 rss  25676 MB rc 0 | read 13.587 s  records 1838066  bases 26819648621  digest f03120a89f552038  (digest 4.51 s, free 2.35 s) 
+## mmkt count -v -k31 on the assembly (read time as count reports it)
+base:  mmkt: read 0.91s, count 12.66s, write 0.00s, total 13.57s on 4 threads, peak memory 9.31 GB
+final: mmkt: read 0.53s, count 13.17s, write 0.00s, total 13.69s on 4 threads, peak memory 9.35 GB
+base:  mmkt: read 0.89s, count 12.66s, write 0.00s, total 13.55s on 4 threads, peak memory 9.29 GB
+final: mmkt: read 0.55s, count 13.07s, write 0.00s, total 13.62s on 4 threads, peak memory 9.35 GB
+asm .hist same (base vs final, this job)
+#### lx_final2.527024
+host node-13-22 AMD EPYC 7713 64-Core Processor, 16 cpus, perf_event_paranoid 1
+variants: base=bench/out/perf/mmkt-2067aeb v10=.claude/worktrees/agent-a057105b255528abb/bench/out/logex/bins/v10
+tables copied to node-local /tmp in 25.3 s (so in the page cache from here on)
+## chr1 T4
+RUN chr1 T4 fk                               wall    4.45 user   11.00 sys   2.25 rss    347 MB rc 0
+RUN chr1 T4 base                             wall    4.26 user    8.20 sys   2.14 rss    614 MB rc 0
+RUN chr1 T4 v10                              wall    1.77 user    4.63 sys   1.64 rss    288 MB rc 0
+      o:map        0.017s
+      o:check      0.013s
+      o:map        0.000s
+      o:check      0.000s
+      c:setup      0.002s
+      c:worker  3 units   87 busy   1.478 end   1.478
+      c:worker  0 units   96 busy   1.480 end   1.480
+      c:worker  1 units   77 busy   1.481 end   1.481
+      c:worker  2 units   96 busy   1.495 end   1.495
+      c:units 356 in 4 parts, most buffered 0 MB
+      c:merge      1.495s
+      c:stubs      0.201s
+      c:hists      0.002s
+RUN chr1 T4 fk                               wall    5.16 user   12.22 sys   2.29 rss    347 MB rc 0
+RUN chr1 T4 base                             wall    3.50 user    7.53 sys   2.08 rss    614 MB rc 0
+RUN chr1 T4 v10                              wall    1.60 user    4.40 sys   1.23 rss    288 MB rc 0
+      o:map        0.015s
+      o:check      0.008s
+      o:map        0.000s
+      o:check      0.000s
+      c:setup      0.002s
+      c:worker  1 units   88 busy   1.329 end   1.329
+      c:worker  0 units   97 busy   1.333 end   1.333
+      c:worker  3 units   88 busy   1.335 end   1.336
+      c:worker  2 units   83 busy   1.340 end   1.340
+      c:units 356 in 4 parts, most buffered 0 MB
+      c:merge      1.340s
+      c:stubs      0.199s
+      c:hists      0.002s
+### perf chr1 T4 v10: top symbols
+    30.55%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::len::MaxLenProducer<rayon::range::IterProducer<usize>>, rayon::iter::map::MapConsumer<rayon::iter::map::MapConsumer<rayon::iter::while_some::WhileSomeConsumer<rayon::iter::extend::ListVecConsumer>, <core::result::
+    30.16%  [.] <mmkt::fastk::ktab::FastkTable>::decode_entries
+    17.40%  [.] mmkt::combine::merge_range::<mmkt::combine::combine_here::{closure#22}::{closure#3}>::{closure#0}
+     7.27%  [k] 0xffffffff94ac114e
+     1.30%  [k] 0xffffffff94ac0ad7
+     0.51%  [k] 0xffffffff9477ec22
+     0.46%  [k] 0xffffffff947223ea
+     0.40%  [k] 0xffffffff946c2cde
+     0.37%  [k] 0xffffffff9472f679
+     0.29%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::vec::DrainProducer<(&mut [u64], u64)>, rayon::iter::for_each::ForEachConsumer<mmkt::combine::combine_here::{closure#23}>>
+     0.23%  [k] 0xffffffff951e8f75
+     0.19%  [k] 0xffffffff9478977d
+     0.17%  [k] 0xffffffff9470d632
+     0.17%  [k] 0xffffffff94542566
+     0.15%  [k] 0xffffffff94ac4509
+     0.14%  [k] 0xffffffff94789f90
+     0.14%  [k] 0xffffffff94ac1143
+     0.13%  [k] 0xffffffff9476506b
+     0.11%  [k] 0xffffffff951e8f8c
+     0.11%  [k] 0xffffffff95200225
+     0.11%  [k] 0xffffffff94706cac
+     0.11%  [k] 0xffffffff94786089
+     0.11%  [k] 0xffffffff946ec64a
+     0.08%  [k] 0xffffffff94a5ef36
+     0.07%  [k] 0xffffffff94765057
+     0.07%  [k] 0xffffffff94733ad8
+     0.07%  [k] 0xffffffff94ac1bae
+     0.07%  [k] 0xffffffff949da0d8
+     0.07%  [k] 0xffffffff94788571
+     0.07%  [k] 0xffffffff94760fd1
+     0.07%  [k] 0xffffffff9454256b
+     0.07%  [k] 0xffffffff9470a680
+     0.07%  [k] 0xffffffff9478a328
+     0.07%  [k] 0xffffffff951eea40
+     0.07%  [k] 0xffffffff94886ab3
+     0.07%  [k] 0xffffffff9488ab43
+     0.07%  [k] 0xffffffff945695be
+     0.07%  [k] 0xffffffff94ac1155
+     0.07%  [k] 0xffffffff946cf59e
+     0.07%  [k] 0xffffffff95201217
+     0.07%  [k] 0xffffffff95200be0
+     0.06%  [k] 0xffffffff9470107a
+     0.05%  [k] 0xffffffff946c2372
+     0.05%  [k] 0xffffffff94864d4b
+     0.05%  [k] 0xffffffff94868b26
+### perf chr1 T4 v10: by dso
+    78.40%  v10             
+    21.56%  [unknown]       
+     0.04%  libc.so.6       
+## chr1 T8
+RUN chr1 T8 fk                               wall    2.81 user   11.80 sys   2.15 rss    349 MB rc 0
+RUN chr1 T8 base                             wall    2.62 user    8.21 sys   2.05 rss    616 MB rc 0
+RUN chr1 T8 v10                              wall    0.99 user    4.64 sys   1.32 rss    291 MB rc 0
+      o:map        0.016s
+      o:check      0.012s
+      o:map        0.000s
+      o:check      0.000s
+      c:setup      0.003s
+      c:worker  1 units   50 busy   0.714 end   0.714
+      c:worker  2 units   45 busy   0.716 end   0.716
+      c:worker  0 units   51 busy   0.718 end   0.718
+      c:worker  4 units   39 busy   0.719 end   0.719
+      c:worker  6 units   45 busy   0.721 end   0.721
+      c:worker  5 units   49 busy   0.723 end   0.723
+      c:worker  7 units   31 busy   0.728 end   0.728
+      c:worker  3 units   50 busy   0.729 end   0.729
+      c:units 360 in 8 parts, most buffered 0 MB
+      c:merge      0.730s
+      c:stubs      0.184s
+      c:hists      0.002s
+RUN chr1 T8 fk                               wall    2.87 user   12.39 sys   2.19 rss    348 MB rc 0
+RUN chr1 T8 base                             wall    2.59 user    8.66 sys   2.08 rss    616 MB rc 0
+RUN chr1 T8 v10                              wall    0.94 user    4.38 sys   1.29 rss    292 MB rc 0
+      o:map        0.015s
+      o:check      0.008s
+      o:map        0.000s
+      o:check      0.000s
+      c:setup      0.002s
+      c:worker  5 units   44 busy   0.669 end   0.670
+      c:worker  3 units   42 busy   0.671 end   0.671
+      c:worker  6 units   45 busy   0.673 end   0.673
+      c:worker  1 units   49 busy   0.673 end   0.673
+      c:worker  0 units   49 busy   0.674 end   0.674
+      c:worker  2 units   48 busy   0.677 end   0.677
+      c:worker  7 units   35 busy   0.679 end   0.679
+      c:worker  4 units   48 busy   0.681 end   0.681
+      c:units 360 in 8 parts, most buffered 0 MB
+      c:merge      0.681s
+      c:stubs      0.190s
+      c:hists      0.002s
+### perf chr1 T8 v10: top symbols
+    33.13%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::len::MaxLenProducer<rayon::range::IterProducer<usize>>, rayon::iter::map::MapConsumer<rayon::iter::map::MapConsumer<rayon::iter::while_some::WhileSomeConsumer<rayon::iter::extend::ListVecConsumer>, <core::result::
+    29.06%  [.] <mmkt::fastk::ktab::FastkTable>::decode_entries
+    16.03%  [.] mmkt::combine::merge_range::<mmkt::combine::combine_here::{closure#22}::{closure#3}>::{closure#0}
+     6.29%  [k] 0xffffffff94ac114e
+     1.06%  [k] 0xffffffff94ac0ad7
+     0.66%  [k] 0xffffffff946c2cde
+     0.35%  [k] 0xffffffff94780647
+     0.32%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::vec::DrainProducer<(&mut [u64], u64)>, rayon::iter::for_each::ForEachConsumer<mmkt::combine::combine_here::{closure#23}>>
+     0.26%  [k] 0xffffffff94ac1ba9
+     0.22%  [k] 0xffffffff94ac1155
+     0.21%  [k] 0xffffffff944b3fe6
+     0.19%  [k] 0xffffffff94ac4509
+     0.19%  [k] 0xffffffff95201217
+     0.18%  [k] 0xffffffff94885c14
+     0.17%  [k] 0xffffffff9472f679
+     0.16%  [k] 0xffffffff94ac1143
+     0.16%  [k] 0xffffffff946c66bf
+     0.14%  [k] 0xffffffff94873d36
+     0.13%  [k] 0xffffffff946c2cf0
+     0.13%  [k] 0xffffffff945c2d26
+     0.13%  [k] 0xffffffff94abded0
+     0.13%  [k] 0xffffffff94761053
+     0.12%  [k] 0xffffffff944b3fa5
+     0.11%  [k] 0xffffffff947010a3
+     0.10%  [k] 0xffffffff947300de
+     0.10%  [k] 0xffffffff95200225
+     0.10%  [k] 0xffffffff9477ec22
+     0.10%  [k] 0xffffffff94756424
+     0.10%  [k] 0xffffffff94542461
+     0.10%  [k] 0xffffffff951eea40
+     0.09%  [k] 0xffffffff94733ad8
+     0.09%  [k] 0xffffffff94a6331e
+     0.09%  [k] 0xffffffff94a632d2
+     0.09%  [k] 0xffffffff9472d55e
+     0.09%  [k] 0xffffffff9451a33a
+     0.08%  [k] 0xffffffff946d2525
+     0.07%  [k] 0xffffffff946c671c
+     0.07%  [k] 0xffffffff948862f7
+     0.06%  [k] 0xffffffff949da0ef
+     0.06%  [k] 0xffffffff949da0dd
+     0.06%  [.] <mmkt::fastk::ktab::Stream>::refill
+     0.06%  [k] 0xffffffff94ac1ba3
+     0.06%  [k] 0xffffffff94761f6a
+     0.06%  [k] 0xffffffff9472f68b
+     0.06%  [k] 0xffffffff947860f8
+### perf chr1 T8 v10: by dso
+    78.60%  v10             
+    21.37%  [unknown]       
+     0.03%  libc.so.6       
+## chr1 T16
+RUN chr1 T16 fk                              wall    2.09 user   12.73 sys   1.98 rss    351 MB rc 0
+RUN chr1 T16 base                            wall    2.64 user    9.06 sys   2.69 rss    620 MB rc 0
+RUN chr1 T16 v10                             wall    1.12 user    5.09 sys   1.39 rss    304 MB rc 0
+      o:map        0.015s
+      o:check      0.009s
+      o:map        0.000s
+      o:check      0.000s
+      c:setup      0.003s
+      c:worker  9 units   31 busy   0.544 end   0.545
+      c:worker  3 units   33 busy   0.546 end   0.546
+      c:worker  4 units   16 busy   0.549 end   0.549
+      c:worker 14 units    8 busy   0.549 end   0.550
+      c:worker 11 units   24 busy   0.550 end   0.551
+      c:worker  8 units   12 busy   0.550 end   0.551
+      c:worker  6 units   11 busy   0.552 end   0.552
+      c:worker  1 units   35 busy   0.552 end   0.553
+      c:worker  5 units   34 busy   0.555 end   0.555
+      c:worker 12 units   14 busy   0.556 end   0.557
+      c:worker 13 units   37 busy   0.558 end   0.559
+      c:worker  7 units   35 busy   0.837 end   0.837
+      c:worker  2 units    9 busy   0.837 end   0.837
+      c:worker  0 units   34 busy   0.842 end   0.842
+      c:worker 10 units   10 busy   0.844 end   0.845
+      c:worker 15 units   25 busy   0.846 end   0.846
+      c:units 368 in 16 parts, most buffered 0 MB
+      c:merge      0.846s
+      c:stubs      0.194s
+      c:hists      0.003s
+RUN chr1 T16 fk                              wall    1.78 user   12.79 sys   1.83 rss    351 MB rc 0
+RUN chr1 T16 base                            wall    2.79 user   10.56 sys   2.73 rss    620 MB rc 0
+RUN chr1 T16 v10                             wall    0.78 user    4.93 sys   1.49 rss    305 MB rc 0
+      o:map        0.014s
+      o:check      0.008s
+      o:map        0.000s
+      o:check      0.000s
+      c:setup      0.003s
+      c:worker 13 units   27 busy   0.517 end   0.518
+      c:worker 10 units   11 busy   0.518 end   0.518
+      c:worker 14 units    9 busy   0.519 end   0.519
+      c:worker  5 units   24 busy   0.521 end   0.521
+      c:worker 15 units   30 busy   0.521 end   0.522
+      c:worker 11 units   30 busy   0.524 end   0.524
+      c:worker  9 units   36 busy   0.525 end   0.525
+      c:worker  6 units   14 busy   0.525 end   0.526
+      c:worker  7 units   33 busy   0.525 end   0.526
+      c:worker  0 units   26 busy   0.526 end   0.526
+      c:worker  4 units   14 busy   0.528 end   0.528
+      c:worker  2 units   15 busy   0.529 end   0.529
+      c:worker  1 units   30 busy   0.530 end   0.530
+      c:worker 12 units   15 busy   0.531 end   0.531
+      c:worker  8 units   16 busy   0.532 end   0.532
+      c:worker  3 units   38 busy   0.533 end   0.533
+      c:units 368 in 16 parts, most buffered 0 MB
+      c:merge      0.533s
+      c:stubs      0.178s
+      c:hists      0.003s
+### perf chr1 T16 v10: top symbols
+    28.86%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::len::MaxLenProducer<rayon::range::IterProducer<usize>>, rayon::iter::map::MapConsumer<rayon::iter::map::MapConsumer<rayon::iter::while_some::WhileSomeConsumer<rayon::iter::extend::ListVecConsumer>, <core::result::
+    27.57%  [.] <mmkt::fastk::ktab::FastkTable>::decode_entries
+    18.07%  [.] mmkt::combine::merge_range::<mmkt::combine::combine_here::{closure#22}::{closure#3}>::{closure#0}
+     8.70%  [k] 0xffffffff94ac114e
+     1.34%  [k] 0xffffffff94ac0ad7
+     0.57%  [k] 0xffffffff946c2cde
+     0.51%  [k] 0xffffffff9454256b
+     0.49%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::vec::DrainProducer<(&mut [u64], u64)>, rayon::iter::for_each::ForEachConsumer<mmkt::combine::combine_here::{closure#23}>>
+     0.37%  [k] 0xffffffff94760b9e
+     0.30%  [k] 0xffffffff94751cb1
+     0.30%  [k] 0xffffffff946d4120
+     0.28%  [k] 0xffffffff9472f679
+     0.22%  [k] 0xffffffff946ec64a
+     0.21%  [k] 0xffffffff95201217
+     0.19%  [.] mmkt::fastk::ktab::non_decreasing
+     0.18%  [k] 0xffffffff94a633f5
+     0.17%  [k] 0xffffffff94542461
+     0.16%  [k] 0xffffffff94ac1155
+     0.16%  [k] 0xffffffff951eea40
+     0.16%  [k] 0xffffffff9451a6a9
+     0.14%  [k] 0xffffffff94789094
+     0.13%  [k] 0xffffffff94886879
+     0.13%  [k] 0xffffffff951e8f8c
+     0.12%  [k] 0xffffffff94709575
+     0.10%  [k] 0xffffffff947f43fe
+     0.10%  [k] 0xffffffff945b6923
+     0.10%  [k] 0xffffffff94ac1ba6
+     0.10%  [k] 0xffffffff948d9f69
+     0.10%  [k] 0xffffffff9472f68b
+     0.10%  [k] 0xffffffff944b3fa5
+     0.09%  [k] 0xffffffff94781b02
+     0.09%  [k] 0xffffffff9477ec22
+     0.09%  [k] 0xffffffff9449cf86
+     0.08%  [k] 0xffffffff9454245f
+     0.08%  [k] 0xffffffff94875c46
+     0.07%  [k] 0xffffffff94788571
+     0.07%  [k] 0xffffffff945c2def
+     0.07%  [k] 0xffffffff95402180
+     0.07%  [k] 0xffffffff9488d3a8
+     0.07%  [k] 0xffffffff951ee8b7
+     0.07%  [k] 0xffffffff946d03b5
+     0.07%  [k] 0xffffffff94abf73d
+     0.07%  [k] 0xffffffff946c3e10
+     0.07%  [k] 0xffffffff94885df8
+     0.06%  [k] 0xffffffff946c3b0c
+### perf chr1 T16 v10: by dso
+    75.25%  v10             
+    24.68%  [unknown]       
+     0.04%  libc.so.6       
+     0.03%  [vdso]          
+## cn T4
+RUN cn T4 fk                                 wall   13.36 user   35.71 sys   5.06 rss    580 MB rc 0
+RUN cn T4 base                               wall   11.86 user   34.82 sys   3.46 rss    953 MB rc 0
+RUN cn T4 v10                                wall    6.31 user   20.91 sys   3.47 rss    392 MB rc 0
+      o:map        0.019s
+      o:check      0.010s
+      o:map        0.017s
+      o:check      0.013s
+      c:setup      0.002s
+      c:worker  2 units  201 busy   6.001 end   6.001
+      c:worker  1 units  196 busy   6.010 end   6.010
+      c:worker  3 units  252 busy   6.010 end   6.010
+      c:worker  0 units  199 busy   6.015 end   6.016
+      c:units 848 in 4 parts, most buffered 0 MB
+      c:merge      6.016s
+      c:stubs      0.190s
+      c:hists      0.000s
+RUN cn T4 fk                                 wall   12.07 user   37.94 sys   4.88 rss    580 MB rc 0
+RUN cn T4 base                               wall   10.12 user   29.44 sys   4.18 rss    943 MB rc 0
+RUN cn T4 v10                                wall    5.12 user   17.30 sys   2.33 rss    392 MB rc 0
+      o:map        0.018s
+      o:check      0.012s
+      o:map        0.013s
+      o:check      0.008s
+      c:setup      0.002s
+      c:worker  2 units  220 busy   4.831 end   4.831
+      c:worker  0 units  214 busy   4.831 end   4.831
+      c:worker  1 units  195 busy   4.836 end   4.836
+      c:worker  3 units  219 busy   4.841 end   4.841
+      c:units 848 in 4 parts, most buffered 0 MB
+      c:merge      4.842s
+      c:stubs      0.178s
+      c:hists      0.000s
+### perf cn T4 v10: top symbols
+    35.91%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::len::MaxLenProducer<rayon::range::IterProducer<usize>>, rayon::iter::map::MapConsumer<rayon::iter::map::MapConsumer<rayon::iter::while_some::WhileSomeConsumer<rayon::iter::extend::ListVecConsumer>, <core::result::
+    27.17%  [.] mmkt::combine::merge_range::<mmkt::combine::combine_here::{closure#22}::{closure#3}>::{closure#0}
+    23.18%  [.] <mmkt::fastk::ktab::FastkTable>::decode_entries
+     6.68%  [k] 0xffffffff94ac114e
+     0.62%  [k] 0xffffffff946c2cde
+     0.33%  [k] 0xffffffff94ac0ad7
+     0.17%  [k] 0xffffffff9454256b
+     0.13%  [.] mmkt::fastk::ktab::non_decreasing
+     0.12%  [k] 0xffffffff94ac1143
+     0.12%  [k] 0xffffffff95201217
+     0.11%  [k] 0xffffffff95200225
+     0.11%  [k] 0xffffffff94ac1155
+     0.11%  [k] 0xffffffff9472f679
+     0.08%  [k] 0xffffffff945410a6
+     0.08%  [k] 0xffffffff94abdef8
+     0.07%  [k] 0xffffffff94a632d2
+     0.07%  [k] 0xffffffff9470a680
+     0.07%  [k] 0xffffffff94ac4509
+     0.07%  [k] 0xffffffff94ac1ba9
+     0.06%  [k] 0xffffffff946cf59e
+     0.06%  [k] 0xffffffff94542461
+     0.06%  [k] 0xffffffff95200be0
+     0.06%  [k] 0xffffffff94a63320
+     0.06%  [k] 0xffffffff946c2345
+     0.05%  [k] 0xffffffff94541521
+     0.05%  [.] <mmkt::fastk::ktab::Stream>::refill
+     0.05%  [k] 0xffffffff94542566
+     0.04%  [k] 0xffffffff94702689
+     0.04%  [k] 0xffffffff951e8f8c
+     0.04%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::vec::DrainProducer<(&mut [u64], u64)>, rayon::iter::for_each::ForEachConsumer<mmkt::combine::combine_here::{closure#23}>>
+     0.04%  [k] 0xffffffff946c2cf0
+     0.04%  [k] 0xffffffff94a6331e
+     0.03%  [k] 0xffffffff9470fe19
+     0.03%  [k] 0xffffffff94786089
+     0.03%  [k] 0xffffffff94575e05
+     0.03%  [k] 0xffffffff94abded0
+     0.03%  [k] 0xffffffff946c6710
+     0.03%  [k] 0xffffffff946ec64a
+     0.03%  [k] 0xffffffff9478157a
+     0.03%  [k] 0xffffffff949da0e3
+     0.03%  [k] 0xffffffff946c66bf
+     0.03%  [k] 0xffffffff949da0dd
+     0.03%  [k] 0xffffffff94a6334b
+     0.02%  [k] 0xffffffff9471ec9f
+     0.02%  [k] 0xffffffffc0dc17f7
+### perf cn T4 v10: by dso
+    86.48%  v10             
+    13.46%  [unknown]       
+     0.06%  libc.so.6       
+## cn T8
+RUN cn T8 fk                                 wall    8.37 user   40.59 sys   5.10 rss    580 MB rc 0
+RUN cn T8 base                               wall    7.13 user   31.25 sys   4.21 rss    944 MB rc 0
+RUN cn T8 v10                                wall    3.13 user   18.77 sys   2.79 rss    406 MB rc 0
+      o:map        0.016s
+      o:check      0.009s
+      o:map        0.016s
+      o:check      0.011s
+      c:setup      0.002s
+      c:worker  4 units  127 busy   2.797 end   2.797
+      c:worker  5 units   91 busy   2.798 end   2.798
+      c:worker  7 units  108 busy   2.800 end   2.800
+      c:worker  3 units  107 busy   2.800 end   2.800
+      c:worker  0 units  107 busy   2.803 end   2.804
+      c:worker  6 units   92 busy   2.813 end   2.813
+      c:worker  2 units  108 busy   2.814 end   2.814
+      c:worker  1 units  108 busy   2.815 end   2.815
+      c:units 848 in 8 parts, most buffered 0 MB
+      c:merge      2.816s
+      c:stubs      0.204s
+      c:hists      0.000s
+RUN cn T8 fk                                 wall    6.88 user   37.37 sys   5.01 rss    580 MB rc 0
+RUN cn T8 base                               wall    7.24 user   36.29 sys   5.09 rss    944 MB rc 0
+RUN cn T8 v10                                wall    3.50 user   19.28 sys   3.06 rss    396 MB rc 0
+      o:map        0.061s
+      o:check      0.008s
+      o:map        0.016s
+      o:check      0.011s
+      c:setup      0.002s
+      c:worker  1 units   84 busy   2.927 end   2.928
+      c:worker  0 units  103 busy   2.931 end   2.931
+      c:worker  6 units  106 busy   3.088 end   3.088
+      c:worker  4 units  106 busy   3.095 end   3.095
+      c:worker  5 units  114 busy   3.115 end   3.116
+      c:worker  7 units  109 busy   3.123 end   3.123
+      c:worker  3 units  112 busy   3.125 end   3.125
+      c:worker  2 units  114 busy   3.127 end   3.127
+      c:units 848 in 8 parts, most buffered 0 MB
+      c:merge      3.127s
+      c:stubs      0.224s
+      c:hists      0.000s
+### perf cn T8 v10: top symbols
+    36.09%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::len::MaxLenProducer<rayon::range::IterProducer<usize>>, rayon::iter::map::MapConsumer<rayon::iter::map::MapConsumer<rayon::iter::while_some::WhileSomeConsumer<rayon::iter::extend::ListVecConsumer>, <core::result::
+    26.09%  [.] mmkt::combine::merge_range::<mmkt::combine::combine_here::{closure#22}::{closure#3}>::{closure#0}
+    24.00%  [.] <mmkt::fastk::ktab::FastkTable>::decode_entries
+     5.80%  [k] 0xffffffff94ac114e
+     0.58%  [k] 0xffffffff946c2cde
+     0.31%  [k] 0xffffffff94ac0ad7
+     0.14%  [k] 0xffffffff95200225
+     0.14%  [.] mmkt::fastk::ktab::non_decreasing
+     0.12%  [k] 0xffffffff9478980e
+     0.12%  [k] 0xffffffff94a632d2
+     0.10%  [k] 0xffffffff95201217
+     0.08%  [k] 0xffffffff94ac1155
+     0.08%  [k] 0xffffffff94ac1143
+     0.08%  [k] 0xffffffff947319f7
+     0.08%  [k] 0xffffffff9470a680
+     0.07%  [k] 0xffffffff946c66bf
+     0.07%  [k] 0xffffffff94542461
+     0.06%  [k] 0xffffffff9451a6a9
+     0.05%  [k] 0xffffffff94ac1ba9
+     0.05%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::vec::DrainProducer<(&mut [u64], u64)>, rayon::iter::for_each::ForEachConsumer<mmkt::combine::combine_here::{closure#23}>>
+     0.05%  [k] 0xffffffff9472f679
+     0.05%  [k] 0xffffffff95200be0
+     0.05%  [k] 0xffffffff946c2cf0
+     0.05%  [k] 0xffffffffc0dfcf32
+     0.05%  [k] 0xffffffff9470cd21
+     0.05%  [k] 0xffffffff9444dc23
+     0.05%  [k] 0xffffffff9473c9a9
+     0.05%  [k] 0xffffffff94a633f5
+     0.04%  [k] 0xffffffff94a632ce
+     0.04%  [k] 0xffffffff947484e9
+     0.04%  [k] 0xffffffff945410a6
+     0.04%  [k] 0xffffffff94abdef8
+     0.04%  [k] 0xffffffff94eff74c
+     0.04%  [k] 0xffffffff94ac4509
+     0.04%  [k] 0xffffffff94a63320
+     0.04%  [k] 0xffffffff94732665
+     0.04%  [k] 0xffffffff951eea40
+     0.04%  [k] 0xffffffff94eff6cb
+     0.04%  [k] 0xffffffff946c6710
+     0.03%  [k] 0xffffffff94abcf68
+     0.03%  [k] 0xffffffff9451ab28
+     0.03%  [k] 0xffffffff951e8f8c
+     0.03%  [k] 0xffffffff9469fc58
+     0.03%  [k] 0xffffffff94abded0
+     0.03%  [k] 0xffffffff94ac1bae
+### perf cn T8 v10: by dso
+    86.39%  v10             
+    13.58%  [unknown]       
+     0.02%  libc.so.6       
+     0.01%  [vdso]          
+## cn T16
+RUN cn T16 fk                                wall    4.96 user   41.94 sys   4.89 rss    580 MB rc 0
+RUN cn T16 base                              wall    5.25 user   37.42 sys   4.44 rss    944 MB rc 0
+RUN cn T16 v10                               wall    1.81 user   19.81 sys   2.93 rss    398 MB rc 0
+      o:map        0.018s
+      o:check      0.010s
+      o:map        0.021s
+      o:check      0.013s
+      c:setup      0.003s
+      c:worker  4 units   56 busy   1.453 end   1.453
+      c:worker 12 units   41 busy   1.456 end   1.456
+      c:worker  3 units   47 busy   1.456 end   1.456
+      c:worker 13 units   45 busy   1.457 end   1.457
+      c:worker  9 units   51 busy   1.459 end   1.459
+      c:worker  7 units   66 busy   1.459 end   1.459
+      c:worker 15 units   46 busy   1.462 end   1.462
+      c:worker 10 units   56 busy   1.466 end   1.466
+      c:worker  1 units   68 busy   1.470 end   1.470
+      c:worker  2 units   57 busy   1.513 end   1.513
+      c:worker  0 units   67 busy   1.514 end   1.514
+      c:worker  8 units   49 busy   1.515 end   1.515
+      c:worker 14 units   54 busy   1.516 end   1.516
+      c:worker  5 units   52 busy   1.518 end   1.518
+      c:worker  6 units   48 busy   1.523 end   1.523
+      c:worker 11 units   45 busy   1.525 end   1.525
+      c:units 848 in 16 parts, most buffered 0 MB
+      c:merge      1.526s
+      c:stubs      0.174s
+      c:hists      0.000s
+RUN cn T16 fk                                wall    4.70 user   41.40 sys   4.77 rss    580 MB rc 0
+RUN cn T16 base                              wall    5.27 user   37.00 sys   4.55 rss    944 MB rc 0
+RUN cn T16 v10                               wall    1.92 user   20.67 sys   2.88 rss    400 MB rc 0
+      o:map        0.019s
+      o:check      0.010s
+      o:map        0.019s
+      o:check      0.013s
+      c:setup      0.003s
+      c:worker  1 units   66 busy   1.576 end   1.577
+      c:worker  4 units   61 busy   1.577 end   1.577
+      c:worker  3 units   56 busy   1.578 end   1.578
+      c:worker 14 units   47 busy   1.580 end   1.580
+      c:worker 13 units   47 busy   1.580 end   1.580
+      c:worker  6 units   47 busy   1.581 end   1.581
+      c:worker  8 units   50 busy   1.583 end   1.583
+      c:worker 11 units   59 busy   1.587 end   1.588
+      c:worker 12 units   47 busy   1.590 end   1.591
+      c:worker  7 units   64 busy   1.591 end   1.592
+      c:worker  0 units   51 busy   1.592 end   1.592
+      c:worker 10 units   49 busy   1.593 end   1.593
+      c:worker 15 units   26 busy   1.594 end   1.594
+      c:worker  9 units   48 busy   1.596 end   1.597
+      c:worker  5 units   65 busy   1.597 end   1.598
+      c:worker  2 units   65 busy   1.599 end   1.599
+      c:units 848 in 16 parts, most buffered 0 MB
+      c:merge      1.600s
+      c:stubs      0.197s
+      c:hists      0.000s
+### perf cn T16 v10: top symbols
+    36.40%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::len::MaxLenProducer<rayon::range::IterProducer<usize>>, rayon::iter::map::MapConsumer<rayon::iter::map::MapConsumer<rayon::iter::while_some::WhileSomeConsumer<rayon::iter::extend::ListVecConsumer>, <core::result::
+    27.60%  [.] mmkt::combine::merge_range::<mmkt::combine::combine_here::{closure#22}::{closure#3}>::{closure#0}
+    22.33%  [.] <mmkt::fastk::ktab::FastkTable>::decode_entries
+     5.99%  [k] 0xffffffff94ac114e
+     0.70%  [k] 0xffffffff946c2cde
+     0.34%  [k] 0xffffffff94ac0ad7
+     0.16%  [.] mmkt::fastk::ktab::non_decreasing
+     0.11%  [k] 0xffffffff9470a680
+     0.10%  [k] 0xffffffff95200225
+     0.08%  [k] 0xffffffff95200be0
+     0.08%  [k] 0xffffffff946c6893
+     0.07%  [k] 0xffffffff9451181e
+     0.07%  [k] 0xffffffff9472f68b
+     0.07%  [k] 0xffffffff94541521
+     0.07%  [.] <mmkt::fastk::ktab::Stream>::refill
+     0.07%  [k] 0xffffffff94a632d2
+     0.06%  [k] 0xffffffff95201217
+     0.06%  [k] 0xffffffff945410a6
+     0.06%  [k] 0xffffffff951e8f90
+     0.06%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::vec::DrainProducer<(&mut [u64], u64)>, rayon::iter::for_each::ForEachConsumer<mmkt::combine::combine_here::{closure#23}>>
+     0.05%  [k] 0xffffffff9477ec22
+     0.05%  [k] 0xffffffff951e8f70
+     0.05%  [k] 0xffffffff9451a6a9
+     0.05%  [k] 0xffffffff94a63320
+     0.05%  [k] 0xffffffff94ac1155
+     0.05%  [k] 0xffffffff94703752
+     0.05%  [k] 0xffffffff94abdef8
+     0.05%  [k] 0xffffffff94ac1ba9
+     0.05%  [k] 0xffffffff9470f7a2
+     0.04%  [k] 0xffffffff951eea40
+     0.04%  [k] 0xffffffff94ac1143
+     0.04%  [k] 0xffffffff946c66bf
+     0.04%  [k] 0xffffffff946c6710
+     0.04%  [k] 0xffffffff9476ff97
+     0.04%  [k] 0xffffffff9472f679
+     0.04%  [k] 0xffffffff946c6780
+     0.04%  [k] 0xffffffff944ccaca
+     0.04%  [k] 0xffffffff94abded0
+     0.04%  [k] 0xffffffff951e8f8c
+     0.04%  [k] 0xffffffff946c2cf0
+     0.03%  [k] 0xffffffff9449cdea
+     0.03%  [k] 0xffffffff94761f0d
+     0.03%  [k] 0xffffffff9451fe55
+     0.03%  [k] 0xffffffff9472d55e
+     0.03%  [k] 0xffffffff94706d2b
+### perf cn T16 v10: by dso
+    86.65%  v10             
+    13.34%  [unknown]       
+     0.01%  libc.so.6       
+## four T4
+RUN four T4 fk                               wall   38.35 user  106.96 sys  22.50 rss    968 MB rc 0
+RUN four T4 base                             wall   30.72 user   74.49 sys  22.34 rss   2485 MB rc 0
+RUN four T4 v10                              wall   19.33 user   56.92 sys  19.48 rss    806 MB rc 0
+      o:map        0.017s
+      o:check      0.009s
+      o:map        0.017s
+      o:check      0.012s
+      c:setup      0.003s
+      c:worker  2 units  182 busy  18.681 end  18.684
+      c:worker  3 units  227 busy  18.727 end  18.731
+      c:worker  0 units  211 busy  18.748 end  18.749
+      c:worker  1 units  228 busy  18.758 end  18.761
+      c:units 848 in 4 parts, most buffered 10 MB
+      c:merge     18.763s
+      c:stubs      0.362s
+      c:hists      0.006s
+RUN four T4 fk                               wall   36.55 user  105.99 sys  22.90 rss    968 MB rc 0
+RUN four T4 base                             wall   30.06 user   74.16 sys  24.10 rss   2485 MB rc 0
+RUN four T4 v10                              wall   17.35 user   50.26 sys  18.36 rss    818 MB rc 0
+      o:map        0.021s
+      o:check      0.010s
+      o:map        0.022s
+      o:check      0.013s
+      c:setup      0.002s
+      c:worker  1 units  196 busy  16.802 end  16.807
+      c:worker  3 units  221 busy  16.846 end  16.851
+      c:worker  2 units  230 busy  16.859 end  16.864
+      c:worker  0 units  201 busy  16.891 end  16.892
+      c:units 848 in 4 parts, most buffered 13 MB
+      c:merge     16.894s
+      c:stubs      0.281s
+      c:hists      0.004s
+### perf four T4 v10: top symbols
+    54.62%  [.] mmkt::combine::merge_range::<mmkt::combine::combine_here::{closure#22}::{closure#3}>::{closure#0}
+    11.57%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::len::MaxLenProducer<rayon::range::IterProducer<usize>>, rayon::iter::map::MapConsumer<rayon::iter::map::MapConsumer<rayon::iter::while_some::WhileSomeConsumer<rayon::iter::extend::ListVecConsumer>, <core::result::
+     6.80%  [.] <mmkt::fastk::ktab::FastkTable>::decode_entries
+     2.70%  [k] 0xffffffff94ac114e
+     2.23%  [k] 0xffffffff94ac0ad7
+     0.58%  [k] 0xffffffff9472f679
+     0.28%  [k] 0xffffffff94ac4509
+     0.22%  [k] 0xffffffff94542461
+     0.22%  [k] 0xffffffff948d9f69
+     0.19%  [k] 0xffffffff946c2cde
+     0.15%  [k] 0xffffffff94542597
+     0.14%  [k] 0xffffffff94ac1ba9
+     0.13%  [k] 0xffffffff9472f68b
+     0.13%  [k] 0xffffffff94abdef8
+     0.12%  [k] 0xffffffff95201217
+     0.12%  [k] 0xffffffff9477ec22
+     0.12%  [k] 0xffffffff944b3fa5
+     0.11%  [k] 0xffffffff951e8f8c
+     0.11%  [k] 0xffffffff944b3fe6
+     0.11%  [k] 0xffffffff951eea40
+     0.11%  [k] 0xffffffff945667d0
+     0.11%  [k] 0xffffffff949da0ef
+     0.10%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::vec::DrainProducer<(&mut [u64], u64)>, rayon::iter::for_each::ForEachConsumer<mmkt::combine::combine_here::{closure#23}>>
+     0.10%  [k] 0xffffffff947f4454
+     0.09%  [k] 0xffffffff94786089
+     0.08%  [k] 0xffffffff95200be0
+     0.08%  [k] 0xffffffff948db291
+     0.08%  [k] 0xffffffff94abded0
+     0.08%  [k] 0xffffffff94ac1ba3
+     0.07%  [k] 0xffffffff9478512a
+     0.07%  [k] 0xffffffff9478610f
+     0.07%  [k] 0xffffffff944b4000
+     0.07%  [k] 0xffffffff94886d0a
+     0.06%  [k] 0xffffffff949da0e3
+     0.06%  [k] 0xffffffff948da278
+     0.06%  [k] 0xffffffff94a9536d
+     0.06%  [k] 0xffffffff94ac1bae
+     0.06%  [k] 0xffffffff946cf59e
+     0.06%  [k] 0xffffffff9488f1b5
+     0.06%  [k] 0xffffffff9454256b
+     0.06%  [k] 0xffffffff951ee8b7
+     0.06%  [k] 0xffffffff94ac1155
+     0.06%  [k] 0xffffffff94785137
+     0.05%  [k] 0xffffffff9451a6a9
+     0.05%  [k] 0xffffffff9488d295
+### perf four T4 v10: by dso
+    73.14%  v10             
+    26.85%  [unknown]       
+     0.01%  libc.so.6       
+## four T8
+RUN four T8 fk                               wall   25.15 user  128.61 sys  24.78 rss    972 MB rc 0
+RUN four T8 base                             wall   21.43 user   82.05 sys  28.56 rss   4026 MB rc 0
+RUN four T8 v10                              wall   10.33 user   58.99 sys  20.16 rss    840 MB rc 0
+      o:map        0.021s
+      o:check      0.010s
+      o:map        0.022s
+      o:check      0.013s
+      c:setup      0.003s
+      c:worker  1 units  124 busy   9.725 end   9.737
+      c:worker  6 units   98 busy   9.738 end   9.749
+      c:worker  3 units  110 busy   9.767 end   9.779
+      c:worker  5 units  107 busy   9.799 end   9.811
+      c:worker  4 units   87 busy   9.803 end   9.814
+      c:worker  7 units  122 busy   9.819 end   9.831
+      c:worker  2 units   84 busy   9.849 end   9.862
+      c:worker  0 units  116 busy   9.865 end   9.866
+      c:units 848 in 8 parts, most buffered 12 MB
+      c:merge      9.867s
+      c:stubs      0.245s
+      c:hists      0.006s
+RUN four T8 fk                               wall   26.10 user  128.50 sys  25.13 rss    972 MB rc 0
+RUN four T8 base                             wall   23.81 user   84.53 sys  29.87 rss   4026 MB rc 0
+RUN four T8 v10                              wall   10.42 user   59.07 sys  21.16 rss    837 MB rc 0
+      o:map        0.018s
+      o:check      0.010s
+      o:map        0.019s
+      o:check      0.012s
+      c:setup      0.003s
+      c:worker  0 units  107 busy   9.875 end   9.877
+      c:worker  1 units  104 busy   9.875 end   9.878
+      c:worker  2 units   89 busy   9.878 end   9.881
+      c:worker  4 units  120 busy   9.921 end   9.924
+      c:worker  7 units  117 busy   9.923 end   9.926
+      c:worker  3 units  102 busy   9.928 end   9.930
+      c:worker  5 units  108 busy   9.956 end   9.959
+      c:worker  6 units  101 busy   9.965 end   9.968
+      c:units 848 in 8 parts, most buffered 13 MB
+      c:merge      9.969s
+      c:stubs      0.278s
+      c:hists      0.006s
+### perf four T8 v10: top symbols
+    58.35%  [.] mmkt::combine::merge_range::<mmkt::combine::combine_here::{closure#22}::{closure#3}>::{closure#0}
+    10.42%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::len::MaxLenProducer<rayon::range::IterProducer<usize>>, rayon::iter::map::MapConsumer<rayon::iter::map::MapConsumer<rayon::iter::while_some::WhileSomeConsumer<rayon::iter::extend::ListVecConsumer>, <core::result::
+     6.18%  [.] <mmkt::fastk::ktab::FastkTable>::decode_entries
+     2.42%  [k] 0xffffffff94ac114e
+     1.86%  [k] 0xffffffff94ac0ad7
+     0.43%  [k] 0xffffffff9472f679
+     0.36%  [k] 0xffffffff948d9f69
+     0.28%  [k] 0xffffffff94ac4509
+     0.22%  [k] 0xffffffff948db291
+     0.18%  [k] 0xffffffff94ac1ba9
+     0.16%  [k] 0xffffffff946c2cde
+     0.16%  [k] 0xffffffff947f43fe
+     0.16%  [k] 0xffffffff951ee8b7
+     0.15%  [k] 0xffffffff948da278
+     0.14%  [k] 0xffffffff944b3fe6
+     0.14%  [k] 0xffffffff9477ec22
+     0.14%  [k] 0xffffffff951e8f8c
+     0.13%  [k] 0xffffffff9472f68b
+     0.13%  [k] 0xffffffff94542461
+     0.10%  [k] 0xffffffff94abdef8
+     0.10%  [k] 0xffffffff951eea40
+     0.09%  [k] 0xffffffff95200be0
+     0.09%  [k] 0xffffffff944b3fa5
+     0.08%  [k] 0xffffffff949da0ef
+     0.08%  [k] 0xffffffff95201217
+     0.08%  [k] 0xffffffff945415f9
+     0.08%  [k] 0xffffffff944b4000
+     0.08%  [.] <std::sys::sync::mutex::futex::Mutex>::lock_contended
+     0.08%  [k] 0xffffffff94a95374
+     0.08%  [k] 0xffffffff94786089
+     0.08%  [k] 0xffffffff945667d0
+     0.07%  [k] 0xffffffff948dbf1b
+     0.07%  [k] 0xffffffff94ac1ba3
+     0.06%  [k] 0xffffffff94ac1bae
+     0.06%  [k] 0xffffffff9477eb91
+     0.06%  [k] 0xffffffff945667da
+     0.06%  [k] 0xffffffff9449cf86
+     0.06%  [k] 0xffffffff94ac0f57
+     0.06%  [k] 0xffffffff94ac1155
+     0.06%  [k] 0xffffffff94541521
+     0.05%  [k] 0xffffffff94a9536d
+     0.05%  [k] 0xffffffff94abded0
+     0.05%  [k] 0xffffffff951e8f90
+     0.05%  [k] 0xffffffff94764f0d
+     0.05%  [k] 0xffffffff9488e05a
+### perf four T8 v10: by dso
+    75.12%  v10             
+    24.88%  [unknown]       
+## four T16
+RUN four T16 fk                              wall   17.45 user  148.80 sys  29.22 rss    980 MB rc 0
+RUN four T16 base                            wall   18.15 user  104.81 sys  38.50 rss   7107 MB rc 0
+RUN four T16 v10                             wall    6.42 user   67.16 sys  23.51 rss    861 MB rc 0
+      o:map        0.032s
+      o:check      0.012s
+      o:map        0.015s
+      o:check      0.007s
+      c:setup      0.173s
+      c:worker  4 units   59 busy   5.511 end   5.517
+      c:worker 14 units   56 busy   5.533 end   5.537
+      c:worker  2 units   58 busy   5.541 end   5.546
+      c:worker 12 units   45 busy   5.544 end   5.551
+      c:worker  0 units   58 busy   5.568 end   5.574
+      c:worker 10 units   54 busy   5.580 end   5.585
+      c:worker  7 units   47 busy   5.607 end   5.611
+      c:worker 11 units   40 busy   5.621 end   5.629
+      c:worker 15 units   59 busy   5.632 end   5.637
+      c:worker  1 units   57 busy   5.653 end   5.655
+      c:worker  5 units   48 busy   5.653 end   5.658
+      c:worker  3 units   59 busy   5.691 end   5.696
+      c:worker  8 units   55 busy   5.716 end   5.721
+      c:worker  6 units   42 busy   5.723 end   5.728
+      c:worker  9 units   55 busy   5.767 end   5.773
+      c:worker 13 units   56 busy   5.790 end   5.796
+      c:units 848 in 16 parts, most buffered 12 MB
+      c:merge      5.798s
+      c:stubs      0.252s
+      c:hists      0.008s
+RUN four T16 fk                              wall   22.36 user  148.03 sys  29.35 rss    980 MB rc 0
+RUN four T16 base                            wall   17.35 user  102.73 sys  38.70 rss   7107 MB rc 0
+RUN four T16 v10                             wall    6.57 user   67.87 sys  25.20 rss    862 MB rc 0
+      o:map        0.020s
+      o:check      0.013s
+      o:map        0.017s
+      o:check      0.009s
+      c:setup      0.212s
+      c:worker  5 units   43 busy   5.732 end   5.733
+      c:worker 10 units   52 busy   5.727 end   5.737
+      c:worker  9 units   58 busy   5.732 end   5.740
+      c:worker 12 units   47 busy   5.751 end   5.759
+      c:worker  3 units   59 busy   5.750 end   5.759
+      c:worker 15 units   56 busy   5.761 end   5.768
+      c:worker  2 units   57 busy   5.794 end   5.801
+      c:worker 14 units   57 busy   5.793 end   5.804
+      c:worker  6 units   54 busy   5.823 end   5.828
+      c:worker  7 units   56 busy   5.827 end   5.838
+      c:worker 13 units   48 busy   5.841 end   5.848
+      c:worker  8 units   58 busy   5.855 end   5.867
+      c:worker  0 units   59 busy   5.889 end   5.894
+      c:worker  1 units   42 busy   5.889 end   5.895
+      c:worker 11 units   40 busy   5.906 end   5.912
+      c:worker  4 units   62 busy   5.908 end   5.916
+      c:units 848 in 16 parts, most buffered 13 MB
+      c:merge      5.917s
+      c:stubs      0.239s
+      c:hists      0.020s
+### perf four T16 v10: top symbols
+    56.77%  [.] mmkt::combine::merge_range::<mmkt::combine::combine_here::{closure#22}::{closure#3}>::{closure#0}
+    10.42%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::len::MaxLenProducer<rayon::range::IterProducer<usize>>, rayon::iter::map::MapConsumer<rayon::iter::map::MapConsumer<rayon::iter::while_some::WhileSomeConsumer<rayon::iter::extend::ListVecConsumer>, <core::result::
+     5.88%  [.] <mmkt::fastk::ktab::FastkTable>::decode_entries
+     2.48%  [k] 0xffffffff94ac114e
+     1.87%  [k] 0xffffffff94ac0ad7
+     0.70%  [k] 0xffffffff948d9f69
+     0.44%  [k] 0xffffffff9472f679
+     0.44%  [k] 0xffffffff948db291
+     0.31%  [k] 0xffffffff94ac4509
+     0.23%  [k] 0xffffffff948da278
+     0.21%  [k] 0xffffffff951ee8b7
+     0.21%  [k] 0xffffffff947f4454
+     0.18%  [k] 0xffffffff946c2cde
+     0.18%  [k] 0xffffffff94ac1ba9
+     0.17%  [k] 0xffffffff95201217
+     0.16%  [k] 0xffffffff9477ec22
+     0.16%  [k] 0xffffffff94542461
+     0.15%  [k] 0xffffffff947f43fe
+     0.15%  [k] 0xffffffff948da334
+     0.14%  [k] 0xffffffff944b3fa5
+     0.13%  [k] 0xffffffff949da0ef
+     0.12%  [k] 0xffffffff951e8f8c
+     0.11%  [k] 0xffffffff94abdef8
+     0.11%  [k] 0xffffffff951eea40
+     0.11%  [k] 0xffffffff944b3fe6
+     0.10%  [k] 0xffffffff95200fb0
+     0.09%  [k] 0xffffffff948dbf1b
+     0.09%  [k] 0xffffffff944a9953
+     0.09%  [k] 0xffffffff94a9536d
+     0.09%  [k] 0xffffffff9472f68b
+     0.09%  [k] 0xffffffff945993df
+     0.09%  [k] 0xffffffff945667d0
+     0.09%  [k] 0xffffffff94541521
+     0.09%  [k] 0xffffffff95200be0
+     0.08%  [k] 0xffffffff94ac1143
+     0.08%  [k] 0xffffffff9449cf86
+     0.08%  [k] 0xffffffff94886d0a
+     0.08%  [k] 0xffffffff94598ff7
+     0.08%  [k] 0xffffffff94abded0
+     0.08%  [k] 0xffffffff94ac1bae
+     0.07%  [k] 0xffffffff94542597
+     0.07%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::vec::DrainProducer<(&mut [u64], u64)>, rayon::iter::for_each::ForEachConsumer<mmkt::combine::combine_here::{closure#23}>>
+     0.07%  [k] 0xffffffff94ac1155
+     0.07%  [k] 0xffffffff94a644f2
+     0.07%  [k] 0xffffffff945410a6
+### perf four T16 v10: by dso
+    73.21%  v10             
+    26.78%  [unknown]       
+     0.01%  libc.so.6       
+## cmp T4: every variant's outputs against FastK's
+CMP four T4 base: 8 files: SAME
+CMP four T4 v10: 8 files: SAME
+CMP cn T4 base: 2 files: SAME
+CMP cn T4 v10: 2 files: SAME
+CMP chr1 T4 base: 2 files: SAME
+CMP chr1 T4 v10: 2 files: SAME
+### done 13:09:53
+#### lx_final2_lustre.527025
+host node-13-13 AMD EPYC 7713 64-Core Processor, 16 cpus, perf_event_paranoid 1
+variants: base=bench/out/perf/mmkt-2067aeb v8=.claude/worktrees/agent-a057105b255528abb/bench/out/logex/bins/v8 v10=.claude/worktrees/agent-a
+tables copied to node-local /tmp in 20.4 s (so in the page cache from here on)
+## lustre four T7 (tables from Lustre, not cached; outputs to Lustre)
+RUN lustre four T7 v10                       wall   12.78 user   54.85 sys  23.84 rss    811 MB rc 0
+      o:map        0.448s
+      o:check      0.012s
+      o:map        0.345s
+      o:check      0.012s
+      c:setup      0.026s
+      c:worker  6 units   97 busy  11.281 end  11.283
+      c:worker  1 units  128 busy  11.333 end  11.335
+      c:worker  3 units  125 busy  11.384 end  11.385
+      c:worker  2 units  127 busy  11.436 end  11.438
+      c:worker  5 units  126 busy  11.478 end  11.480
+      c:worker  4 units  126 busy  11.515 end  11.517
+      c:worker  0 units  125 busy  11.538 end  11.540
+      c:units 854 in 7 parts, most buffered 12 MB
+      c:merge     11.541s
+      c:stubs      0.271s
+      c:hists      0.021s
+RUN lustre four T7 fk                        wall   28.56 user  104.55 sys  54.38 rss    971 MB rc 0
+RUN lustre four T7 v8                        wall   39.87 user   51.90 sys  24.14 rss    835 MB rc 0
+      o:map        0.697s
+      o:check      0.013s
+      o:map        0.322s
+      o:check      0.013s
+      c:setup     27.435s
+      c:worker  1 units  119 busy  10.838 end  10.840
+      c:worker  3 units  117 busy  10.877 end  10.879
+      c:worker  6 units  126 busy  10.891 end  10.893
+      c:worker  2 units  124 busy  10.934 end  10.935
+      c:worker  0 units  127 busy  10.949 end  10.950
+      c:worker  5 units  111 busy  10.960 end  10.962
+      c:worker  4 units  130 busy  10.980 end  10.982
+      c:units 854 in 7 parts, most buffered 11 MB
+      c:merge     10.983s
+      c:stubs      0.244s
+      c:hists      0.054s
+RUN lustre four T7 base                      wall   23.61 user   69.79 sys  30.40 rss   3640 MB rc 0
+RUN lustre four T7 base                      wall   23.35 user   73.27 sys  32.42 rss   3640 MB rc 0
+RUN lustre four T7 v8                        wall   14.85 user   52.69 sys  24.42 rss    830 MB rc 0
+      o:map        0.383s
+      o:check      0.012s
+      o:map        0.344s
+      o:check      0.014s
+      c:setup      2.773s
+      c:worker  3 units  128 busy  10.758 end  10.768
+      c:worker  0 units  127 busy  10.786 end  10.795
+      c:worker  5 units  122 busy  10.792 end  10.802
+      c:worker  4 units  127 busy  10.831 end  10.833
+      c:worker  6 units  123 busy  10.850 end  10.851
+      c:worker  1 units  112 busy  10.915 end  10.919
+      c:worker  2 units  115 busy  10.914 end  10.924
+      c:units 854 in 7 parts, most buffered 10 MB
+      c:merge     10.925s
+      c:stubs      0.245s
+      c:hists      0.042s
+RUN lustre four T7 fk                        wall   26.06 user  104.37 sys  53.66 rss    971 MB rc 0
+RUN lustre four T7 v10                       wall   11.55 user   49.30 sys  23.92 rss    819 MB rc 0
+      o:map        0.284s
+      o:check      0.013s
+      o:map        0.307s
+      o:check      0.012s
+      c:setup      0.013s
+      c:worker  0 units  123 busy  10.380 end  10.381
+      c:worker  5 units  120 busy  10.391 end  10.393
+      c:worker  4 units  124 busy  10.434 end  10.436
+      c:worker  2 units  127 busy  10.441 end  10.443
+      c:worker  3 units  123 busy  10.472 end  10.475
+      c:worker  6 units  124 busy  10.512 end  10.514
+      c:worker  1 units  113 busy  10.530 end  10.532
+      c:units 854 in 7 parts, most buffered 12 MB
+      c:merge     10.534s
+      c:stubs      0.222s
+      c:hists      0.062s
+## lustre cn T7 (tables from Lustre, not cached; outputs to Lustre)
+RUN lustre cn T7 v8                          wall    7.66 user   17.11 sys   8.22 rss    401 MB rc 0
+      o:map        0.302s
+      o:check      0.071s
+      o:map        0.316s
+      o:check      0.012s
+      c:setup      3.097s
+      c:worker  4 units  127 busy   3.546 end   3.546
+      c:worker  1 units  129 busy   3.549 end   3.549
+      c:worker  5 units  112 busy   3.551 end   3.552
+      c:worker  6 units  115 busy   3.554 end   3.554
+      c:worker  3 units  122 busy   3.558 end   3.558
+      c:worker  2 units  125 busy   3.570 end   3.571
+      c:worker  0 units  124 busy   3.581 end   3.581
+      c:units 854 in 7 parts, most buffered 0 MB
+      c:merge      3.582s
+      c:stubs      0.207s
+      c:hists      0.014s
+RUN lustre cn T7 v10                         wall    4.95 user   16.51 sys   8.96 rss    393 MB rc 0
+      o:map        0.297s
+      o:check      0.016s
+      o:map        0.292s
+      o:check      0.013s
+      c:setup      0.006s
+      c:worker  5 units  118 busy   3.729 end   3.729
+      c:worker  3 units  125 busy   3.740 end   3.740
+      c:worker  4 units  126 busy   3.745 end   3.746
+      c:worker  2 units  111 busy   3.746 end   3.746
+      c:worker  6 units  123 busy   3.755 end   3.756
+      c:worker  1 units  126 busy   3.789 end   3.789
+      c:worker  0 units  125 busy   4.072 end   4.073
+      c:units 854 in 7 parts, most buffered 0 MB
+      c:merge      4.073s
+      c:stubs      0.198s
+      c:hists      0.001s
+RUN lustre cn T7 fk                          wall    7.89 user   31.74 sys  11.88 rss    580 MB rc 0
+RUN lustre cn T7 base                        wall    9.93 user   30.64 sys  12.75 rss    944 MB rc 0
+RUN lustre cn T7 v8                          wall    7.08 user   17.58 sys   7.91 rss    403 MB rc 0
+      o:map        0.263s
+      o:check      0.034s
+      o:map        0.321s
+      o:check      0.013s
+      c:setup      2.567s
+      c:worker  4 units  114 busy   3.583 end   3.584
+      c:worker  3 units  128 busy   3.586 end   3.586
+      c:worker  0 units  131 busy   3.588 end   3.588
+      c:worker  1 units  132 busy   3.595 end   3.595
+      c:worker  5 units  106 busy   3.624 end   3.624
+      c:worker  6 units  125 busy   3.637 end   3.638
+      c:worker  2 units  118 busy   3.644 end   3.644
+      c:units 854 in 7 parts, most buffered 0 MB
+      c:merge      3.644s
+      c:stubs      0.174s
+      c:hists      0.001s
+RUN lustre cn T7 v10                         wall    4.57 user   16.65 sys   8.75 rss    393 MB rc 0
+      o:map        0.249s
+      o:check      0.034s
+      o:map        0.278s
+      o:check      0.012s
+      c:setup      0.005s
+      c:worker  6 units  124 busy   3.664 end   3.664
+      c:worker  1 units  122 busy   3.685 end   3.685
+      c:worker  3 units  126 busy   3.713 end   3.713
+      c:worker  0 units  125 busy   3.714 end   3.714
+      c:worker  5 units  123 busy   3.721 end   3.721
+      c:worker  4 units  126 busy   3.726 end   3.726
+      c:worker  2 units  108 busy   3.726 end   3.726
+      c:units 854 in 7 parts, most buffered 0 MB
+      c:merge      3.726s
+      c:stubs      0.190s
+      c:hists      0.020s
+RUN lustre cn T7 base                        wall    9.61 user   28.77 sys  12.63 rss    944 MB rc 0
+RUN lustre cn T7 fk                          wall    7.68 user   31.00 sys  10.72 rss    580 MB rc 0
+## lustre chr1 T7 (tables from Lustre, not cached; outputs to Lustre)
+RUN lustre chr1 T7 v8                        wall    2.09 user    4.09 sys   3.35 rss    291 MB rc 0
+      o:map        0.273s
+      o:check      0.014s
+      o:map        0.000s
+      o:check      0.000s
+      c:setup      0.498s
+      c:worker  1 units   53 busy   1.037 end   1.037
+      c:worker  6 units   48 busy   1.040 end   1.040
+      c:worker  3 units   52 busy   1.044 end   1.044
+      c:worker  5 units   51 busy   1.047 end   1.047
+      c:worker  0 units   50 busy   1.051 end   1.051
+      c:worker  4 units   50 busy   1.060 end   1.060
+      c:worker  2 units   53 busy   1.067 end   1.067
+      c:units 357 in 7 parts, most buffered 0 MB
+      c:merge      1.068s
+      c:stubs      0.186s
+      c:hists      0.014s
+RUN lustre chr1 T7 v10                       wall    1.76 user    4.31 sys   3.82 rss    291 MB rc 0
+      o:map        0.305s
+      o:check      0.037s
+      o:map        0.000s
+      o:check      0.000s
+      c:setup      0.005s
+      c:worker  1 units   48 busy   1.138 end   1.138
+      c:worker  2 units   52 busy   1.140 end   1.140
+      c:worker  4 units   51 busy   1.150 end   1.150
+      c:worker  3 units   46 busy   1.155 end   1.155
+      c:worker  0 units   54 busy   1.156 end   1.156
+      c:worker  5 units   53 busy   1.161 end   1.161
+      c:worker  6 units   53 busy   1.170 end   1.170
+      c:units 357 in 7 parts, most buffered 0 MB
+      c:merge      1.170s
+      c:stubs      0.189s
+      c:hists      0.006s
+RUN lustre chr1 T7 fk                        wall    3.09 user    9.41 sys   4.89 rss    348 MB rc 0
+RUN lustre chr1 T7 base                      wall    3.56 user    7.55 sys   4.49 rss    616 MB rc 0
+RUN lustre chr1 T7 v10                       wall    1.92 user    4.00 sys   3.47 rss    291 MB rc 0
+      o:map        0.582s
+      o:check      0.016s
+      o:map        0.000s
+      o:check      0.000s
+      c:setup      0.004s
+      c:worker  5 units   53 busy   1.065 end   1.066
+      c:worker  0 units   52 busy   1.069 end   1.069
+      c:worker  6 units   52 busy   1.072 end   1.072
+      c:worker  4 units   50 busy   1.077 end   1.077
+      c:worker  2 units   53 busy   1.077 end   1.077
+      c:worker  1 units   45 busy   1.085 end   1.085
+      c:worker  3 units   52 busy   1.094 end   1.094
+      c:units 357 in 7 parts, most buffered 0 MB
+      c:merge      1.094s
+      c:stubs      0.180s
+      c:hists      0.003s
+RUN lustre chr1 T7 base                      wall    3.93 user    7.31 sys   4.93 rss    616 MB rc 0
+RUN lustre chr1 T7 fk                        wall    3.06 user    9.75 sys   4.56 rss    348 MB rc 0
+RUN lustre chr1 T7 v8                        wall    2.14 user    4.11 sys   3.45 rss    293 MB rc 0
+      o:map        0.339s
+      o:check      0.014s
+      o:map        0.000s
+      o:check      0.000s
+      c:setup      0.495s
+      c:worker  4 units   46 busy   1.059 end   1.059
+      c:worker  2 units   53 busy   1.061 end   1.061
+      c:worker  6 units   51 busy   1.061 end   1.061
+      c:worker  0 units   53 busy   1.063 end   1.063
+      c:worker  5 units   50 busy   1.068 end   1.068
+      c:worker  1 units   55 busy   1.071 end   1.071
+      c:worker  3 units   49 busy   1.078 end   1.078
+      c:units 357 in 7 parts, most buffered 0 MB
+      c:merge      1.078s
+      c:stubs      0.177s
+      c:hists      0.003s
+## lustre four T16 (tables from Lustre, not cached; outputs to Lustre)
+RUN lustre four T16 v8                       wall   16.85 user   80.70 sys  36.61 rss    892 MB rc 0
+      o:map        0.254s
+      o:check      0.015s
+      o:map        0.277s
+      o:check      0.012s
+      c:setup      3.199s
+      c:worker  9 units   59 busy   8.697 end   8.702
+      c:worker  1 units   58 busy   8.742 end   8.748
+      c:worker  8 units   53 busy   9.032 end   9.038
+      c:worker  4 units   58 busy   9.035 end   9.041
+      c:worker  2 units   40 busy   9.052 end   9.056
+      c:worker  5 units   61 busy   9.136 end   9.142
+      c:worker 13 units   57 busy   9.182 end   9.188
+      c:worker 10 units   54 busy   9.206 end   9.212
+      c:worker  7 units   55 busy   9.216 end   9.222
+      c:worker  6 units   59 busy   9.243 end   9.247
+      c:worker  0 units   60 busy   9.268 end   9.271
+      c:worker 12 units   39 busy   9.280 end   9.285
+      c:worker 14 units   54 busy   9.311 end   9.316
+      c:worker 11 units   52 busy   9.453 end   9.454
+      c:worker 15 units   46 busy  10.168 end  10.173
+      c:worker  3 units   43 busy  10.223 end  10.228
+      c:units 848 in 16 parts, most buffered 13 MB
+      c:merge     10.229s
+      c:stubs      2.614s
+      c:hists      0.176s
+RUN lustre four T16 v10                      wall    7.47 user   59.93 sys  28.91 rss    867 MB rc 0
+      o:map        0.239s
+      o:check      0.031s
+      o:map        0.353s
+      o:check      0.013s
+      c:setup      0.296s
+      c:worker  4 units   34 busy   5.814 end   5.822
+      c:worker  0 units   56 busy   5.853 end   5.856
+      c:worker 12 units   54 busy   5.872 end   5.876
+      c:worker 11 units   42 busy   5.897 end   5.900
+      c:worker 13 units   46 busy   5.922 end   5.927
+      c:worker 14 units   54 busy   5.927 end   5.932
+      c:worker  5 units   56 busy   5.949 end   5.954
+      c:worker  7 units   55 busy   5.979 end   5.984
+      c:worker  3 units   57 busy   5.988 end   5.992
+      c:worker  2 units   55 busy   6.002 end   6.006
+      c:worker 10 units   58 busy   6.031 end   6.036
+      c:worker  6 units   55 busy   6.039 end   6.044
+      c:worker  8 units   57 busy   6.051 end   6.055
+      c:worker 15 units   55 busy   6.080 end   6.086
+      c:worker  9 units   57 busy   6.126 end   6.127
+      c:worker  1 units   57 busy   6.146 end   6.150
+      c:units 848 in 16 parts, most buffered 13 MB
+      c:merge      6.151s
+      c:stubs      0.221s
+      c:hists      0.071s
+RUN lustre four T16 fk                       wall   18.25 user  107.97 sys  62.93 rss    981 MB rc 0
+RUN lustre four T16 base                     wall   19.39 user   86.77 sys  40.56 rss   6856 MB rc 0
+RUN lustre four T16 fk                       wall   17.32 user  122.92 sys  59.16 rss    981 MB rc 0
+RUN lustre four T16 base                     wall   18.30 user   79.25 sys  40.82 rss   6822 MB rc 0
+RUN lustre four T16 v8                       wall   10.18 user   57.05 sys  36.10 rss    863 MB rc 0
+      o:map        0.255s
+      o:check      0.021s
+      o:map        0.268s
+      o:check      0.012s
+      c:setup      2.941s
+      c:worker  6 units   53 busy   5.973 end   6.015
+      c:worker  9 units   54 busy   6.008 end   6.023
+      c:worker 11 units   53 busy   6.039 end   6.056
+      c:worker  1 units   45 busy   6.019 end   6.061
+      c:worker  8 units   57 busy   6.055 end   6.073
+      c:worker  7 units   48 busy   6.026 end   6.106
+      c:worker 12 units   54 busy   6.078 end   6.117
+      c:worker  4 units   49 busy   6.079 end   6.121
+      c:worker 13 units   52 busy   6.079 end   6.133
+      c:worker  5 units   55 busy   6.061 end   6.135
+      c:worker 15 units   55 busy   6.141 end   6.175
+      c:worker  3 units   54 busy   6.175 end   6.176
+      c:worker 10 units   56 busy   6.153 end   6.193
+      c:worker  2 units   52 busy   6.204 end   6.215
+      c:worker 14 units   57 busy   6.200 end   6.218
+      c:worker  0 units   54 busy   6.217 end   6.255
+      c:units 848 in 16 parts, most buffered 9 MB
+      c:merge      6.256s
+      c:stubs      0.249s
+      c:hists      0.065s
+RUN lustre four T16 v10                      wall    7.50 user   58.26 sys  29.55 rss    864 MB rc 0
+      o:map        0.318s
+      o:check      0.064s
+      o:map        0.249s
+      o:check      0.012s
+      c:setup      0.256s
+      c:worker  8 units   54 busy   5.879 end   5.880
+      c:worker 13 units   56 busy   5.883 end   5.888
+      c:worker 12 units   50 busy   5.892 end   5.903
+      c:worker  1 units   51 busy   5.904 end   5.913
+      c:worker  5 units   51 busy   5.933 end   5.941
+      c:worker  2 units   38 busy   5.933 end   5.943
+      c:worker 10 units   56 busy   5.942 end   5.948
+      c:worker  7 units   56 busy   5.958 end   5.963
+      c:worker  0 units   55 busy   5.989 end   5.996
+      c:worker 15 units   49 busy   6.000 end   6.007
+      c:worker  6 units   56 busy   6.020 end   6.027
+      c:worker 11 units   54 busy   6.038 end   6.047
+      c:worker  9 units   55 busy   6.093 end   6.098
+      c:worker 14 units   55 busy   6.135 end   6.144
+      c:worker  3 units   58 busy   6.176 end   6.182
+      c:worker  4 units   54 busy   6.194 end   6.198
+      c:units 848 in 16 parts, most buffered 13 MB
+      c:merge      6.200s
+      c:stubs      0.225s
+      c:hists      0.058s
+## lustre cn T16 (tables from Lustre, not cached; outputs to Lustre)
+RUN lustre cn T16 base                       wall    6.57 user   32.10 sys  16.03 rss    944 MB rc 0
+RUN lustre cn T16 fk                         wall    6.07 user   35.77 sys  14.32 rss    580 MB rc 0
+RUN lustre cn T16 v10                        wall    3.60 user   17.59 sys  14.92 rss    400 MB rc 0
+      o:map        0.241s
+      o:check      0.034s
+      o:map        0.241s
+      o:check      0.013s
+      c:setup      0.007s
+      c:worker 10 units   53 busy   2.481 end   2.482
+      c:worker  4 units   15 busy   2.488 end   2.488
+      c:worker  5 units   59 busy   2.494 end   2.494
+      c:worker 12 units   38 busy   2.506 end   2.506
+      c:worker  7 units   57 busy   2.509 end   2.509
+      c:worker  9 units   61 busy   2.518 end   2.518
+      c:worker  6 units   49 busy   2.522 end   2.522
+      c:worker  2 units   37 busy   2.523 end   2.523
+      c:worker  0 units   62 busy   2.535 end   2.535
+      c:worker 14 units   58 busy   2.548 end   2.548
+      c:worker 13 units   58 busy   2.789 end   2.790
+      c:worker  1 units   62 busy   2.790 end   2.790
+      c:worker 11 units   55 busy   2.794 end   2.794
+      c:worker  3 units   64 busy   2.796 end   2.796
+      c:worker 15 units   63 busy   2.802 end   2.802
+      c:worker  8 units   57 busy   2.802 end   2.802
+      c:units 848 in 16 parts, most buffered 0 MB
+      c:merge      2.803s
+      c:stubs      0.197s
+      c:hists      0.003s
+RUN lustre cn T16 v8                         wall    6.12 user   19.06 sys  14.14 rss    408 MB rc 0
+      o:map        0.243s
+      o:check      0.023s
+      o:map        0.253s
+      o:check      0.012s
+      c:setup      2.506s
+      c:worker  9 units   55 busy   2.574 end   2.574
+      c:worker  3 units   63 busy   2.575 end   2.576
+      c:worker 12 units   62 busy   2.577 end   2.577
+      c:worker  6 units   60 busy   2.577 end   2.578
+      c:worker 14 units   28 busy   2.582 end   2.583
+      c:worker  4 units   53 busy   2.587 end   2.587
+      c:worker  0 units   49 busy   2.590 end   2.590
+      c:worker 13 units   60 busy   2.594 end   2.594
+      c:worker  1 units   51 busy   2.597 end   2.598
+      c:worker 11 units   63 busy   2.598 end   2.598
+      c:worker 15 units   61 busy   2.607 end   2.607
+      c:worker  7 units   53 busy   2.610 end   2.610
+      c:worker  2 units   57 busy   2.611 end   2.611
+      c:worker  8 units   38 busy   2.639 end   2.639
+      c:worker 10 units   35 busy   2.656 end   2.656
+      c:worker  5 units   60 busy   2.799 end   2.799
+      c:units 848 in 16 parts, most buffered 0 MB
+      c:merge      2.799s
+      c:stubs      0.205s
+      c:hists      0.012s
+RUN lustre cn T16 base                       wall    6.99 user   34.46 sys  16.62 rss    945 MB rc 0
+RUN lustre cn T16 v10                        wall    3.46 user   17.70 sys  14.04 rss    398 MB rc 0
+      o:map        0.255s
+      o:check      0.020s
+      o:map        0.252s
+      o:check      0.012s
+      c:setup      0.007s
+      c:worker 14 units   49 busy   2.483 end   2.483
+      c:worker  5 units   60 busy   2.487 end   2.487
+      c:worker 13 units   63 busy   2.490 end   2.490
+      c:worker  3 units   63 busy   2.498 end   2.498
+      c:worker  1 units   56 busy   2.498 end   2.499
+      c:worker  4 units   49 busy   2.509 end   2.509
+      c:worker  2 units   49 busy   2.510 end   2.510
+      c:worker  6 units   18 busy   2.520 end   2.520
+      c:worker  0 units   63 busy   2.524 end   2.525
+      c:worker 15 units   65 busy   2.524 end   2.525
+      c:worker  8 units   60 busy   2.529 end   2.530
+      c:worker 10 units   57 busy   2.533 end   2.534
+      c:worker  9 units   63 busy   2.533 end   2.534
+      c:worker 12 units   22 busy   2.534 end   2.534
+      c:worker  7 units   56 busy   2.537 end   2.537
+      c:worker 11 units   55 busy   2.662 end   2.662
+      c:units 848 in 16 parts, most buffered 0 MB
+      c:merge      2.662s
+      c:stubs      0.176s
+      c:hists      0.018s
+RUN lustre cn T16 v8                         wall    6.38 user   17.87 sys  12.31 rss    409 MB rc 0
+      o:map        0.254s
+      o:check      0.012s
+      o:map        0.281s
+      o:check      0.012s
+      c:setup      3.043s
+      c:worker  1 units   54 busy   2.427 end   2.427
+      c:worker  8 units   54 busy   2.429 end   2.430
+      c:worker 14 units   68 busy   2.434 end   2.434
+      c:worker 11 units   54 busy   2.435 end   2.435
+      c:worker  5 units   49 busy   2.437 end   2.437
+      c:worker 10 units   48 busy   2.440 end   2.440
+      c:worker  0 units   63 busy   2.441 end   2.441
+      c:worker  3 units   46 busy   2.443 end   2.444
+      c:worker  9 units   60 busy   2.444 end   2.444
+      c:worker  4 units   44 busy   2.446 end   2.446
+      c:worker 12 units   54 busy   2.448 end   2.448
+      c:worker  7 units   60 busy   2.456 end   2.457
+      c:worker 13 units   59 busy   2.461 end   2.461
+      c:worker 15 units   63 busy   2.480 end   2.480
+      c:worker  6 units   57 busy   2.505 end   2.505
+      c:worker  2 units   15 busy   2.515 end   2.515
+      c:units 848 in 16 parts, most buffered 0 MB
+      c:merge      2.515s
+      c:stubs      0.178s
+      c:hists      0.020s
+RUN lustre cn T16 fk                         wall    6.33 user   36.25 sys  14.99 rss    580 MB rc 0
+## lustre chr1 T16 (tables from Lustre, not cached; outputs to Lustre)
+RUN lustre chr1 T16 fk                       wall    2.23 user   10.21 sys   5.89 rss    351 MB rc 0
+RUN lustre chr1 T16 v8                       wall    1.98 user    4.39 sys   7.43 rss    301 MB rc 0
+      o:map        0.238s
+      o:check      0.024s
+      o:map        0.000s
+      o:check      0.000s
+      c:setup      0.541s
+      c:worker 14 units   22 busy   0.901 end   0.902
+      c:worker  0 units   37 busy   0.902 end   0.902
+      c:worker 11 units   28 busy   0.902 end   0.903
+      c:worker  2 units   16 busy   0.905 end   0.905
+      c:worker 10 units   26 busy   0.907 end   0.907
+      c:worker  4 units   19 busy   0.908 end   0.909
+      c:worker  9 units   25 busy   0.910 end   0.911
+      c:worker  7 units   17 busy   0.911 end   0.911
+      c:worker  5 units   27 busy   0.914 end   0.915
+      c:worker 15 units   21 busy   0.915 end   0.915
+      c:worker  1 units   19 busy   0.915 end   0.915
+      c:worker  3 units   25 busy   0.920 end   0.920
+      c:worker  6 units   24 busy   0.926 end   0.926
+      c:worker 12 units   18 busy   0.933 end   0.933
+      c:worker 13 units   25 busy   0.933 end   0.933
+      c:worker  8 units   19 busy   0.938 end   0.938
+      c:units 368 in 16 parts, most buffered 0 MB
+      c:merge      0.938s
+      c:stubs      0.189s
+      c:hists      0.004s
+RUN lustre chr1 T16 v10                      wall    1.32 user    4.19 sys   6.08 rss    299 MB rc 0
+      o:map        0.230s
+      o:check      0.026s
+      o:map        0.000s
+      o:check      0.000s
+      c:setup      0.007s
+      c:worker 11 units   29 busy   0.799 end   0.800
+      c:worker  5 units   30 busy   0.803 end   0.804
+      c:worker 15 units   27 busy   0.805 end   0.806
+      c:worker  2 units   15 busy   0.808 end   0.809
+      c:worker  4 units   25 busy   0.811 end   0.811
+      c:worker  0 units   28 busy   0.813 end   0.813
+      c:worker  8 units   25 busy   0.814 end   0.814
+      c:worker 14 units    6 busy   0.816 end   0.816
+      c:worker  6 units   14 busy   0.817 end   0.817
+      c:worker 12 units    8 busy   0.817 end   0.817
+      c:worker 10 units   19 busy   0.821 end   0.821
+      c:worker  9 units   30 busy   0.825 end   0.825
+      c:worker 13 units   28 busy   0.827 end   0.828
+      c:worker  7 units   27 busy   0.829 end   0.830
+      c:worker  1 units   27 busy   0.830 end   0.830
+      c:worker  3 units   30 busy   0.831 end   0.832
+      c:units 368 in 16 parts, most buffered 0 MB
+      c:merge      0.832s
+      c:stubs      0.178s
+      c:hists      0.004s
+RUN lustre chr1 T16 base                     wall    3.00 user    8.19 sys   6.27 rss    620 MB rc 0
+RUN lustre chr1 T16 fk                       wall    2.41 user   10.19 sys   5.51 rss    351 MB rc 0
+RUN lustre chr1 T16 base                     wall    3.31 user    8.44 sys   6.44 rss    620 MB rc 0
+RUN lustre chr1 T16 v10                      wall    1.32 user    4.24 sys   5.54 rss    301 MB rc 0
+      o:map        0.243s
+      o:check      0.047s
+      o:map        0.000s
+      o:check      0.000s
+      c:setup      0.007s
+      c:worker 11 units   28 busy   0.761 end   0.761
+      c:worker 10 units   24 busy   0.761 end   0.761
+      c:worker  5 units   31 busy   0.762 end   0.762
+      c:worker 15 units   28 busy   0.763 end   0.764
+      c:worker 13 units   23 busy   0.765 end   0.766
+      c:worker  6 units   14 busy   0.767 end   0.768
+      c:worker  0 units   24 busy   0.771 end   0.771
+      c:worker 14 units   11 busy   0.776 end   0.776
+      c:worker  3 units   28 busy   0.780 end   0.781
+      c:worker  8 units   27 busy   0.781 end   0.781
+      c:worker  4 units   25 busy   0.783 end   0.783
+      c:worker 12 units    8 busy   0.784 end   0.784
+      c:worker  1 units   26 busy   0.786 end   0.786
+      c:worker  7 units   27 busy   0.787 end   0.788
+      c:worker  2 units   19 busy   0.787 end   0.788
+      c:worker  9 units   25 busy   0.793 end   0.793
+      c:units 368 in 16 parts, most buffered 0 MB
+      c:merge      0.794s
+      c:stubs      0.188s
+      c:hists      0.003s
+RUN lustre chr1 T16 v8                       wall    1.86 user    4.41 sys   6.68 rss    304 MB rc 0
+      o:map        0.252s
+      o:check      0.024s
+      o:map        0.000s
+      o:check      0.000s
+      c:setup      0.514s
+      c:worker  3 units   16 busy   0.800 end   0.800
+      c:worker  8 units   26 busy   0.802 end   0.802
+      c:worker  9 units   26 busy   0.802 end   0.802
+      c:worker 12 units   21 busy   0.803 end   0.803
+      c:worker  2 units   21 busy   0.803 end   0.804
+      c:worker  6 units   16 busy   0.804 end   0.805
+      c:worker 13 units   18 busy   0.805 end   0.805
+      c:worker  1 units   25 busy   0.806 end   0.806
+      c:worker  0 units   25 busy   0.806 end   0.806
+      c:worker 14 units   27 busy   0.807 end   0.808
+      c:worker 11 units   23 busy   0.807 end   0.808
+      c:worker  4 units   23 busy   0.811 end   0.811
+      c:worker  5 units   24 busy   0.811 end   0.812
+      c:worker 15 units   19 busy   0.813 end   0.814
+      c:worker 10 units   25 busy   0.830 end   0.830
+      c:worker  7 units   33 busy   0.832 end   0.833
+      c:units 368 in 16 parts, most buffered 0 MB
+      c:merge      0.833s
+      c:stubs      0.179s
+      c:hists      0.014s
+### done 13:26:13
+#### mmkt_cr7.531270
+host node-14-09  AMD EPYC 7713 64-Core Processor, 8 threads, reads /lustre/scratch122/tol/data/d/8/7/6/7/4/Malva_sylvestris/genomic_data/ddMalSylv1/pacbio/fasta/m84047_250109_115558_s1.ccs.bc2026.trim.fasta.gz
+RUN before                   wall  161.67 user   733.67 sys  157.66 rss  25906 MB rc 0
+      mmkt: 888381857 distinct 31-mers, 26764506641 instances
+      mmkt: read and count 151.10s, write 9.18s, total 160.27s on 8 threads, peak memory 26.53 GB
+      gather        16.75s  (1 times)
+      hashadd       50.87s  (48 times)
+      hist           0.24s  (1 times)
+      pass1         31.49s  (50 times)
+      scatter       40.38s  (50 times)
+      sortmerge      4.49s  (2 times)
+      tohash         6.64s  (1 times)
+      w:index        0.64s  (1 times)
+      w:parts        8.02s  (1 times)
+      w:stub         0.20s  (1 times)
+      hist  32debe0a0beb7bcdd671d92d8fc9169f
+      table d7accc88abffbed74e8da955a7b41a51
+RUN wide                     wall  155.70 user   738.84 sys  155.68 rss  25601 MB rc 0
+      mmkt: 888381857 distinct 31-mers, 26764506641 instances
+      mmkt: read and count 145.67s, write 8.53s, total 154.20s on 8 threads, peak memory 26.22 GB
+      gather        19.64s  (1 times)
+      hashadd       54.73s  (48 times)
+      hist           0.39s  (1 times)
+      pass1         18.30s  (50 times)
+      scatter       42.50s  (50 times)
+      sortmerge      4.86s  (2 times)
+      tohash         5.21s  (1 times)
+      w:index        0.90s  (1 times)
+      w:parts        6.92s  (1 times)
+      w:stub         0.17s  (1 times)
+      hist  32debe0a0beb7bcdd671d92d8fc9169f
+      table d7accc88abffbed74e8da955a7b41a51
+RUN pack                     wall  178.53 user   703.39 sys  156.64 rss  19831 MB rc 0
+      mmkt: 888381857 distinct 31-mers, 26764506641 instances
+      mmkt: read and count 168.27s, write 8.33s, total 176.61s on 8 threads, peak memory 20.31 GB
+      gather        16.81s  (1 times)
+      hashadd       65.89s  (48 times)
+      hist           0.26s  (1 times)
+      pass1         20.04s  (50 times)
+      scatter       53.69s  (50 times)
+      sortmerge      4.01s  (2 times)
+      tohash         7.56s  (1 times)
+      w:index        1.35s  (1 times)
+      w:parts        6.26s  (1 times)
+      w:stub         0.21s  (1 times)
+      hist  32debe0a0beb7bcdd671d92d8fc9169f
+      table d7accc88abffbed74e8da955a7b41a51
+RUN pack7                    wall  161.17 user   727.45 sys  131.52 rss  18621 MB rc 0
+      mmkt: 888381857 distinct 31-mers, 26764506641 instances
+      mmkt: read and count 151.49s, write 8.08s, total 159.56s on 8 threads, peak memory 19.07 GB
+      gather        18.09s  (1 times)
+      hashadd       57.35s  (48 times)
+      hist           0.39s  (1 times)
+      pass1         20.54s  (50 times)
+      scatter       44.80s  (50 times)
+      sortmerge      3.90s  (2 times)
+      tohash         6.43s  (1 times)
+      w:index        1.06s  (1 times)
+      w:parts        6.19s  (1 times)
+      w:stub         0.17s  (1 times)
+      hist  32debe0a0beb7bcdd671d92d8fc9169f
+      table d7accc88abffbed74e8da955a7b41a51
+RUN wide7                    wall  185.20 user   709.43 sys  146.34 rss  23738 MB rc 0
+      mmkt: 888381857 distinct 31-mers, 26764506641 instances
+      mmkt: read and count 175.45s, write 8.15s, total 183.59s on 8 threads, peak memory 24.31 GB
+      gather        17.41s  (1 times)
+      hashadd       72.44s  (48 times)
+      hist           0.32s  (1 times)
+      pass1         20.39s  (50 times)
+      scatter       55.19s  (50 times)
+      sortmerge      4.07s  (2 times)
+      tohash         5.42s  (1 times)
+      w:index        0.81s  (1 times)
+      w:parts        6.98s  (1 times)
+      w:stub         0.25s  (1 times)
+      hist  32debe0a0beb7bcdd671d92d8fc9169f
+      table d7accc88abffbed74e8da955a7b41a51
+#### mmkt_cr8.536704
+host node-14-22  AMD EPYC 7713 64-Core Processor, 8 threads, reads /lustre/scratch122/tol/data/d/8/7/6/7/4/Malva_sylvestris/genomic_data/ddMalSylv1/pacbio/fasta/m84047_250109_115558_s1.ccs.bc2026.trim.fasta.gz
+RUN wide                     wall  110.28 user   630.28 sys   70.00 rss  25640 MB rc 0
+      mmkt: 888381857 distinct 31-mers, 26764506641 instances
+      mmkt: read and count 102.42s, write 6.88s, total 109.30s on 8 threads, peak memory 26.26 GB
+      gather        12.01s  (1 times)
+      hashadd       33.79s  (48 times)
+      hist           0.29s  (1 times)
+      pass1         14.19s  (50 times)
+      scatter       33.97s  (50 times)
+      sortmerge      3.53s  (2 times)
+      tohash         4.60s  (1 times)
+      w:index        0.41s  (1 times)
+      w:parts        5.65s  (1 times)
+      w:stub         0.14s  (1 times)
+      peak 25.04 GiB, reached by the end of hashadd
+      rss gather      15.67
+      rss hashadd     25.04
+      rss hist        15.57
+      rss pass1       24.97
+      rss scatter     24.98
+      rss sortmerge   11.03
+      rss tohash      21.62
+      rss w:index      9.04
+      rss w:parts      9.15
+      rss w:stub       9.15
+      hist  32debe0a0beb7bcdd671d92d8fc9169f
+      table d7accc88abffbed74e8da955a7b41a51
+RUN pack7                    wall  111.33 user   628.44 sys   77.58 rss  18162 MB rc 0
+      mmkt: 888381857 distinct 31-mers, 26764506641 instances
+      mmkt: read and count 102.36s, write 7.27s, total 109.63s on 8 threads, peak memory 18.60 GB
+      gather        10.29s  (1 times)
+      hashadd       33.06s  (48 times)
+      hist           0.23s  (1 times)
+      pass1         14.34s  (50 times)
+      scatter       35.41s  (50 times)
+      sortmerge      3.60s  (2 times)
+      tohash         5.41s  (1 times)
+      w:index        0.54s  (1 times)
+      w:parts        6.21s  (1 times)
+      w:stub         0.15s  (1 times)
+      peak 17.74 GiB, reached by the end of gather
+      rss gather      16.91
+      rss hashadd     16.59
+      rss hist        16.79
+      rss pass1       16.51
+      rss scatter     16.51
+      rss sortmerge   11.02
+      rss tohash      15.38
+      rss w:index     13.54
+      rss w:parts     13.59
+      rss w:stub      13.59
+      hist  32debe0a0beb7bcdd671d92d8fc9169f
+      table d7accc88abffbed74e8da955a7b41a51
+RUN pack7m2                  wall  112.88 user   643.35 sys   76.64 rss  18167 MB rc 0
+      mmkt: 888381857 distinct 31-mers, 26764506641 instances
+      mmkt: read and count 104.95s, write 6.05s, total 111.01s on 8 threads, peak memory 18.60 GB
+      gather        11.04s  (1 times)
+      hashadd       39.74s  (98 times)
+      hist           0.21s  (1 times)
+      pass1         14.03s  (100 times)
+      scatter       34.31s  (100 times)
+      sortmerge      1.92s  (2 times)
+      tohash         3.63s  (1 times)
+      w:index        0.38s  (1 times)
+      w:parts        5.47s  (1 times)
+      w:stub         0.15s  (1 times)
+      peak 17.74 GiB, reached by the end of gather
+      rss gather      16.86
+      rss hashadd     14.33
+      rss hist        16.81
+      rss pass1       14.33
+      rss scatter     14.33
+      rss sortmerge    6.11
+      rss tohash       9.38
+      rss w:index     14.26
+      rss w:parts     14.40
+      rss w:stub      14.40
+      hist  32debe0a0beb7bcdd671d92d8fc9169f
+      table d7accc88abffbed74e8da955a7b41a51
+RUN pack7m1                  wall  216.96 user  1486.65 sys   71.88 rss  16465 MB rc 0
+      mmkt: 888381857 distinct 31-mers, 26764506641 instances
+      mmkt: read and count 208.83s, write 6.89s, total 215.72s on 8 threads, peak memory 16.86 GB
+      gather         2.62s  (1 times)
+      hist           0.25s  (1 times)
+      pass1         14.60s  (199 times)
+      scatter       34.16s  (397 times)
+      sortmerge    156.92s  (397 times)
+      w:index        0.79s  (1 times)
+      w:parts        5.80s  (1 times)
+      w:stub         0.21s  (1 times)
+      peak 16.08 GiB, reached by the end of gather
+      rss gather      15.49
+      rss hist        15.25
+      rss pass1       13.58
+      rss scatter     13.61
+      rss sortmerge   13.61
+      rss w:index      8.99
+      rss w:parts      9.14
+      rss w:stub       9.14
+      hist  32debe0a0beb7bcdd671d92d8fc9169f
+      table d7accc88abffbed74e8da955a7b41a51
+RUN wide_b                   wall  118.79 user   627.48 sys   92.13 rss  25762 MB rc 0
+      mmkt: 888381857 distinct 31-mers, 26764506641 instances
+      mmkt: read and count 111.04s, write 6.62s, total 117.65s on 8 threads, peak memory 26.38 GB
+      gather        11.92s  (1 times)
+      hashadd       32.83s  (48 times)
+      hist           0.26s  (1 times)
+      pass1         24.34s  (50 times)
+      scatter       33.42s  (50 times)
+      sortmerge      3.76s  (2 times)
+      tohash         4.44s  (1 times)
+      w:index        0.36s  (1 times)
+      w:parts        5.50s  (1 times)
+      w:stub         0.18s  (1 times)
+      peak 25.16 GiB, reached by the end of hashadd
+      rss gather      13.77
+      rss hashadd     25.16
+      rss hist        13.65
+      rss pass1       25.11
+      rss scatter     25.11
+      rss sortmerge   11.03
+      rss tohash      21.66
+      rss w:index      8.92
+      rss w:parts      9.05
+      rss w:stub       9.05
+      hist  32debe0a0beb7bcdd671d92d8fc9169f
+      table d7accc88abffbed74e8da955a7b41a51
+RUN pack7_b                  wall  110.21 user   625.68 sys   83.66 rss  18568 MB rc 0
+      mmkt: 888381857 distinct 31-mers, 26764506641 instances
+      mmkt: read and count 101.67s, write 6.93s, total 108.60s on 8 threads, peak memory 19.01 GB
+      gather        10.66s  (1 times)
+      hashadd       32.67s  (48 times)
+      hist           0.24s  (1 times)
+      pass1         15.07s  (50 times)
+      scatter       33.71s  (50 times)
+      sortmerge      3.96s  (2 times)
+      tohash         5.33s  (1 times)
+      w:index        0.47s  (1 times)
+      w:parts        5.85s  (1 times)
+      w:stub         0.16s  (1 times)
+      peak 18.13 GiB, reached by the end of gather
+      rss gather      16.78
+      rss hashadd     16.57
+      rss hist        16.67
+      rss pass1       16.51
+      rss scatter     16.51
+      rss sortmerge   11.01
+      rss tohash      15.17
+      rss w:index     12.73
+      rss w:parts     12.74
+      rss w:stub      12.74
+      hist  32debe0a0beb7bcdd671d92d8fc9169f
+      table d7accc88abffbed74e8da955a7b41a51
+#### mmkt_cr9.539597
+host node-13-26  AMD EPYC 7713 64-Core Processor, 8 threads, reads /lustre/scratch122/tol/data/d/8/7/6/7/4/Malva_sylvestris/genomic_data/ddMalSylv1/pacbio/fasta/m84047_250109_115558_s1.ccs.bc2026.trim.fasta.gz
+RUN wide                     wall  183.09 user   707.90 sys  206.64 rss  27789 MB rc 0
+      mmkt: 888381857 distinct 31-mers, 26764506641 instances
+      mmkt: read and count 174.70s, write 6.83s, total 181.53s on 8 threads, peak memory 28.46 GB
+      gather        13.61s  (1 times)
+      hashadd       70.67s  (48 times)
+      hist           0.27s  (1 times)
+      pass1         18.45s  (50 times)
+      scatter       52.83s  (50 times)
+      sortmerge      4.53s  (2 times)
+      tohash        14.31s  (1 times)
+      w:index        0.70s  (1 times)
+      w:parts        5.90s  (1 times)
+      w:stub         0.16s  (1 times)
+      peak 27.14 GiB, reached by the end of hashadd
+      rss gather      11.81
+      rss hashadd     27.13
+      rss hist        11.70
+      rss pass1       27.06
+      rss scatter     27.06
+      rss sortmerge   11.03
+      rss tohash      23.96
+      rss w:index      8.83
+      rss w:parts      8.98
+      rss w:stub       8.98
+      hist  32debe0a0beb7bcdd671d92d8fc9169f
+      table d7accc88abffbed74e8da955a7b41a51
+RUN pack                     wall  148.78 user   704.24 sys  148.01 rss  19036 MB rc 0
+      mmkt: 888381857 distinct 31-mers, 26764506641 instances
+      mmkt: read and count 140.07s, write 7.33s, total 147.39s on 8 threads, peak memory 19.49 GB
+      gather        13.29s  (1 times)
+      hashadd       51.78s  (48 times)
+      hist           0.30s  (1 times)
+      pass1         17.73s  (50 times)
+      scatter       43.74s  (50 times)
+      sortmerge      3.81s  (2 times)
+      tohash         9.39s  (1 times)
+      w:index        0.72s  (1 times)
+      w:parts        6.42s  (1 times)
+      w:stub         0.15s  (1 times)
+      peak 18.59 GiB, reached by the end of hashadd
+      rss gather      11.40
+      rss hashadd     18.59
+      rss hist        11.28
+      rss pass1       18.50
+      rss scatter     18.50
+      rss sortmerge   11.06
+      rss tohash      17.52
+      rss w:index      8.81
+      rss w:parts      8.96
+      rss w:stub       8.96
+      hist  32debe0a0beb7bcdd671d92d8fc9169f
+      table d7accc88abffbed74e8da955a7b41a51
+RUN packm2                   wall  158.46 user   722.42 sys  137.97 rss  15787 MB rc 0
+      mmkt: 888381857 distinct 31-mers, 26764506641 instances
+      mmkt: read and count 150.66s, write 6.64s, total 157.30s on 8 threads, peak memory 16.17 GB
+      gather        15.92s  (1 times)
+      hashadd       64.40s  (98 times)
+      hist           0.26s  (1 times)
+      pass1         16.85s  (100 times)
+      scatter       44.28s  (100 times)
+      sortmerge      2.01s  (2 times)
+      tohash         6.87s  (1 times)
+      w:index        0.74s  (1 times)
+      w:parts        5.72s  (1 times)
+      w:stub         0.14s  (1 times)
+      peak 15.42 GiB, reached by the end of hashadd
+      rss gather      10.21
+      rss hashadd     15.40
+      rss hist        10.17
+      rss pass1       15.39
+      rss scatter     15.39
+      rss sortmerge    6.11
+      rss tohash      10.72
+      rss w:index      8.68
+      rss w:parts      8.75
+      rss w:stub       8.75
+      hist  32debe0a0beb7bcdd671d92d8fc9169f
+      table d7accc88abffbed74e8da955a7b41a51
+RUN packm1                   wall  144.17 user   748.62 sys  147.97 rss  13578 MB rc 0
+      mmkt: 888381857 distinct 31-mers, 26764506641 instances
+      mmkt: read and count 136.67s, write 6.31s, total 142.98s on 8 threads, peak memory 13.90 GB
+      gather        11.16s  (1 times)
+      hashadd       65.77s  (393 times)
+      hist           0.42s  (1 times)
+      pass1         15.44s  (199 times)
+      scatter       39.25s  (397 times)
+      sortmerge      1.11s  (4 times)
+      tohash         3.35s  (1 times)
+      w:index        0.49s  (1 times)
+      w:parts        5.53s  (1 times)
+      w:stub         0.18s  (1 times)
+      peak 13.26 GiB, reached by the end of hashadd
+      rss gather       9.42
+      rss hashadd     13.24
+      rss hist         9.41
+      rss pass1       13.23
+      rss scatter     13.24
+      rss sortmerge    3.31
+      rss tohash       5.86
+      rss w:index      8.70
+      rss w:parts      8.83
+      rss w:stub       8.83
+      hist  32debe0a0beb7bcdd671d92d8fc9169f
+      table d7accc88abffbed74e8da955a7b41a51
+RUN pack_b                   wall  144.84 user   710.95 sys  160.23 rss  19546 MB rc 0
+      mmkt: 888381857 distinct 31-mers, 26764506641 instances
+      mmkt: read and count 136.17s, write 7.39s, total 143.56s on 8 threads, peak memory 20.02 GB
+      gather        14.04s  (1 times)
+      hashadd       49.15s  (48 times)
+      hist           0.48s  (1 times)
+      pass1         16.79s  (50 times)
+      scatter       42.08s  (50 times)
+      sortmerge      4.54s  (2 times)
+      tohash         9.07s  (1 times)
+      w:index        1.07s  (1 times)
+      w:parts        5.95s  (1 times)
+      w:stub         0.21s  (1 times)
+      peak 19.09 GiB, reached by the end of hashadd
+      rss gather      11.89
+      rss hashadd     19.08
+      rss hist        11.77
+      rss pass1       18.99
+      rss scatter     18.99
+      rss sortmerge   11.04
+      rss tohash      17.69
+      rss w:index      9.06
+      rss w:parts      9.19
+      rss w:stub       9.19
+      hist  32debe0a0beb7bcdd671d92d8fc9169f
+      table d7accc88abffbed74e8da955a7b41a51
+RUN wide_b                   wall  155.32 user   725.23 sys  215.27 rss  27428 MB rc 0
+      mmkt: 888381857 distinct 31-mers, 26764506641 instances
+      mmkt: read and count 146.80s, write 7.16s, total 153.96s on 8 threads, peak memory 28.09 GB
+      gather        12.93s  (1 times)
+      hashadd       55.82s  (48 times)
+      hist           0.40s  (1 times)
+      pass1         17.18s  (50 times)
+      scatter       43.47s  (50 times)
+      sortmerge      3.71s  (2 times)
+      tohash        13.27s  (1 times)
+      w:index        0.62s  (1 times)
+      w:parts        5.88s  (1 times)
+      w:stub         0.26s  (1 times)
+      peak 26.79 GiB, reached by the end of hashadd
+      rss gather      11.46
+      rss hashadd     26.78
+      rss hist        11.34
+      rss pass1       26.70
+      rss scatter     26.70
+      rss sortmerge   11.01
+      rss tohash      23.61
+      rss w:index      9.23
+      rss w:parts      9.32
+      rss w:stub       9.32
+      hist  32debe0a0beb7bcdd671d92d8fc9169f
+      table d7accc88abffbed74e8da955a7b41a51
+#### mmkt_cmpm.537269
+## count
+k21_T1: hist=same stub=same entries=same part=same
+k21_T4: hist=same stub=same entries=same
+k31_T1: hist=same stub=same entries=same part=same
+k31_T4: hist=same stub=same entries=same
+## count, two files
+k31_T4: hist=same stub=same entries=same
+## profiles
+k21_T1_self: -A=same -z=same -A -z=same report=same hist=same
+k21_T1_rel: -A=same -z=same -A -z=same report=same
+k21_T4_self: -A=same -z=same -A -z=same report=same hist=same
+k21_T4_rel: -A=same -z=same -A -z=same report=same
+k31_T1_self: -A=same -z=same -A -z=same report=same hist=same
+k31_T1_rel: -A=same -z=same -A -z=same report=same
+k31_T4_self: -A=same -z=same -A -z=same report=same hist=same
+k31_T4_rel: -A=same -z=same -A -z=same report=same
+## logex k31
+T1 -h: 25 expressions checked
+T1 -H: 25 expressions checked
+T1 -h2:9: 25 expressions checked
+T1 -h40: 25 expressions checked
+T1 -h1:1: 25 expressions checked
+T4 -h: 25 expressions checked
+T4 -H: 25 expressions checked
+T4 -h2:9: 25 expressions checked
+T4 -h40: 25 expressions checked
+T4 -h1:1: 25 expressions checked
+T7 -h: 25 expressions checked
+T7 -H: 25 expressions checked
+T7 -h2:9: 25 expressions checked
+T7 -h40: 25 expressions checked
+T7 -h1:1: 25 expressions checked
+## logex k17
+T4 -h: 25 expressions checked
+T4 -H: 25 expressions checked
+T4 -h2:9: 25 expressions checked
+T4 -h40: 25 expressions checked
+T4 -h1:1: 25 expressions checked
+## merge
+two tables '-ht -T1' vs Logex: same (31386425 entries)
+two tables '-ht -T3 -#2' vs Logex: same (31386425 entries)
+'-t' all: same (66693490 entries)
+'-h' all: same (66693490 entries)
+'-ht' all: same (66693490 entries)
+'-ht -T1' all: same (66693490 entries)
+'-ht -T3' all: same (66693490 entries)
+'-t -T2 -#3' all: same (66693490 entries)
+'-ht -T4 -#2' all: same (66693490 entries)
+'-t -T2 -S1of3' all: same (22248927 entries)
+'-t -T2 -S2of3' all: same (22216516 entries)
+'-ht -T3 -S3of3' all: same (22228047 entries)
+#### mmkt_cr10.542269
+host node-11-2-3  Intel(R) Xeon(R) Gold 6242 CPU @ 2.80GHz, 8 threads, reads /lustre/scratch122/tol/data/d/8/7/6/7/4/Malva_sylvestris/genomic_data/ddMalSylv1/pacbio/fasta/m84047_250109_115558_s1.ccs.bc2026.trim.fasta.gz
+RUN shrink                   wall  156.68 user   877.29 sys  125.39 rss  18118 MB rc 0
+      mmkt: 888381857 distinct 31-mers, 26764506641 instances
+      mmkt: read and count 150.17s, write 5.56s, total 155.73s on 8 threads, peak memory 18.55 GB
+      gather        17.64s  (1 times)
+      hashadd       60.36s  (192 times)
+      hist           0.23s  (1 times)
+      pass1         22.57s  (50 times)
+      scatter       34.39s  (194 times)
+      sortmerge      5.68s  (2 times)
+      tohash         9.23s  (1 times)
+      w:index        0.66s  (1 times)
+      w:parts        4.51s  (1 times)
+      w:stub         0.11s  (1 times)
+      peak 17.69 GiB, reached by the end of tohash
+      rss gather      11.82
+      rss hashadd     16.01
+      rss hist        11.69
+      rss pass1       15.92
+      rss scatter     16.01
+      rss sortmerge   11.03
+      rss tohash      17.67
+      rss w:index      8.73
+      rss w:parts      8.86
+      rss w:stub       8.86
+      hist  32debe0a0beb7bcdd671d92d8fc9169f
+      table d7accc88abffbed74e8da955a7b41a51
+RUN full                     wall  145.31 user   843.61 sys  131.16 rss  19413 MB rc 0
+      mmkt: 888381857 distinct 31-mers, 26764506641 instances
+      mmkt: read and count 139.01s, write 5.51s, total 144.53s on 8 threads, peak memory 19.88 GB
+      gather        15.79s  (1 times)
+      hashadd       56.20s  (48 times)
+      hist           0.30s  (1 times)
+      pass1         20.42s  (50 times)
+      scatter       33.37s  (50 times)
+      sortmerge      4.91s  (2 times)
+      tohash         8.02s  (1 times)
+      w:index        0.65s  (1 times)
+      w:parts        4.66s  (1 times)
+      w:stub         0.10s  (1 times)
+      peak 18.96 GiB, reached by the end of hashadd
+      rss gather      11.77
+      rss hashadd     18.96
+      rss hist        11.64
+      rss pass1       18.87
+      rss scatter     18.87
+      rss sortmerge   11.04
+      rss tohash      17.56
+      rss w:index      8.86
+      rss w:parts      8.99
+      rss w:stub       8.99
+      hist  32debe0a0beb7bcdd671d92d8fc9169f
+      table d7accc88abffbed74e8da955a7b41a51
+RUN shrink_b                 wall  151.79 user   867.35 sys  119.10 rss  18338 MB rc 0
+      mmkt: 888381857 distinct 31-mers, 26764506641 instances
+      mmkt: read and count 145.45s, write 5.52s, total 150.96s on 8 threads, peak memory 18.78 GB
+      gather        16.01s  (1 times)
+      hashadd       59.68s  (192 times)
+      hist           0.29s  (1 times)
+      pass1         20.94s  (50 times)
+      scatter       34.09s  (194 times)
+      sortmerge      5.84s  (2 times)
+      tohash         8.54s  (1 times)
+      w:index        0.63s  (1 times)
+      w:parts        4.49s  (1 times)
+      w:stub         0.18s  (1 times)
+      peak 17.91 GiB, reached by the end of tohash
+      rss gather      11.88
+      rss hashadd     16.07
+      rss hist        11.76
+      rss pass1       15.98
+      rss scatter     16.07
+      rss sortmerge   11.03
+      rss tohash      17.67
+      rss w:index      8.86
+      rss w:parts      9.00
+      rss w:stub       9.00
+      hist  32debe0a0beb7bcdd671d92d8fc9169f
+      table d7accc88abffbed74e8da955a7b41a51
+RUN full_b                   wall  151.89 user   859.20 sys  140.79 rss  19110 MB rc 0
+      mmkt: 888381857 distinct 31-mers, 26764506641 instances
+      mmkt: read and count 144.98s, write 6.07s, total 151.04s on 8 threads, peak memory 19.57 GB
+      gather        17.95s  (1 times)
+      hashadd       57.79s  (48 times)
+      hist           0.39s  (1 times)
+      pass1         21.54s  (50 times)
+      scatter       34.44s  (50 times)
+      sortmerge      4.78s  (2 times)
+      tohash         8.06s  (1 times)
+      w:index        0.75s  (1 times)
+      w:parts        5.13s  (1 times)
+      w:stub         0.09s  (1 times)
+      peak 18.66 GiB, reached by the end of hashadd
+      rss gather      11.47
+      rss hashadd     18.66
+      rss hist        11.35
+      rss pass1       18.57
+      rss scatter     18.57
+      rss sortmerge   11.02
+      rss tohash      17.38
+      rss w:index      9.11
+      rss w:parts      9.22
+      rss w:stub       9.22
+      hist  32debe0a0beb7bcdd671d92d8fc9169f
+      table d7accc88abffbed74e8da955a7b41a51
+#### mmkt_cr11.543837
+host node-11-2-1  Intel(R) Xeon(R) Gold 6242 CPU @ 2.80GHz, 8 threads, reads /lustre/scratch122/tol/data/d/8/7/6/7/4/Malva_sylvestris/genomic_data/ddMalSylv1/pacbio/fasta/m84047_250109_115558_s1.ccs.bc2026.trim.fasta.gz
+RUN final                    wall  137.14 user   754.04 sys  114.38 rss  16415 MB rc 0
+      mmkt: 888381857 distinct 31-mers, 26764506641 instances
+      mmkt: read and count 129.84s, write 6.10s, total 135.94s on 8 threads, peak memory 16.81 GB
+      gather        17.38s  (1 times)
+      hashadd       52.70s  (192 times)
+      hist           0.20s  (1 times)
+      pass1         16.98s  (50 times)
+      scatter       29.30s  (194 times)
+      sortmerge      4.21s  (2 times)
+      tohash         9.03s  (1 times)
+      w:index        0.72s  (1 times)
+      w:parts        4.99s  (1 times)
+      w:stub         0.20s  (1 times)
+      peak 16.03 GiB, reached by the end of hashadd
+      rss gather      11.83
+      rss hashadd     16.02
+      rss hist        11.70
+      rss pass1       15.93
+      rss scatter     16.02
+      rss sortmerge   11.04
+      rss tohash      12.35
+      rss w:index      8.92
+      rss w:parts      9.05
+      rss w:stub       9.05
+      hist  32debe0a0beb7bcdd671d92d8fc9169f
+      table d7accc88abffbed74e8da955a7b41a51
+RUN fullfill                 wall  138.22 user   761.25 sys  124.72 rss  19416 MB rc 0
+      mmkt: 888381857 distinct 31-mers, 26764506641 instances
+      mmkt: read and count 132.06s, write 5.27s, total 137.33s on 8 threads, peak memory 19.88 GB
+      gather        20.42s  (1 times)
+      hashadd       51.97s  (48 times)
+      hist           0.32s  (1 times)
+      pass1         18.15s  (50 times)
+      scatter       29.26s  (50 times)
+      sortmerge      4.23s  (2 times)
+      tohash         7.67s  (1 times)
+      w:index        0.80s  (1 times)
+      w:parts        4.23s  (1 times)
+      w:stub         0.14s  (1 times)
+      peak 18.96 GiB, reached by the end of hashadd
+      rss gather      11.77
+      rss hashadd     18.96
+      rss hist        11.65
+      rss pass1       18.87
+      rss scatter     18.87
+      rss sortmerge   11.03
+      rss tohash      16.30
+      rss w:index      8.93
+      rss w:parts      9.08
+      rss w:stub       9.08
+      hist  32debe0a0beb7bcdd671d92d8fc9169f
+      table d7accc88abffbed74e8da955a7b41a51
+RUN final_b                  wall  147.51 user   820.47 sys  117.96 rss  16523 MB rc 0
+      mmkt: 888381857 distinct 31-mers, 26764506641 instances
+      mmkt: read and count 140.55s, write 5.73s, total 146.29s on 8 threads, peak memory 16.92 GB
+      gather        17.45s  (1 times)
+      hashadd       57.72s  (192 times)
+      hist           0.34s  (1 times)
+      pass1         18.56s  (50 times)
+      scatter       31.48s  (194 times)
+      sortmerge      4.49s  (2 times)
+      tohash        10.48s  (1 times)
+      w:index        0.64s  (1 times)
+      w:parts        4.63s  (1 times)
+      w:stub         0.15s  (1 times)
+      peak 16.14 GiB, reached by the end of hashadd
+      rss gather      11.93
+      rss hashadd     16.12
+      rss hist        11.81
+      rss pass1       16.03
+      rss scatter     16.12
+      rss sortmerge   11.05
+      rss tohash      12.65
+      rss w:index      8.93
+      rss w:parts      9.07
+      rss w:stub       9.07
+      hist  32debe0a0beb7bcdd671d92d8fc9169f
+      table d7accc88abffbed74e8da955a7b41a51
+RUN fullfill_b               wall  156.99 user   851.02 sys  140.93 rss  19159 MB rc 0
+      mmkt: 888381857 distinct 31-mers, 26764506641 instances
+      mmkt: read and count 149.73s, write 6.15s, total 155.89s on 8 threads, peak memory 19.62 GB
+      gather        20.01s  (1 times)
+      hashadd       60.77s  (48 times)
+      hist           0.26s  (1 times)
+      pass1         20.18s  (50 times)
+      scatter       34.74s  (50 times)
+      sortmerge      5.09s  (2 times)
+      tohash         8.67s  (1 times)
+      w:index        0.83s  (1 times)
+      w:parts        5.03s  (1 times)
+      w:stub         0.21s  (1 times)
+      peak 18.71 GiB, reached by the end of hashadd
+      rss gather      11.52
+      rss hashadd     18.71
+      rss hist        11.40
+      rss pass1       18.62
+      rss scatter     18.62
+      rss sortmerge   11.04
+      rss tohash      16.06
+      rss w:index      9.05
+      rss w:parts      9.20
+      rss w:stub       9.20
+      hist  32debe0a0beb7bcdd671d92d8fc9169f
+      table d7accc88abffbed74e8da955a7b41a51

@@ -227,6 +227,25 @@ See bottom of this file and `~/hub/projects/mmkt.md`.
     with a huge H allocated per worker (H2), a space between Logex filters
     (L1), FastK's option error texts (E1-E4). Eight FastK bugs (FK-35..42).
 
+- 2026-12-03: performance pass (plan: reports/perf_scope.pdf; results:
+  reports/perf_results.pdf, logs in reports/perf_results/runs.txt).
+  - Counting scans the input once, in fills of at most `--mem`; after any
+    fill but the first, if a quarter of the merged k-mers were repeats, each
+    bucket's counts become a hash table (8-byte slots: suffix bits and a
+    count field, overflow carried to a side map; at most 7/8 full; own mmap)
+    and fills shrink to 1 GB. Files are read in batches as they are counted
+    (k-1 bases carried over a cut record). Reading parses chunks on all
+    threads. Knobs: MMKT_HASH, MMKT_PACK, MMKT_LOAD, MMKT_HASHFILL,
+    MMKT_STREAM, MMKT_RSS, MMKT_TIMING.
+  - ddMalSylv1 HiFi 26.8 Gb, k31, T8: 131-148 s vs FastK 322 s (before:
+    911 vs 436 at T7); peak 51 -> 16 GiB (FastK 9). Assembly 604 Mb k31:
+    2.8-3.2x FastK at T1, 4.0-4.5x at T8. Logex 1.7-3.0x FastK (work units
+    with stealing, pread streams, mapped stub). -p:TABLE with a small query
+    against the reads table 0.6-4.1 s (was 6-15; FastK 36-49).
+  - Not done: super-mer bins (breaks the bucket layout; hashing removed the
+    repeat cost), 2-bit input (input no longer held), reusing the scatter
+    between count and self -p (~3% at T1).
+
 ## Deliberate differences from FastK
 
 From the review in notes/fastk_review.md (FK-nn / M-n there); results are
