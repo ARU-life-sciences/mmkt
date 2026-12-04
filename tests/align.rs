@@ -196,7 +196,7 @@ fn files(name: &str) -> Files {
 }
 
 fn read(path: &Path, threads: usize, reference: Option<&Path>) -> mmkt::Result<Sequences> {
-    Sequences::read_files_with(&[path], &ReadOptions { threads, reference: reference.map(Path::to_path_buf) })
+    Sequences::read_files_with(&[path], &ReadOptions { threads, reference: reference.map(Path::to_path_buf), ..Default::default() })
 }
 
 #[test]
@@ -248,6 +248,44 @@ fn counted_as_the_same_reads_in_fasta() {
             twice.push(s);
         }
         assert_same(&both, &c().count(&twice).unwrap(), "in.bam + ur30.cram");
+    }
+}
+
+#[test]
+fn hoco_and_skip_as_in_fasta() {
+    // FastK's -c and -bc on alignment records: each record's bases (after
+    // SAM's base table) compressed, then the prefix dropped
+    let f = files("hoco");
+    let fa = f.d.join("ref.fa");
+    let changed = |s: &Sequences, hoco: bool, skip: usize| {
+        let mut s = s.clone();
+        if hoco {
+            s.hoco();
+        }
+        s.skip(skip);
+        s
+    };
+    for (hoco, skip) in [(true, 0), (false, 40), (true, 9)] {
+        let opts = |threads| ReadOptions { threads, reference: Some(fa.clone()), hoco, skip };
+        for threads in [1, 4] {
+            for (name, expect) in [("in.sam", &f.expect_sam), ("in.bam", &f.expect), ("in31.cram", &f.expect)] {
+                let got = Sequences::read_files_with(&[f.d.join(name)], &opts(threads)).unwrap();
+                let tag = format!("{name}, hoco {hoco}, skip {skip}, {threads} threads");
+                assert_eq!(upper(&got), upper(&changed(expect, hoco, skip)), "{tag}");
+            }
+        }
+        // counted as read, in batches too
+        for small in [false, true] {
+            let c = || {
+                let c = Counter::new(K).unwrap().threads(3).hoco(hoco).skip(skip).reference(&fa);
+                if small { c.memory(1 << 20) } else { c }
+            };
+            let want = Counter::new(K).unwrap().threads(3).count(&changed(&f.expect, hoco, skip)).unwrap();
+            assert_same(&c().count_files(&[f.d.join("in.bam")]).unwrap(), &want, "in.bam");
+            assert_same(&c().count_files(&[f.d.join("in30.cram")]).unwrap(), &want, "in30.cram");
+            let want_sam = Counter::new(K).unwrap().threads(3).count(&changed(&f.expect_sam, hoco, skip)).unwrap();
+            assert_same(&c().count_files(&[f.d.join("in.sam.gz")]).unwrap(), &want_sam, "in.sam.gz");
+        }
     }
 }
 

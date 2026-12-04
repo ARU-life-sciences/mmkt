@@ -130,6 +130,14 @@ pub trait Sealed {
     fn fastk(&self) -> Option<&FastkTable> {
         None
     }
+
+    /// The counts in memory these are, if they are: the profile engine then
+    /// answers a bucket's queries through their own lookup index rather
+    /// than copying the bucket's k-mers out and indexing them again (which,
+    /// with the input profiled a batch at a time, was done once a batch).
+    fn in_memory(&self) -> Option<&crate::Counts> {
+        None
+    }
 }
 
 /// Scratch space for [`Sealed::segment`].
@@ -238,6 +246,9 @@ impl TableReading {
     }
 }
 
+/// Bytes of k-mer queries a profile round holds (fewer rounds are no faster).
+const PROFILE_MEMORY: usize = 4 << 30;
+
 fn profile_engine<C: KmerCounts + ?Sized, W: Word, const N: usize>(counts: &C, seqs: &Sequences, how: TableReading) -> Buf<u16> {
     let mut ph = Phases::new();
     let k = counts.k();
@@ -252,7 +263,7 @@ fn profile_engine<C: KmerCounts + ?Sized, W: Word, const N: usize>(counts: &C, s
     }
     let streams = 1usize << env_bits("MMKT_SBITS").unwrap_or(14);
     let per = std::mem::size_of::<W>() as u64;
-    let cap = (crate::count::DEFAULT_MEMORY as u64 / per).max(biggest);
+    let cap = (PROFILE_MEMORY as u64 / per).max(biggest);
     let rounds = lay.rounds(streams, cap);
     let most = rounds.iter().map(|r| r.2).max().unwrap_or(0);
     let mut queries: Buf<W> = Buf::zeroed(most + N);
@@ -286,6 +297,7 @@ fn profile_engine<C: KmerCounts + ?Sized, W: Word, const N: usize>(counts: &C, s
                 let q = unsafe { qp.0.add(starts[j]) };
                 match &table {
                     Some(tl) => unsafe { tl.answer(q, len, lo, shift, lb, buf, ans) },
+                    None if let Some(c) = counts.in_memory() => unsafe { c.answer_in_place(q, len, lo) },
                     None => {
                         let (sk, sc) = counts.segment(lo, lo | smask, buf);
                         unsafe { ans.answer_in_place(q, len, lo, shift, sk, sc) };
@@ -825,27 +837,7 @@ pub(crate) fn write_profiles<C: KmerCounts + ?Sized>(counts: &C, seqs: &Sequence
 
 fn write_profiles_here<C: KmerCounts + ?Sized>(counts: &C, seqs: &Sequences, prefix: &Path, parts: usize) -> Result<PathBuf> {
     let k = counts.k();
-    let parts = parts.clamp(1, seqs.len().max(1));
-    let (dir, root) = split_name(prefix, "prof");
-    let stub = fastk_path(prefix, "prof");
-    begin_output(&stub)?;
-    remove_stale_parts(prefix, "pidx", parts);
-    remove_stale_parts(prefix, "prof", parts);
-
-    // Contiguous read ranges of about equal total length.
-    let total = seqs.total_bases().max(1);
-    let mut bounds = vec![0usize];
-    let mut acc = 0usize;
-    for i in 0..seqs.len() {
-        acc += seqs.get(i).len();
-        if bounds.len() < parts && acc * parts >= total * bounds.len() && i + 1 < seqs.len() {
-            bounds.push(i + 1);
-        }
-    }
-    while bounds.len() < parts + 1 {
-        bounds.push(seqs.len());
-    }
-
+    let mut w = PartWriter::new(prefix, k, parts, seqs.len() as u64, seqs.total_bases() as u64)?;
     let mut ph = Phases::new();
     let prof = profile_arena(counts, seqs);
     ph.mark("profile");
@@ -853,21 +845,119 @@ fn write_profiles_here<C: KmerCounts + ?Sized>(counts: &C, seqs: &Sequences, pre
         let n = seqs.get(r).len();
         if n < k { &[] } else { &prof[seqs.start(r)..seqs.start(r) + n - k + 1] }
     };
-    let mut first = 0u64;
-    for p in 0..parts {
-        let (a, b) = (bounds[p], bounds[p + 1]);
-        let ipath = dir.join(format!(".{root}.pidx.{}", p + 1));
-        let ppath = dir.join(format!(".{root}.prof.{}", p + 1));
-        let mut pf = std::io::BufWriter::with_capacity(1 << 20, File::create(&ppath).at(&ppath)?);
-        let mut ends: Vec<i64> = Vec::with_capacity(b - a);
-        let mut off = 0i64;
-        // batches of reads, encoded in parallel and written in order
-        let mut i = a;
-        while i < b {
+    w.push_range(0..seqs.len(), values, |r| seqs.get(r).len())?;
+    let stub = w.finish()?;
+    ph.mark("encode");
+    Ok(stub)
+}
+
+/// Writes profiles in FastK's layout as they come, in read order, each to
+/// the part FastK's split puts it in: parts of about equal total length in
+/// bases, which needs the number of reads and their bases up front.
+pub(crate) struct PartWriter {
+    prefix: PathBuf,
+    dir: PathBuf,
+    root: String,
+    k: usize,
+    parts: usize,
+    /// reads, and their bases (at least 1)
+    reads: u64,
+    total: u64,
+    /// the part being written (from 0), and the bases and reads written
+    part: usize,
+    acc: u64,
+    done: u64,
+    /// reads in the parts before this one
+    first: u64,
+    file: Option<(std::io::BufWriter<File>, PathBuf)>,
+    ends: Vec<i64>,
+    off: i64,
+}
+
+impl PartWriter {
+    /// Starts profiles of `reads` reads of `bases` bases in all, of
+    /// k-mers of length `k`, in `parts` parts (at most one per read).
+    pub(crate) fn new(prefix: &Path, k: usize, parts: usize, reads: u64, bases: u64) -> Result<PartWriter> {
+        let parts = parts.clamp(1, (reads as usize).max(1));
+        let (dir, root) = split_name(prefix, "prof");
+        begin_output(&fastk_path(prefix, "prof"))?;
+        remove_stale_parts(prefix, "pidx", parts);
+        remove_stale_parts(prefix, "prof", parts);
+        let mut w = PartWriter {
+            prefix: prefix.to_path_buf(),
+            dir,
+            root,
+            k,
+            parts,
+            reads,
+            total: bases.max(1),
+            part: 0,
+            acc: 0,
+            done: 0,
+            first: 0,
+            file: None,
+            ends: Vec::new(),
+            off: 0,
+        };
+        w.open()?;
+        Ok(w)
+    }
+
+    fn open(&mut self) -> Result<()> {
+        let path = self.dir.join(format!(".{}.prof.{}", self.root, self.part + 1));
+        let f = std::io::BufWriter::with_capacity(1 << 20, File::create(&path).at(&path)?);
+        self.file = Some((f, path));
+        Ok(())
+    }
+
+    /// Ends the part being written: its profiles, then its index.
+    fn close(&mut self) -> Result<()> {
+        let (mut f, path) = self.file.take().expect("a part is open");
+        f.flush().at(&path)?;
+        let ipath = self.dir.join(format!(".{}.pidx.{}", self.root, self.part + 1));
+        let mut head = Vec::with_capacity(20 + 8 * self.ends.len());
+        head.extend_from_slice(&(self.k as i32).to_le_bytes());
+        head.extend_from_slice(&(self.first as i64).to_le_bytes());
+        head.extend_from_slice(&(self.ends.len() as i64).to_le_bytes());
+        for e in &self.ends {
+            head.extend_from_slice(&e.to_le_bytes());
+        }
+        std::fs::write(&ipath, head).at(&ipath)?;
+        self.first += self.ends.len() as u64;
+        self.ends.clear();
+        self.off = 0;
+        Ok(())
+    }
+
+    /// Writes the next read's encoded profile `e`; the read has `bases`
+    /// bases. FastK's split: a part ends after the read that brings the
+    /// bases so far to its share, unless it is the last read.
+    pub(crate) fn push(&mut self, e: &[u8], bases: usize) -> Result<()> {
+        let (f, path) = self.file.as_mut().expect("a part is open");
+        f.write_all(e).at(path)?;
+        self.off += e.len() as i64;
+        self.ends.push(self.off);
+        self.acc += bases as u64;
+        self.done += 1;
+        let next = self.part as u128 + 1;
+        if next < self.parts as u128 && self.acc as u128 * self.parts as u128 >= self.total as u128 * next && self.done < self.reads {
+            self.close()?;
+            self.part += 1;
+            self.open()?;
+        }
+        Ok(())
+    }
+
+    /// Encodes the profiles of reads `rs` (`values(r)`, of `bases(r)`
+    /// bases) in parallel, a few million bases at a time, and writes them
+    /// in order.
+    pub(crate) fn push_range<'a>(&mut self, rs: std::ops::Range<usize>, values: impl Fn(usize) -> &'a [u16] + Sync, bases: impl Fn(usize) -> usize) -> Result<()> {
+        let mut i = rs.start;
+        while i < rs.end {
             let mut j = i;
-            let mut bases = 0usize;
-            while j < b && (j == i || bases < 1 << 22) {
-                bases += seqs.get(j).len();
+            let mut n = 0usize;
+            while j < rs.end && (j == i || n < 1 << 22) {
+                n += values(j).len() + 1;
                 j += 1;
             }
             let encoded: Vec<Vec<u8>> = (i..j)
@@ -880,30 +970,122 @@ fn write_profiles_here<C: KmerCounts + ?Sized>(counts: &C, seqs: &Sequences, pre
                     e
                 })
                 .collect();
-            for e in &encoded {
-                pf.write_all(e).at(&ppath)?;
-                off += e.len() as i64;
-                ends.push(off);
+            for (r, e) in (i..j).zip(&encoded) {
+                self.push(e, bases(r))?;
             }
             i = j;
         }
-        pf.flush().at(&ppath)?;
-        let mut head = Vec::with_capacity(20 + 8 * ends.len());
-        head.extend_from_slice(&(k as i32).to_le_bytes());
-        head.extend_from_slice(&(first as i64).to_le_bytes());
-        head.extend_from_slice(&(ends.len() as i64).to_le_bytes());
-        for e in &ends {
-            head.extend_from_slice(&e.to_le_bytes());
-        }
-        std::fs::write(&ipath, head).at(&ipath)?;
-        first += ends.len() as u64;
+        Ok(())
     }
-    let mut s = Vec::with_capacity(8);
-    s.extend_from_slice(&(k as i32).to_le_bytes());
-    s.extend_from_slice(&(parts as i32).to_le_bytes());
-    write_atomic(&stub, &s)?;
-    ph.mark("encode");
-    Ok(stub)
+
+    /// Ends the last part, writes the parts no read reached (empty), then
+    /// the stub; returns its path.
+    pub(crate) fn finish(mut self) -> Result<PathBuf> {
+        self.close()?;
+        while self.part + 1 < self.parts {
+            self.part += 1;
+            self.open()?;
+            self.close()?;
+        }
+        let mut s = Vec::with_capacity(8);
+        s.extend_from_slice(&(self.k as i32).to_le_bytes());
+        s.extend_from_slice(&(self.parts as i32).to_le_bytes());
+        let stub = fastk_path(&self.prefix, "prof");
+        write_atomic(&stub, &s)?;
+        Ok(stub)
+    }
+}
+
+/// Profiles the sequences of files against `counts` as they are read, in
+/// batches of about `batch` bases (never held whole), into `parts` parts
+/// split as FastK splits them, which needs the number of reads and their
+/// bases first: `totals`, else a first pass that only reads. A record cut
+/// between batches has its profile put back together before it is encoded.
+/// On `pool`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_profiles_files<C: KmerCounts + ?Sized, P: AsRef<Path>>(
+    counts: &C,
+    paths: &[P],
+    read: &crate::ReadOptions,
+    prefix: &Path,
+    parts: usize,
+    totals: Option<crate::seqs::Tally>,
+    batch: usize,
+    pool: &rayon::ThreadPool,
+) -> Result<PathBuf> {
+    use crate::seqs::{Batcher, Tally};
+    let k = counts.k();
+    let overlap = k - 1;
+    let totals = match totals {
+        Some(t) => t,
+        None if parts <= 1 => Tally::default(),
+        None => {
+            let mut t = Tally::default();
+            let mut sink = |s: Sequences, cut: bool| -> anyhow::Result<Sequences> {
+                t.note(&s, cut, overlap);
+                Ok(s)
+            };
+            let mut b = Batcher { target: batch, then: batch, overlap, sink: &mut sink, handed: 0 };
+            let last = Sequences::read_files_batched(paths, read, &mut b)?;
+            t.note(&last, false, overlap);
+            t
+        }
+    };
+    let mut w = PartWriter::new(prefix, k, parts, totals.records, totals.bases)?;
+    // a record cut at a batch's end: its profile and bases so far, and the
+    // bases the next batch repeats
+    let mut carry: Option<(Vec<u16>, usize, usize)> = None;
+    let mut take = |s: &Sequences, cut: bool| -> Result<()> {
+        let prof = pool.install(|| profile_arena(counts, s));
+        let n = s.len();
+        let values = |r: usize| -> &[u16] {
+            let len = s.get(r).len();
+            if len < k { &[] } else { &prof[s.start(r)..s.start(r) + len - k + 1] }
+        };
+        let mut i = 0;
+        if n > 0
+            && let Some((mut v, mut bases, keep)) = carry.take()
+        {
+            v.extend_from_slice(values(0));
+            bases += s.get(0).len() - keep;
+            if cut && n == 1 {
+                carry = Some((v, bases, s.get(0).len().min(overlap)));
+                return Ok(());
+            }
+            let mut e = Vec::with_capacity(v.len() / 8 + 4);
+            pool.install(|| encode_profile_par(&v, 1 << 20, &mut e));
+            w.push(&e, bases)?;
+            i = 1;
+        }
+        let end = if cut { n.saturating_sub(1) } else { n };
+        pool.install(|| w.push_range(i..end.max(i), values, |r| s.get(r).len()))?;
+        if cut && n > i {
+            let last = s.get(n - 1).len();
+            carry = Some((values(n - 1).to_vec(), last, last.min(overlap)));
+        }
+        Ok(())
+    };
+    let mut err = None;
+    let mut sink = |s: Sequences, cut: bool| -> anyhow::Result<Sequences> {
+        if let Err(e) = take(&s, cut) {
+            err = Some(e);
+            anyhow::bail!("profiles not written");
+        }
+        Ok(s)
+    };
+    let mut b = Batcher { target: batch, then: batch, overlap, sink: &mut sink, handed: 0 };
+    let read_res = Sequences::read_files_batched(paths, read, &mut b);
+    if let Some(e) = err {
+        return Err(e);
+    }
+    take(&read_res?, false)?;
+    w.finish()
+}
+
+/// Bases a batch of sequences being profiled holds for a count's `memory`:
+/// with the profile (2 bytes a base) and the queries (8), about half of it.
+pub(crate) fn profile_batch(memory: usize) -> usize {
+    (memory / 24).clamp(16 << 20, 1 << 30)
 }
 
 /// Profiles on disk (FastK layout, written by mmkt or FastK): read `i`'s
@@ -1159,6 +1341,80 @@ fn end_run(w: &mut impl Write, style: ProfStyle, end: usize, c: u16) -> std::io:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batched_profiles_equal_whole() {
+        // records long and short (some cut by many batches, some shorter
+        // than k), profiled from files in small batches: the same files as
+        // profiling them held whole, for any number of parts
+        let d = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/tmp").join(format!("mmkt-prof-batch-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let mut r = 41u64;
+        let mut base = || {
+            r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            b"ACGTACGTAAACCN"[(r >> 33) as usize % 14]
+        };
+        let mut fa = Vec::new();
+        for (i, len) in [30_000usize, 7, 0, 21, 4_999, 12_000, 3, 55_000, 600, 22].iter().cycle().take(40).enumerate() {
+            fa.extend_from_slice(format!(">r{i}\n").as_bytes());
+            for j in 0..*len {
+                fa.push(base());
+                if j % 70 == 69 {
+                    fa.push(b'\n');
+                }
+            }
+            fa.push(b'\n');
+        }
+        let path = d.join("r.fa");
+        std::fs::write(&path, &fa).unwrap();
+        let files = |p: &Path| -> Vec<(String, Vec<u8>)> {
+            let (dir, root) = split_name(p, "prof");
+            let mut v: Vec<(String, Vec<u8>)> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|f| f.file_name().unwrap().to_string_lossy().contains(&root))
+                .map(|f| (f.file_name().unwrap().to_string_lossy().replace(&root, "X"), std::fs::read(&f).unwrap()))
+                .collect();
+            v.sort();
+            v
+        };
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
+        // batches of 5,000 bases cut records (the test's point)
+        let mut cuts = 0;
+        let mut sink = |s: Sequences, cut: bool| -> anyhow::Result<Sequences> {
+            cuts += cut as usize;
+            Ok(s)
+        };
+        let mut b = crate::seqs::Batcher { target: 5_000, then: 5_000, overlap: 20, sink: &mut sink, handed: 0 };
+        Sequences::read_files_batched(&[&path], &crate::ReadOptions { threads: 3, ..Default::default() }, &mut b).unwrap();
+        assert!(cuts > 40, "{cuts} cuts");
+        for (hoco, skip) in [(false, 0), (true, 0), (true, 5)] {
+            let read = crate::ReadOptions { threads: 3, hoco, skip, ..Default::default() };
+            let seqs = Sequences::read_files_with(&[&path], &read).unwrap();
+            for k in [5usize, 21] {
+                let counts = crate::Counter::new(k).unwrap().threads(3).count(&seqs).unwrap();
+                for parts in [1usize, 3, 4] {
+                    let tag = format!("hoco {hoco} skip {skip} k {k} parts {parts}");
+                    let whole = d.join(format!("w{parts}"));
+                    counts.write_profiles(&seqs, &whole, &ProfileOptions { parts, threads: 3 }).unwrap();
+                    let want = files(&whole);
+                    assert_eq!(want.len(), 1 + 2 * parts, "{tag}");
+                    for (batch, totals) in [(5_000usize, None), (9_999, None), (70_000, None), (6_000, Some(())), (1 << 30, None)] {
+                        let streamed = d.join(format!("s{parts}"));
+                        let tally = totals.map(|_| {
+                            let mut t = crate::seqs::Tally::default();
+                            t.records = seqs.len() as u64;
+                            t.bases = seqs.total_bases() as u64;
+                            t
+                        });
+                        write_profiles_files(&counts, &[&path], &read, &streamed, parts, tally, batch, &pool).unwrap();
+                        assert!(files(&streamed) == want, "{tag}, batches of {batch}: files differ");
+                    }
+                }
+            }
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn codec_round_trip() {

@@ -19,8 +19,8 @@ mmkt is based on FastK (https://github.com/thegenemyers/FASTK) and compatible wi
   - 'mmkt compat' runs FastK command lines unchanged.
 It is faster: counting a 604 Mb genome at k=23 took 35 s on 1 thread and 5.4 s on 16 threads
 (FastK: 84 s and 27 s); profiling a chromosome against a table took 3.2 s (FastK: 11 s).
-Not supported yet: Dazzler (.db/.dam) inputs, FastK's -c (homopolymer compression) and -bc
-(bar codes), and the -1 (1-code) output of Histex, Tabex and Profex.
+Not supported yet: Dazzler (.db/.dam) inputs, and the -1 (1-code) output of Histex, Tabex and
+Profex.
 
 K-mers, as in FastK: only a, c, g and t (either case) are bases, and a k-mer that touches any
 other character is skipped; a k-mer and its reverse complement are one k-mer, written in the
@@ -74,13 +74,19 @@ records are skipped (FastK keeps them in CRAM), and the rest are taken as stored
 included. CRAM's mapped reads need the reference: --reference, or else, as samtools finds it, the
 file its @SQ UR tags name or its copy in REF_PATH (by the @SQ M5 tags).
 
-As FastK: the same input gives the same .hist, .ktab and .prof files as 'FastK -k -t -p' (the
-part files too when --parts is FastK's -T). Data with more k-mers than fit in --mem (FastK's -M)
-are counted a part at a time as they are read, each part merged into the counts so far. Print
-the results with 'mmkt hist', 'mmkt table' and 'mmkt prof'.
+As FastK: the same input gives the same .hist and .ktab files as 'FastK -k -t' (the part files
+too when --parts is FastK's -T), and the same profiles as its -p. The input is counted as it is
+read, never held whole; with -p it is read again for the profiles, a batch at a time. --mem
+(FastK's -M) bounds the memory counting takes: counts that would pass it are spilled to a
+temporary file in --tmp (FastK's -P) and merged back at the end. The finished counts are held in
+memory as well: 6 bytes per distinct k-mer for k <= 23, 10 above, and a byte more with -p. Print
+the results with 'mmkt hist', 'mmkt table' and 'mmkt prof'. --hoco (FastK -c) homopolymer-
+compresses each sequence first, and --skip N (FastK -bc) ignores its first N bases (of the
+compressed sequence with --hoco); profiles are then of the changed sequences.
 
-FastK command line: mmkt compat count [-k<int(40)>] [-t[<int(1)>]] [-p[:<table>]] [-v]
-                                      [-N<path>] [-M<int>] [-T<int(4)>] <source> ...";
+FastK command line: mmkt compat count [-k<int(40)>] [-t[<int(1)>]] [-p[:<table>]] [-c]
+                                      [-bc<int>] [-v] [-N<path>] [-M<int>] [-T<int(4)>]
+                                      <source> ...";
 
 pub const COUNT_AFTER: &str = "\
 Inputs in these examples:
@@ -96,7 +102,9 @@ Examples:
                                                    # kmers/s1.hist and kmers/s1.ktab
   mmkt count -k 21 -t=3 reads.fq.gz                # table of the k-mers seen 3+ times
   mmkt count -k 21 -t -p reads.fa                  # also each sequence's profile: reads.prof
-  zcat lane*.fq.gz | mmkt count -k 21 -t -o all -  # from stdin: all.hist, all.ktab";
+  zcat lane*.fq.gz | mmkt count -k 21 -t -o all -  # from stdin: all.hist, all.ktab
+  mmkt count -k 21 -t --hoco -o hoco reads.fq.gz   # homopolymer-compressed k-mers (FastK -c)
+  mmkt count -k 21 -t --skip 16 R1.fq.gz           # without 16-base bar codes (FastK -bc16)";
 
 pub const PROFILE: &str = "\
 For every sequence of the inputs and every k-mer position in it, the count in TABLE of the
@@ -107,8 +115,11 @@ PREFIX is --out, or else the first input's path without its extension. k is the 
 
 As 'FastK -p:TABLE': the same profiles, which FastK's Profex reads. Print them with 'mmkt prof'.
 To sum the counts over windows of the sequences without writing profiles, use 'mmkt windows'.
+For a table counted with --hoco or --skip, give them here too (FastK -c, -bc): the profiles are
+then of the sequences changed the same way.
 
-FastK command line: mmkt compat count -p:<table> [-N<path>] [-T<int(4)>] <source> ...";
+FastK command line: mmkt compat count -p:<table> [-c] [-bc<int>] [-N<path>] [-T<int(4)>]
+                                      <source> ...";
 
 pub const PROFILE_AFTER: &str = "\
 Inputs in these examples:
@@ -399,9 +410,9 @@ Runs a FastK command line with mmkt: the arguments, defaults, output files, prin
 messages are those of the FastK program (messages start 'mmkt:' rather than the program's
 name). Scripts written for FastK work with 'mmkt compat <command>' in place of the program.
 
-  FastK      ->  mmkt compat count     [-k<int(40)>] [-t[<int(1)>]] [-p[:<table>[.ktab]]] [-v]
-                                       [-N<path>] [-P<dir>] [-M<int(12)>] [-T<int(4)>]
-                                       <source> ...
+  FastK      ->  mmkt compat count     [-k<int(40)>] [-t[<int(1)>]] [-p[:<table>[.ktab]]] [-c]
+                                       [-bc<int>] [-v] [-N<path>] [-P<dir>] [-M<int(12)>]
+                                       [-T<int(4)>] <source> ...
   Histex     ->  mmkt compat hist      [-AGk] [-h[<int(1)>:]<int(100)>] <source>[.hist]
   Tabex      ->  mmkt compat table     [-AC] [-t<int>] <source>[.ktab] [<addr>[-<addr>]]
   Profex     ->  mmkt compat prof      [-Az] <source>[.prof] <read>[-(<read>|#)] ...
@@ -411,8 +422,7 @@ name). Scripts written for FastK work with 'mmkt compat <command>' in place of t
                                        <target> <source>[.hist|.ktab] ...
 
 As FastK, 'compat count' writes one table and profile part per thread (-T), k defaults to 40
-(mmkt's k is at most 32, so give -k), and -P is accepted but unused (mmkt makes no temporary
-files). Not supported: -c, -bc, the -1 output, and Dazzler inputs. SAM, BAM and CRAM are read;
+(mmkt's k is at most 32, so give -k), and -P is where temporary files go (counts past -M). Not supported: the -1 output, and Dazzler inputs. SAM, BAM and CRAM are read;
 a CRAM's reference is found as FastK (htslib) finds it: by its @SQ UR tags, or in REF_PATH.
 
 Where FastK has a bug, mmkt gives the correct result instead (e.g. FastK's Fastmerge with two or
@@ -432,8 +442,8 @@ Examples:
 
 pub const COMPAT_COUNT: &str = "\
 Runs a FastK command line:
-  mmkt compat count [-k<int(40)>] [-t[<int(1)>]] [-p[:<table>[.ktab]]] [-v] [-N<path>]
-                    [-P<dir>] [-M<int(12)>] [-T<int(4)>] <source> ...
+  mmkt compat count [-k<int(40)>] [-t[<int(1)>]] [-p[:<table>[.ktab]]] [-c] [-bc<int>] [-v]
+                    [-N<path>] [-P<dir>] [-M<int(12)>] [-T<int(4)>] <source> ...
 Run it without arguments for FastK's usage message.
 
 FastK option      mmkt count option
@@ -442,11 +452,12 @@ FastK option      mmkt count option
   -p                -p                (profiles of the input against its own counts)
   -p:<table>        'mmkt profile -t <table>' (k taken from the table)
   -N<path>          -o <PREFIX>
-  -M<int>           --mem <GB>
+  -M<int>           --mem <GB>        (without it, 12 or 3/4 of the free memory if less)
   -T<int>           -T <N> --parts <N> (FastK writes one part file per thread)
   -v                -v
-  -P<dir>           (accepted, unused: mmkt makes no temporary files)
-  -c, -bc<int>      (not supported)";
+  -P<dir>           --tmp <DIR>       (where counts past -M are spilled)
+  -c                --hoco            (homopolymer compression; also on 'mmkt profile')
+  -bc<int>          --skip <N>        (first N bases ignored; also on 'mmkt profile')";
 
 pub const COMPAT_HIST: &str = "\
 Runs a Histex command line:

@@ -127,3 +127,74 @@ fn streamed_counts_equal_in_memory_counts() {
     }
     std::fs::remove_dir_all(&d).unwrap();
 }
+
+/// `text` (FASTA or FASTQ) with every base of its sequence lines repeated
+/// 1 to 6 times, in either case now and then: homopolymer runs, which cross
+/// line ends and batch cuts. FASTQ quality lines are stretched to match.
+fn with_runs(s: &mut u64, text: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len() * 3);
+    let mut lens = Vec::new(); // a FASTQ read's stretched length, for its quality line
+    for (i, line) in text.split(|&b| b == b'\n').enumerate() {
+        let fastq = text.first() == Some(&b'@');
+        if line.is_empty() && i > 0 {
+            continue;
+        }
+        let kind = if fastq { i % 4 } else if line.starts_with(b">") { 0 } else { 1 };
+        match kind {
+            1 => {
+                let at = out.len();
+                for &b in line {
+                    let n = 1 + next(s) as usize % 6;
+                    for _ in 0..n {
+                        out.push(if next(s).is_multiple_of(50) { b.to_ascii_lowercase() } else { b });
+                    }
+                }
+                lens.push(out.len() - at);
+            }
+            3 => out.extend(std::iter::repeat_n(b'I', lens.pop().unwrap())),
+            _ => out.extend_from_slice(line),
+        }
+        out.push(b'\n');
+    }
+    out
+}
+
+#[test]
+fn streamed_hoco_and_skip_equal_in_memory() {
+    // -c and -bc change each sequence before the reader cuts it into
+    // batches: counting in small batches gives the counts of the whole set
+    // changed, byte for byte
+    let d = dir("hoco");
+    let s = &mut 43u64;
+    let plain = genome(s, 1_000_000);
+    std::fs::write(d.join("g.fa"), with_runs(s, &plain)).unwrap();
+    let small = genome(s, 200_000);
+    let plain = reads(s, &small, 4);
+    std::fs::write(d.join("r.fq"), with_runs(s, &plain)).unwrap();
+    let paths = [d.join("g.fa"), d.join("r.fq")];
+    for (hoco, skip) in [(true, 0), (false, 16), (true, 7)] {
+        for threads in [1usize, 3] {
+            let k = 21;
+            let tag = format!("hoco {hoco}, skip {skip}, {threads} threads");
+            // the reference: read plain, then changed in memory
+            let mut seqs = Sequences::read_files(&paths, threads).unwrap();
+            if hoco {
+                seqs.hoco();
+            }
+            seqs.skip(skip);
+            let opts = mmkt::ReadOptions { threads, hoco, skip, ..Default::default() };
+            let read = Sequences::read_files_with(&paths, &opts).unwrap();
+            assert!(read.iter().eq(seqs.iter()), "{tag}: sequences read");
+            let whole = Counter::new(k).unwrap().threads(threads).memory(1 << 30).count_owned(seqs).unwrap();
+            let want = outputs(&whole, &d.join(format!("w{threads}")));
+            let streamed = Counter::new(k).unwrap().threads(threads).hoco(hoco).skip(skip).memory(1 << 20).count_files(&paths).unwrap();
+            let got = outputs(&streamed, &d.join(format!("s{threads}")));
+            assert_eq!(got.len(), want.len(), "{tag}: files");
+            for ((gn, gb), (wn, wb)) in got.iter().zip(&want) {
+                assert_eq!(gn, wn, "{tag}");
+                assert!(gb == wb, "{tag}: {gn} differs");
+            }
+        }
+    }
+    std::fs::remove_dir_all(&d).unwrap();
+}

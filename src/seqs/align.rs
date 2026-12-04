@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::Context as _;
 use mmst::Source;
 
-use super::{Batcher, Sequences};
+use super::{Batcher, Sequences, Xform};
 
 /// An alignment format, told by the file's first bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,15 +124,20 @@ struct Part {
 }
 
 impl Part {
-    fn of(recs: &[mmst::Record], sam: bool) -> Part {
+    /// The records kept of `recs`, each changed by `xf` (after SAM's base
+    /// table, as FastK compresses the bases it has decoded).
+    fn of(recs: &[mmst::Record], sam: bool, xf: Xform) -> Part {
         let kept = || recs.iter().filter(|r| r.flag & 0x900 == 0 && !r.seq.is_empty());
         let mut p = Part { bases: Vec::with_capacity(kept().map(|r| r.seq.len()).sum()), ends: Vec::new() };
         for r in kept() {
+            let at = p.bases.len();
             if sam {
                 p.bases.extend(r.seq.iter().map(|&b| SAM_BASE[b as usize]));
             } else {
                 p.bases.extend_from_slice(&r.seq);
             }
+            // FastK compresses an alignment record whole (homo_compress)
+            xf.record(&mut p.bases, at, false);
             p.ends.push(p.bases.len());
         }
         p
@@ -275,16 +280,17 @@ fn expand_ref_path(t: &str, m5: &str) -> PathBuf {
 }
 
 /// Appends the records of an alignment file to `seqs` on `threads`
-/// threads. With `batch`, the file is decoded on a thread of its own while
-/// the batches already read are handed over (at record ends), so reading
-/// and counting overlap: at most two batches are held, one handed over
-/// and one being filled.
+/// threads, each changed by `xf`. With `batch`, the file is decoded on a
+/// thread of its own while the batches already read are handed over (at
+/// record ends), so reading and counting overlap: at most two batches are
+/// held, one handed over and one being filled.
 pub(super) fn read(
     seqs: &mut Sequences,
     path: &Path,
     kind: Kind,
     threads: usize,
     reference: Option<&Path>,
+    xf: Xform,
     batch: Option<&mut Batcher>,
 ) -> anyhow::Result<()> {
     // mmst decodes (and inflates BAM) on the pool it is opened in
@@ -313,16 +319,16 @@ pub(super) fn read(
     let sam = kind == Kind::Sam;
     let fail = |e| reference_error(e, ref_path.as_deref(), by_md5.is_some());
     let Some(b) = batch else {
-        return walk(&mut r, &ctx, sam, &pool, seqs, |_| true).map_err(fail);
+        return walk(&mut r, &ctx, sam, xf, &pool, seqs, |_| true).map_err(fail);
     };
-    let target = b.target;
+    let (mut target, then) = (b.target, b.then);
     let (full_tx, full_rx) = std::sync::mpsc::sync_channel::<Sequences>(0);
     let (empty_tx, empty_rx) = std::sync::mpsc::channel::<Sequences>();
     let mut cur = std::mem::take(seqs);
     let (r, ctx, pool) = (&mut r, &ctx, &pool);
     let (res, handed) = std::thread::scope(|sc| {
         let reader = sc.spawn(move || {
-            let res = walk(r, ctx, sam, pool, &mut cur, move |cur| {
+            let res = walk(r, ctx, sam, xf, pool, &mut cur, move |cur| {
                 if cur.bases.len() < target {
                     return true;
                 }
@@ -331,6 +337,7 @@ pub(super) fn read(
                 if full_tx.send(std::mem::take(cur)).is_err() {
                     return false;
                 }
+                target = then;
                 if let Ok(back) = empty_rx.try_recv() {
                     *cur = back;
                 }
@@ -340,7 +347,7 @@ pub(super) fn read(
         });
         let mut handed = Ok(());
         for s in &full_rx {
-            match b.hand_over(s) {
+            match b.hand_over(s, false) {
                 Ok(back) => {
                     let _ = empty_tx.send(back);
                 }
@@ -373,13 +380,14 @@ fn open(path: &Path, kind: Kind) -> anyhow::Result<mmst::AnyReader> {
     })
 }
 
-/// Decodes the records of `r` on `pool`, appending those kept to `cur` a
-/// container (or chunk) at a time, in file order; after each, `next` may
-/// hand `cur` on, or return false to stop.
+/// Decodes the records of `r` on `pool`, appending those kept (changed by
+/// `xf`) to `cur` a container (or chunk) at a time, in file order; after
+/// each, `next` may hand `cur` on, or return false to stop.
 fn walk(
     r: &mut mmst::AnyReader,
     ctx: &mmst::Context,
     sam: bool,
+    xf: Xform,
     pool: &rayon::ThreadPool,
     cur: &mut Sequences,
     mut next: impl FnMut(&mut Sequences) -> bool + Send,
@@ -387,7 +395,7 @@ fn walk(
     let want = mmst::Want { seq: true, ..Default::default() };
     pool.install(|| {
         let window = 2 * rayon::current_num_threads();
-        mmst::par::for_each_container_with(r, window, &want, ctx, |_, recs| Ok(Part::of(recs, sam)), |p| {
+        mmst::par::for_each_container_with(r, window, &want, ctx, |_, recs| Ok(Part::of(recs, sam, xf)), |p| {
             p.append_to(cur);
             next(cur)
         })

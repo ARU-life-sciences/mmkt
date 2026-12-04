@@ -122,6 +122,27 @@ fn positive(arg: &str, what: &str) -> anyhow::Result<i64> {
     Ok(v)
 }
 
+/// FastK's `-bc<int>` (`arg`, which starts `-b`): FastK takes `-b` as a
+/// letter whose value must start with `c`, and reads the rest with
+/// `ARG_NON_NEGATIVE` as if the option were `-c<int>`, hence its messages.
+/// Values above i32 are refused (FastK reads them into an int and wraps).
+fn bar_code(arg: &str) -> anyhow::Result<usize> {
+    let Some(val) = arg.strip_prefix("-bc") else {
+        bail!("\n-{arg} is not a legal optional argument");
+    };
+    let v: i64 = match strtol(val) {
+        (Some(v), "") => v,
+        _ => bail!("-c '{val}' argument is not an integer"),
+    };
+    if v < 0 {
+        bail!("Bar code prefiex must be non-negative ({v})");
+    }
+    if v > i32::MAX as i64 {
+        bail!("Bar code prefiex is out of range ({v})");
+    }
+    Ok(v as usize)
+}
+
 /// The most threads the shim accepts (FastK takes any int; thousands of
 /// threads mean thousands of part files and per-thread buffers).
 const MAX_THREADS: i64 = 4096;
@@ -153,7 +174,9 @@ fn flags(arg: &str, allowed: &str, set: &mut Vec<char>) -> anyhow::Result<()> {
 fn fastk(args: &[String]) -> anyhow::Result<ExitCode> {
     let (mut k, mut threads, mut table, mut profile) = (40usize, 4usize, 0i64, false);
     let mut k_given = false;
+    let mut skip = 0;
     let mut memory = None;
+    let mut temp: Option<PathBuf> = None;
     let mut out: Option<String> = None;
     let mut against: Option<String> = None;
     let mut set = Vec::new();
@@ -172,8 +195,8 @@ fn fastk(args: &[String]) -> anyhow::Result<ExitCode> {
             b'T' => threads = positive(a, "Number of threads")? as usize,
             b'M' => memory = Some((positive(a, "GB of memory for sorting step")? as usize) << 30),
             b'N' => out = Some(rest.to_string()),
-            b'P' => {}
-            b'b' if rest.starts_with('c') => bail!("-bc (bar-code prefix) is not supported by mmkt yet"),
+            b'P' => temp = (!rest.is_empty()).then(|| PathBuf::from(rest)),
+            b'b' => skip = bar_code(a)?,
             b'p' if rest.starts_with(':') => against = Some(rest[1..].to_string()),
             b't' if !rest.is_empty() && !rest.starts_with(|c: char| c.is_ascii_alphabetic()) => {
                 table = positive(a, "Cutoff for k-mer table")?
@@ -187,17 +210,16 @@ fn fastk(args: &[String]) -> anyhow::Result<ExitCode> {
     if set.contains(&'p') {
         profile = true;
     }
-    if set.contains(&'c') {
-        bail!("-c (homopolymer compression) is not supported by mmkt yet");
-    }
     if inputs.is_empty() {
         eprintln!(
-            "\nUsage: mmkt compat count [-k<int(40)>] [-t[<int(1)>]] [-p[:<table>[.ktab]]]\n                         \
+            "\nUsage: mmkt compat count [-k<int(40)>] [-t[<int(1)>]] [-p[:<table>[.ktab]]] [-c] [-bc<int>]\n                         \
              [-v] [-N<path_name>] [-P<dir($TMPDIR)>] [-M<int(12)>] [-T<int(4)>]\n                         \
              <source>[.f[ast][aq][.gz]] ...\n\n       FastK's command line (see 'mmkt compat --help').\n"
         );
         return Ok(ExitCode::FAILURE);
     }
+    // -c: homopolymer compression; -bc: a prefix of each sequence ignored
+    let io = crate::Io { reference: None, temp: temp.as_deref(), hoco: set.contains(&'c'), skip };
     let inputs: Vec<PathBuf> = inputs.into_iter().map(resolve_input).collect::<anyhow::Result<_>>()?;
     let prefix = match &out {
         Some(n) => n_prefix(n)?,
@@ -208,13 +230,12 @@ fn fastk(args: &[String]) -> anyhow::Result<ExitCode> {
         // as FastK: -p:TABLE makes only profiles, overriding -t; unlike
         // FastK, k defaults to the table's rather than 40
         let k = k_given.then_some(k);
-        crate::profile_against(&inputs, Path::new(&t), k, threads, Some(threads), &prefix, set.contains(&'v'), Default::default())?;
+        crate::profile_against(&inputs, Path::new(&t), k, threads, Some(threads), &prefix, set.contains(&'v'), io)?;
         return Ok(ExitCode::SUCCESS);
     }
     let table = (table > 0).then(|| table.min(u16::MAX as i64) as u16);
-    // FastK's default -M12 (its usage line); `mmkt count` defaults to 4 GB
-    let memory = memory.unwrap_or(12 << 30);
-    crate::count(&inputs, k, table, profile, threads, Some(threads), Some(memory), &prefix, set.contains(&'v'), Default::default())?;
+    // without -M, as `mmkt count`: FastK's 12 GB, or less if less is free
+    crate::count(&inputs, k, table, profile, threads, Some(threads), memory, &prefix, set.contains(&'v'), io)?;
     Ok(ExitCode::SUCCESS)
 }
 

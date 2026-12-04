@@ -41,8 +41,7 @@
 //! input table that is also an output; mmkt reads the record, writes empty
 //! outputs, and refuses the output name. They are listed in the
 //! repository's `PLAN.md` ("Deliberate differences from FastK"). Not yet
-//! supported: FastK's homopolymer compression (`-c`), bar codes (`-bc`),
-//! Dazzler database input, 1-code output (`-1`), and k above 32.
+//! supported: Dazzler database input, 1-code output (`-1`), and k above 32.
 //!
 //! ## FastK programs, mmkt commands and this library
 //!
@@ -51,6 +50,7 @@
 //! | `FastK` (count) | `mmkt count` | [`Counter`], [`Counts`], [`Counts::write_hist`], [`Counts::write_table`] |
 //! | `FastK -p` | `mmkt count --profile` | [`Counts::write_profiles`] |
 //! | `FastK -p:TABLE` | `mmkt profile` | [`Table::write_profiles`], [`KmerCounts::profile`] |
+//! | `FastK -c`, `-bc<int>` | `--hoco`, `--skip N` (`count`, `profile`) | [`Counter::hoco`], [`Counter::skip`], [`ReadOptions`] |
 //! | `Histex` | `mmkt hist` | [`Histogram`], [`print_hist`] |
 //! | `Tabex` | `mmkt table` | [`Table`], [`print_table`] |
 //! | `Profex` | `mmkt prof` | [`Profiles`], [`print_profiles`] |
@@ -79,6 +79,15 @@
 //!   total number of instances of clipped k-mers;
 //! - k is from [`MIN_K`] (5) to [`MAX_K`] (32);
 //! - k-mers are printed in lower case.
+//!
+//! FastK's `-c` and `-bc` change the sequences before they are counted or
+//! profiled: [`ReadOptions::hoco`] (and [`Counter::hoco`], [`Sequences::hoco`])
+//! homopolymer-compresses each sequence, so that every run of one letter
+//! counts as one letter, and [`ReadOptions::skip`] ([`Counter::skip`],
+//! [`Sequences::skip`]) ignores the first bases of each sequence, such as
+//! bar codes. As in FastK, the runs are of identical bytes (`AaAa` is not a
+//! run, `NNNN` becomes `N`), the prefix is taken after compression, and
+//! profiles are of the changed sequences.
 //!
 //! ## Files
 //!
@@ -528,11 +537,11 @@ mod seqs;
 mod table;
 mod util;
 
-pub use count::{Counter, Counts, TableOptions, DEFAULT_MEMORY};
+pub use count::{default_memory, Counter, Counts, TableOptions, DEFAULT_MEMORY};
 pub use error::{Error, Result};
 pub use hist::{print_hist, HistStyle, Histogram, HistOptions, MAX_COUNT};
 pub use kmer::{Kmer, MAX_K, MIN_K};
 pub use profile::{decode_profile, encode_profile, print_profiles, KmerCounts, ProfStyle, ProfileOptions, Profiles};
 pub use seqs::{ReadOptions, Sequences};
 pub use table::{print_table, Table, TableStyle};
-pub use util::default_threads;
+pub use util::{default_threads, memory_available};

@@ -6,7 +6,7 @@ mmkt counts the k-mers of sequence files and works with the counts. It makes his
 
 mmkt is based on [FastK](https://github.com/thegenemyers/FASTK) and gives the same results:
 
-- **Same output.** The same input gives the same histogram, table and profiles as FastK, byte for byte.
+- **Same output.** The same input gives the same histogram, table and profiles as FastK. The histogram is byte for byte the same, and so is the table when FastK writes one part (`-T1`). Profile files can differ in their bytes where FastK splits a run of zero differences in two, but they decode to the same profiles.
 - **Same files.** mmkt writes FastK's file layouts: `.hist`, `.ktab` and `.prof`, with their hidden part files. FastK's tools (Histex, Tabex, Profex, Logex, GeneScope.FK, MerquryFK, ...) read mmkt's files, and mmkt reads FastK's.
 - **Same text.** `mmkt hist`, `mmkt table` and `mmkt prof` print exactly what Histex, Tabex and Profex print.
 - **Same command lines.** `mmkt compat` runs FastK command lines unchanged.
@@ -28,7 +28,6 @@ Where FastK has a bug, mmkt gives the correct result. For example, FastK drops t
 
 Not supported yet:
 - Dazzler (`.db`/`.dam`) inputs;
-- FastK's `-c` (homopolymer compression) and `-bc` (bar codes);
 - the `-1` (1-code) output of Histex, Tabex and Profex;
 - k above 32.
 
@@ -69,7 +68,25 @@ As in FastK:
 - counts stop at 32,767;
 - k is 5 to 32.
 
+FastK's `-c` and `-bc` are `--hoco` and `--skip N` on `mmkt count` and `mmkt profile` (and `-c`, `-bc<int>` with `mmkt compat count`). `--hoco` homopolymer-compresses every sequence before it is counted or profiled, so that each run of one letter counts as one letter. `--skip N` ignores the first N bases of every sequence, such as bar codes. As in FastK, runs are of identical characters (case-sensitive: `AaAa` is not a run, and `NNNN` becomes `N`), with both options the bases skipped are those of the compressed sequence, and profiles are of the changed sequences.
+
 Inputs are FASTA, FASTQ or GenBank/EMBL, plain or gzip/BGZF/zstd compressed, or SAM, BAM or CRAM (read with [mmst](https://crates.io/crates/mmst)). The format is detected from the content, not the file name. From alignment files mmkt counts what FastK counts: secondary and supplementary records are skipped, and every other record is taken as stored, unmapped reads included. A CRAM's mapped reads need its reference: `--reference ref.fa`, or else, as samtools finds it, the file named by the header's `@SQ UR:` tags or the copy in `REF_PATH` named by its `M5:` tags.
+
+## Memory
+
+`mmkt count` reads its input as it counts, a batch at a time, within a memory budget: `--mem GB` (`-M` in `mmkt compat count`). Without it, the budget is three quarters of the memory left, at least 1 GB and at most 12 GB. "The memory left" is the free memory, or what a batch job may still use if that is less (under LSF, the job's `-M`). The budget covers the input batches, the buffers and the counts so far. When the counts would pass their share, they are written as sorted runs to a temporary file in `--tmp DIR` (`-P` in `mmkt compat count`; default `$TMPDIR`), which is deleted as soon as it is opened. At the end the runs are merged into the finished table. That table is held in memory outside the budget: 6 bytes per distinct k-mer for k up to 23, 10 bytes above, and one more with `-p` for a finer lookup index. If it cannot fit in the memory left, mmkt stops with a message giving the memory it needs, rather than being killed part of the way through. Profiles (`-p`) are also written a batch at a time, so the input is never held whole.
+
+These are runs on 26.8 Gb of PacBio HiFi reads (gzipped FASTA; 888 million distinct 31-mers), with 7 threads on one AMD EPYC 7713 node. All of them gave the same histogram, and the mmkt runs the same table:
+
+| Run | Wall-clock (s) | Peak memory (GiB) |
+|---|---:|---:|
+| `mmkt count -k 31 -t --mem 12` (the default there) | 160 | 11.7 |
+| `mmkt count -k 31 -t --mem 4` | 267 | 9.4 |
+| `FastK -k31 -t1` | 375 | 8.9 |
+| `mmkt count -k 31 -t -p --mem 12` | 536 | 15.6 |
+| `FastK -k31 -t1 -p` | 532 | 8.9 |
+
+At `--mem 4` the peak is the finished table: 888 million k-mers at 10 bytes each, plus its index. With `-p` it is the table, its finer index and the batch of reads being profiled. Before the budget (version 505d02b), the same count peaked at 24 GiB.
 
 ## Quick start
 

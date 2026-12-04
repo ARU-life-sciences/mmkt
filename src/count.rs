@@ -13,18 +13,33 @@
 //!    counted; distinct k-mers stay at the front of the bucket's region.
 //!    Buckets are in k-mer order, so the result is sorted.
 //! 5. If not, the input is read once, in fills: consecutive chunks of about
-//!    the budget's k-mers, scattered over all buckets, each bucket sorted
-//!    and merged (with exact counts) into that bucket's distinct k-mers so
-//!    far; at the end these are gathered into one table and clipped. The
-//!    merges cost about the distinct k-mers per fill, so data with many
-//!    repeats (reads) cost little more than in one round. (`MMKT_ROUNDS=1`
-//!    gives the old way: rounds over ranges of buckets, each rescanning
-//!    all of the input.)
+//!    a quarter of the budget, scattered over all buckets, each bucket
+//!    sorted and merged (with exact counts) into that bucket's distinct
+//!    k-mers so far; at the end these are gathered into one table and
+//!    clipped. The merges cost about the distinct k-mers per fill, so data
+//!    with many repeats (reads) cost little more than in one round.
+//!    (`MMKT_ROUNDS=1` gives the old way: rounds over ranges of buckets,
+//!    each rescanning all of the input.)
+//!    Once a fill finds a quarter of its k-mers already counted (reads with
+//!    coverage), each bucket's counts become a hash table instead, which a
+//!    fill is added to unsorted.
+//! 6. The memory budget covers the input batches, the fill and the counts
+//!    so far ([`Budget`]). Hash tables take any number of slots, so before
+//!    each fill they grow (doubling, or as far as the budget allows) to
+//!    hold the new k-mers the last fill's rate predicts. Counts that would
+//!    pass their share are spilled to a temporary file as sorted runs (see
+//!    `spill`; tables are emptied in place and filled again) and merged
+//!    back into the table at the end, so only the finished table may take
+//!    more; if even that cannot fit, the count fails with a message rather
+//!    than being killed for its memory.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use rayon::prelude::*;
+
+mod spill;
+use spill::Spill;
 
 use crate::fastk::ktab::{write_ktab, Keys, Piece};
 use crate::hist::{Histogram, MAX_COUNT};
@@ -36,8 +51,27 @@ use crate::profile::ProfileOptions;
 use crate::seqs::Batcher;
 use crate::{Error, Result, Sequences};
 
-/// Default memory for the sorting buffer (4 GiB; see [`Counter::memory`]).
-pub const DEFAULT_MEMORY: usize = 4 << 30;
+/// The most memory a count takes by default (12 GiB, as FastK's `-M12`;
+/// see [`Counter::memory`] and [`default_memory`]).
+pub const DEFAULT_MEMORY: usize = 12 << 30;
+
+/// The memory a [`Counter`] takes when not told: [`DEFAULT_MEMORY`], or
+/// three quarters of the memory this process may still use if that is less,
+/// and at least 1 GiB. The memory it may use is the least of the free
+/// memory, the room under its control group's limit (containers, Slurm)
+/// and its resident-memory limit (`ulimit -m`, which LSF sets to a job's
+/// `-M`).
+///
+/// ```
+/// let m = mmkt::default_memory();
+/// assert!(m >= 1 << 30 && m <= mmkt::DEFAULT_MEMORY);
+/// ```
+pub fn default_memory() -> usize {
+    match crate::util::memory_available() {
+        Some(n) => (n / 4 * 3).clamp(1 << 30, DEFAULT_MEMORY),
+        None => DEFAULT_MEMORY,
+    }
+}
 
 /// Counts k-mers (FastK; `mmkt count`). Set options with the builder
 /// methods, then call one of the `count_*` methods. The result is the
@@ -80,13 +114,92 @@ pub struct Counter {
     threads: usize,
     memory: usize,
     reference: Option<std::path::PathBuf>,
+    temp: Option<PathBuf>,
+    hoco: bool,
+    skip: usize,
 }
 
 impl Counter {
-    /// A counter for k-mers of length `k` (5..=32), on all available threads.
+    /// A counter for k-mers of length `k` (5..=32), on all available
+    /// threads, with [`default_memory`].
     pub fn new(k: usize) -> Result<Counter> {
         check_k(k)?;
-        Ok(Counter { k, threads: default_threads(), memory: DEFAULT_MEMORY, reference: None })
+        Ok(Counter { k, threads: default_threads(), memory: default_memory(), reference: None, temp: None, hoco: false, skip: 0 })
+    }
+
+    /// The directory for the temporary file that counts are spilled to when
+    /// they would pass the [`memory`](Counter::memory) budget (default:
+    /// `$TMPDIR`, else `/tmp`). The file has no name from the moment it is
+    /// made, so nothing is left there however the count ends.
+    ///
+    /// ```
+    /// # fn main() -> mmkt::Result<()> {
+    /// let counter = mmkt::Counter::new(21)?.temp_dir("/scratch/tmp");
+    /// # let _ = counter;
+    /// # Ok(()) }
+    /// ```
+    pub fn temp_dir(mut self, dir: impl Into<PathBuf>) -> Counter {
+        self.temp = Some(dir.into());
+        self
+    }
+
+    fn temp(&self) -> PathBuf {
+        self.temp.clone().unwrap_or_else(std::env::temp_dir)
+    }
+
+    /// Homopolymer-compresses every sequence the counter reads from a file
+    /// before counting it (FastK's `-c`; see [`ReadOptions::hoco`](crate::ReadOptions::hoco)):
+    /// each run of one letter becomes one, case-sensitively, so `AAAACGG`
+    /// is counted as `ACG`. For [`count_file`](Counter::count_file) and
+    /// [`count_files`](Counter::count_files); the methods given sequences
+    /// count them as they are, so for profiles of the compressed sequences
+    /// read them with [`ReadOptions::hoco`](crate::ReadOptions::hoco), or
+    /// call [`Sequences::hoco`], and count those.
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let dir = std::env::temp_dir().join(format!("mmkt-doc-{}-hoco", std::process::id()));
+    /// # std::fs::create_dir_all(&dir)?;
+    /// use mmkt::Counter;
+    /// std::fs::write(dir.join("r.fa"), ">r\nAAACCCGGGTTTAAACCCGG\n")?;
+    /// // ACGTACG: acgta, cgtac and gtacg (= cgtac reversed)
+    /// let counts = Counter::new(5)?.threads(2).hoco(true).count_file(dir.join("r.fa"))?;
+    /// assert_eq!(counts.iter().map(|(x, n)| format!("{x} {n}")).collect::<Vec<_>>(), ["acgta 1", "cgtac 2"]);
+    /// # std::fs::remove_dir_all(&dir)?;
+    /// # Ok(()) }
+    /// ```
+    pub fn hoco(mut self, yes: bool) -> Counter {
+        self.hoco = yes;
+        self
+    }
+
+    /// Ignores the first `n` bases of every sequence the counter reads from
+    /// a file (FastK's `-bc`, for bar codes; see
+    /// [`ReadOptions::skip`](crate::ReadOptions::skip)); with
+    /// [`hoco`](Counter::hoco), of the compressed sequence. For
+    /// [`count_file`](Counter::count_file) and
+    /// [`count_files`](Counter::count_files), as `hoco`.
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let dir = std::env::temp_dir().join(format!("mmkt-doc-{}-skip", std::process::id()));
+    /// # std::fs::create_dir_all(&dir)?;
+    /// use mmkt::Counter;
+    /// // 16 bases of bar code, then the read
+    /// std::fs::write(dir.join("r.fq"), "@r\nGGGGGGGGGGGGGGGGACGTACGTAC\n+\nIIIIIIIIIIIIIIIIIIIIIIIIII\n")?;
+    /// let counts = Counter::new(5)?.threads(2).skip(16).count_file(dir.join("r.fq"))?;
+    /// assert_eq!(counts.iter().map(|(x, n)| format!("{x} {n}")).collect::<Vec<_>>(), ["acgta 3", "cgtac 3"]);
+    /// # std::fs::remove_dir_all(&dir)?;
+    /// # Ok(()) }
+    /// ```
+    pub fn skip(mut self, n: usize) -> Counter {
+        self.skip = n;
+        self
+    }
+
+    /// How the counter reads files.
+    fn read_options(&self) -> crate::ReadOptions {
+        crate::ReadOptions { threads: self.threads, reference: self.reference.clone(), hoco: self.hoco, skip: self.skip }
     }
 
     /// The reference FASTA that CRAM inputs' mapped reads are stored
@@ -99,16 +212,19 @@ impl Counter {
         self
     }
 
-    /// About how many bytes the k-mer sorting buffer may take (FastK's
-    /// `-M`; default [`DEFAULT_MEMORY`], 4 GiB). Inputs with more k-mers are
-    /// counted a buffer's worth at a time: each part sorted and merged into
-    /// the counts so far, or, once the data show many repeats (reads with
-    /// coverage), added to hash tables, in parts of at most 1 GiB from then
-    /// on. [`count_files`](Counter::count_files) counts the input as it
-    /// reads it and never holds it whole; the methods given [`Sequences`]
-    /// hold them. The counts themselves are held in memory regardless:
-    /// about 6 bytes per distinct k-mer for k <= 23 and 10 above, and 9--18
-    /// while in hash tables (8-byte slots, at most 7/8 full).
+    /// About how many bytes counting may take (FastK's `-M`; default
+    /// [`default_memory`]): the input being read, the k-mers being sorted
+    /// and the counts so far. An input of up to about a ninth of the budget
+    /// in bases (a seventh for k <= 23) is counted in one round; a bigger
+    /// one is read as it is counted, never held whole
+    /// ([`count_files`](Counter::count_files)), in fills of a quarter of the
+    /// budget, each sorted and merged into the counts so far or, once the
+    /// data show many repeats (reads with coverage), added to hash tables.
+    /// Counts that would pass what is left are spilled to a temporary file
+    /// ([`temp_dir`](Counter::temp_dir)) and merged back at the end. The
+    /// finished [`Counts`] are held in memory whatever the budget: about 6
+    /// bytes per distinct k-mer for k <= 23 and 10 above. The methods given
+    /// [`Sequences`] hold them too, outside the budget.
     pub fn memory(mut self, bytes: usize) -> Counter {
         self.memory = bytes.max(1 << 20);
         self
@@ -127,7 +243,7 @@ impl Counter {
     }
 
     /// Counts the k-mers of one sequence file (FASTA, FASTQ, GenBank; plain,
-    /// gzip, BGZF or zstd).
+    /// gzip, BGZF or zstd; SAM, BAM or CRAM).
     pub fn count_file(&self, path: impl AsRef<Path>) -> Result<Counts> {
         self.count_files(&[path.as_ref()])
     }
@@ -137,17 +253,73 @@ impl Counter {
     /// is read, a buffer's worth at a time, and never held whole.
     pub fn count_files<P: AsRef<Path>>(&self, paths: &[P]) -> Result<Counts> {
         let pool = self.pool()?;
-        let (words32, mode) = choose(self.k);
+        let (_, mode) = choose(self.k);
+        let opts = self.read_options();
         if mode.rescan || std::env::var_os("MMKT_STREAM").is_some_and(|v| v == "0") {
-            let opts = crate::ReadOptions { threads: self.threads, reference: self.reference.clone() };
             let seqs = Sequences::read_files_with(paths, &opts)?;
-            return Ok(pool.install(|| count_in_memory(self.k, self.threads, Input::Owned(seqs), self.memory)));
+            return pool.install(|| self.in_memory(Input::Owned(seqs)));
         }
-        let r = self.reference.as_deref();
+        Ok(self.streamed(paths, &opts, &pool)?.0)
+    }
+
+    /// Counts files as they are read; also returns their records and bases.
+    fn streamed<P: AsRef<Path>>(&self, paths: &[P], opts: &crate::ReadOptions, pool: &rayon::ThreadPool) -> Result<(Counts, crate::seqs::Tally)> {
+        let (words32, mode) = choose(self.k);
+        let temp = self.temp();
         if words32 {
-            count_streamed::<u32, 16, P>(self.k, self.threads, self.memory, mode, paths, r, &pool)
+            count_streamed::<u32, 16, P>(self.k, Budget::new(self.memory, 4), &temp, mode, paths, opts, pool)
         } else {
-            count_streamed::<u64, 8, P>(self.k, self.threads, self.memory, mode, paths, r, &pool)
+            count_streamed::<u64, 8, P>(self.k, Budget::new(self.memory, 8), &temp, mode, paths, opts, pool)
+        }
+    }
+
+    /// Counts the k-mers of sequence files, as
+    /// [`count_files`](Counter::count_files), and writes every sequence's
+    /// profile against the counts ([`Counts::write_profiles`]; FastK's
+    /// `-p`), with `opts.parts` parts, on the counter's threads. The files
+    /// are read twice, once to count and once to profile, each time in
+    /// batches, so the input is never held whole (stdin, `-`, is read once
+    /// and held). Returns the counts.
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let dir = std::env::temp_dir().join(format!("mmkt-doc-{}-cfprof", std::process::id()));
+    /// # std::fs::create_dir_all(&dir)?;
+    /// use mmkt::{Counter, ProfileOptions, Profiles};
+    /// std::fs::write(dir.join("r.fa"), ">a\nACGTACGTAC\n>b\nCGTACG\n")?;
+    /// let counts = Counter::new(5)?.threads(2).count_files_profiled(&[dir.join("r.fa")], dir.join("r"), &ProfileOptions::default())?;
+    /// assert_eq!(counts.len(), 2);
+    /// assert_eq!(Profiles::open(dir.join("r"))?.get(1)?, [5, 5]);
+    /// # std::fs::remove_dir_all(&dir)?;
+    /// # Ok(()) }
+    /// ```
+    pub fn count_files_profiled<P: AsRef<Path>>(&self, paths: &[P], prefix: impl AsRef<Path>, opts: &ProfileOptions) -> Result<Counts> {
+        let pool = self.pool()?;
+        let read = self.read_options();
+        let (_, mode) = choose(self.k);
+        let whole = mode.rescan || std::env::var_os("MMKT_STREAM").is_some_and(|v| v == "0");
+        if whole || paths.iter().any(|p| p.as_ref() == Path::new("-")) {
+            let seqs = Sequences::read_files_with(paths, &read)?;
+            let mut counts = pool.install(|| self.in_memory(Input::Borrowed(&seqs)))?;
+            pool.install(|| counts.index_finely());
+            counts.write_profiles(&seqs, prefix, &ProfileOptions { parts: opts.parts, threads: self.threads })?;
+            return Ok(counts);
+        }
+        let (mut counts, tally) = self.streamed(paths, &read, &pool)?;
+        pool.install(|| counts.index_finely());
+        let batch = crate::profile::profile_batch(self.memory);
+        crate::profile::write_profiles_files(&counts, paths, &read, prefix.as_ref(), opts.parts, Some(tally), batch, &pool)?;
+        Ok(counts)
+    }
+
+    /// Counts sequences held in memory (on the current pool).
+    fn in_memory(&self, seqs: Input) -> Result<Counts> {
+        let (words32, mode) = choose(self.k);
+        let temp = self.temp();
+        if words32 {
+            engine::<u32, 16>(self.k, self.threads, seqs, Budget::new(self.memory, 4), &temp, mode)
+        } else {
+            engine::<u64, 8>(self.k, self.threads, seqs, Budget::new(self.memory, 8), &temp, mode)
         }
     }
 
@@ -158,7 +330,8 @@ impl Counter {
             .map_err(|e| Error::Invalid(format!("cannot start {} threads: {e}", self.threads)))
     }
 
-    /// Counts the k-mers of sequences given as byte strings.
+    /// Counts the k-mers of sequences given as byte strings (as they are:
+    /// [`hoco`](Counter::hoco) and [`skip`](Counter::skip) are for files).
     pub fn count_seqs<I, S>(&self, seqs: I) -> Result<Counts>
     where
         I: IntoIterator<Item = S>,
@@ -169,14 +342,14 @@ impl Counter {
 
     /// Counts the k-mers of a [`Sequences`] set.
     pub fn count(&self, seqs: &Sequences) -> Result<Counts> {
-        Ok(self.pool()?.install(|| count_in_memory(self.k, self.threads, Input::Borrowed(seqs), self.memory)))
+        self.pool()?.install(|| self.in_memory(Input::Borrowed(seqs)))
     }
 
     /// Counts the k-mers of a [`Sequences`] set it takes over, freeing the
     /// sequences as soon as they are no longer needed (before the sort),
     /// which lowers peak memory by about a byte per base.
     pub fn count_owned(&self, seqs: Sequences) -> Result<Counts> {
-        Ok(self.pool()?.install(|| count_in_memory(self.k, self.threads, Input::Owned(seqs), self.memory)))
+        self.pool()?.install(|| self.in_memory(Input::Owned(seqs)))
     }
 }
 
@@ -466,6 +639,10 @@ impl crate::KmerCounts for Counts {
 }
 
 impl crate::profile::Sealed for Counts {
+    fn in_memory(&self) -> Option<&Counts> {
+        Some(self)
+    }
+
     fn segment<'a>(&'a self, lo: u64, last: u64, buf: &'a mut crate::profile::SegmentBuf) -> (&'a [u64], &'a [u16]) {
         let sh = self.shift();
         let m = low_mask(sh);
@@ -490,6 +667,65 @@ impl crate::profile::Sealed for Counts {
 }
 
 impl Counts {
+    /// Answers `len` queries at `q` in place, each a k-mer's bits below a
+    /// profile bucket that starts at `lo`: answer i (a `u16` count, bytes
+    /// 2i..2i+2) overlaps only queries <= i, already read. A bucket's
+    /// queries fall in one small part of the k-mers and their index, which
+    /// stays in cache; [`Counts::index_finely`] makes each lookup about
+    /// twice as fast.
+    ///
+    /// # Safety
+    /// `q` points to `len` readable and writable words.
+    pub(crate) unsafe fn answer_in_place<Q: Word>(&self, q: *mut Q, len: usize, lo: u64) {
+        // in groups of G whose cache misses overlap, as in lookup_many (a
+        // pipeline with a fixed distance ahead was slower): a group's
+        // queries are all read before its answers are written
+        const G: usize = 32;
+        let out = q as *mut u16;
+        let m = low_mask(self.shift());
+        let sh = 2 * self.k as u32 - self.ibits;
+        let (mut xs, mut r) = ([0u64; G], [(0usize, 0usize); G]);
+        with_words!(&self.kmers, ks => {
+            let mut q0 = 0;
+            while q0 < len {
+                let g = (len - q0).min(G);
+                for (i, x) in xs[..g].iter_mut().enumerate() {
+                    // SAFETY: q0 + i < len (the caller's promise)
+                    *x = lo | unsafe { q.add(q0 + i).read() }.to_u64();
+                    prefetch(self.ends.as_ptr().wrapping_add(((*x >> sh) as usize).wrapping_sub(1)));
+                }
+                for i in 0..g {
+                    r[i] = self.slot_range(xs[i]);
+                    prefetch(ks.as_ptr().wrapping_add((r[i].0 + r[i].1) / 2));
+                }
+                for i in 0..g {
+                    let (a, b) = r[i];
+                    let v = find(&ks[a..b], xs[i] & m).map_or(0, |j| self.counts[a + j]);
+                    unsafe { out.add(q0 + i).write(v) };
+                }
+                q0 += g;
+            }
+        })
+    }
+
+    /// Rebuilds the lookup index with about [`LOOKUP_PER`] k-mers a slot
+    /// rather than [`INDEX_PER`] (a byte a k-mer rather than an eighth),
+    /// for many lookups, as profiles make: each then reads one cache line
+    /// of k-mers, and profiling reads is about twice as fast.
+    pub(crate) fn index_finely(&mut self) {
+        let kbits = 2 * self.k as u32;
+        let ibits = index_bits(self.distinct as u64, LOOKUP_PER, self.bbits, kbits);
+        if ibits <= self.ibits {
+            return;
+        }
+        let per_bucket = 1usize << (ibits - self.bbits);
+        let mut ends = vec![0u32; self.start.len() * per_bucket];
+        let (start, len) = (&self.start, &self.len);
+        with_words!(&self.kmers, ks => ends.par_chunks_mut(per_bucket).enumerate().for_each(|(b, es)| slot_ends(&ks[start[b]..start[b] + len[b]], es, kbits - ibits)));
+        self.ends = ends;
+        self.ibits = ibits;
+    }
+
     fn lookup_many(&self, kmers: &[u64], out: &mut [u16]) {
         // Three sweeps over a group so its cache misses overlap: slot ends,
         // then the middle of each k-mer range, then the searches.
@@ -556,7 +792,7 @@ impl Layout {
         let bbits = bits(upper);
         let nb = 1usize << bbits;
         let shift = kbits - bbits;
-        let ibits = index_bits(upper, bbits, kbits);
+        let ibits = index_bits(upper, INDEX_PER, bbits, kbits);
 
         let arena = seqs.arena();
         let rel: Vec<Vec<u32>> = chunks
@@ -841,10 +1077,43 @@ fn bucket_bits(size: u64, threads: usize, kbits: u32, word_bits: u32) -> u32 {
     env_bits("MMKT_BBITS").unwrap_or(auto).max(need).min(kbits)
 }
 
-/// Bits of the lookup index for `n` k-mers: about 32 k-mers per slot, at
+/// K-mers per slot of the lookup index of [`Counts`]: 4 bytes for 32.
+const INDEX_PER: u64 = 32;
+
+/// K-mers per slot of the index rebuilt for profiling
+/// ([`Counts::index_finely`]): a byte a k-mer, for lookups twice as fast.
+const LOOKUP_PER: u64 = 4;
+
+/// Bits of the lookup index for `n` k-mers: about `per` k-mers per slot, at
 /// least the bucket bits.
-fn index_bits(n: u64, bbits: u32, kbits: u32) -> u32 {
-    (64 - (n / 32).max(1).leading_zeros()).clamp(bbits, (bbits + 16).min(kbits))
+fn index_bits(n: u64, per: u64, bbits: u32, kbits: u32) -> u32 {
+    (64 - (n / per).max(1).leading_zeros()).clamp(bbits, (bbits + 16).min(kbits))
+}
+
+/// Whether the counts of `distinct` k-mers, `need` bytes, fit in the
+/// memory left once `freed` bytes are freed: if not, an error saying what
+/// they need, so that a count too big for its memory stops with a reason
+/// rather than being killed.
+fn check_fits(need: usize, freed: usize, distinct: usize) -> Result<()> {
+    match crate::util::memory_available() {
+        Some(room) if need > room.saturating_add(freed) => Err(too_big(distinct, "", need, room.saturating_add(freed))),
+        _ => Ok(()),
+    }
+}
+
+/// The error of [`check_fits`] (`about`: "about ", for k-mers estimated
+/// from the part merged when the merge stopped).
+fn too_big(distinct: usize, about: &str, need: usize, room: usize) -> Error {
+    let gb = |b: usize| {
+        let g = b as f64 / (1u64 << 30) as f64;
+        if g < 10.0 { format!("{g:.2}") } else { format!("{g:.1}") }
+    };
+    Error::Invalid(format!(
+        "the counts of {about}{distinct} distinct k-mers need {about}{} GB of memory, and only {} GB is left \
+         (the free memory, or what the job may use): run it with more memory",
+        gb(need),
+        gb(room)
+    ))
 }
 
 /// Frees a large buffer on a thread of its own, so that unmapping it
@@ -882,9 +1151,25 @@ fn max_load() -> usize {
     *L.get_or_init(|| env_bits("MMKT_LOAD").map_or(7, |v| (v as usize).clamp(4, 7)))
 }
 
-/// Slots (a power of two) for about `n` k-mers at most [`max_load`] full.
-fn table_bits(n: usize) -> u32 {
-    (n.max(8) * 8 / max_load() + 1).next_power_of_two().trailing_zeros()
+/// Slots for about `n` k-mers at most [`max_load`] full. Tables take any
+/// number of slots (not only powers of two), so that together they can
+/// grow to what the budget leaves rather than doubling past it.
+fn table_slots(n: usize) -> usize {
+    n.max(8) * 8 / max_load() + 1
+}
+
+/// A k-mer's home slot in a table of `n`: the high bits of a multiplicative
+/// hash scaled to `n` (for a power of two, the same slot as taking the top
+/// bits).
+#[inline(always)]
+fn home(x: u64, n: usize) -> usize {
+    ((x.wrapping_mul(0x9E37_79B9_7F4A_7C15) as u128 * n as u128) >> 64) as usize
+}
+
+/// Slots a table grows to when an add finds it full: a quarter more (the
+/// [`Filler`] grows tables before each fill, so this is seldom needed).
+fn grown(n: usize) -> usize {
+    n + n / 4 + 8
 }
 
 /// Bytes of words a fill takes once the accumulators hash (small in unit
@@ -903,12 +1188,57 @@ thread_local! {
 const PACK_MIN: u32 = 8;
 
 impl<W: Word> Hash<W> {
-    /// A table for k-mers below 2^`bits` with room for about `n`.
-    fn new(n: usize, bits: u32) -> Hash<W> {
+    /// Whether a table for k-mers below 2^`bits` packs a count into each
+    /// key's slot.
+    fn packs(bits: u32) -> bool {
         // count bits: what the key leaves of 64, at most 32
         let cb = 64u32.saturating_sub(bits).min(32);
-        let pack = W::BITS == 64 && cb >= PACK_MIN && std::env::var_os("MMKT_PACK").is_none_or(|v| v != "0");
-        if pack { Hash::Packed(PackedAcc::new(n, cb)) } else { Hash::Wide(HashAcc::new(n)) }
+        W::BITS == 64 && cb >= PACK_MIN && std::env::var_os("MMKT_PACK").is_none_or(|v| v != "0")
+    }
+
+    /// A table for k-mers below 2^`bits` of `slots` slots.
+    fn with_slots(slots: usize, bits: u32) -> Hash<W> {
+        if Self::packs(bits) {
+            Hash::Packed(PackedAcc::with_slots(slots, 64u32.saturating_sub(bits).min(32)))
+        } else {
+            Hash::Wide(HashAcc::with_slots(slots))
+        }
+    }
+
+    /// Grows the table to `slots` slots.
+    fn grow_to(&mut self, slots: usize) {
+        match self {
+            Hash::Wide(h) => h.grow_to(slots),
+            Hash::Packed(h) => h.grow_to(slots),
+        }
+    }
+
+    /// The k-mers in order and their counts, leaving the table empty with
+    /// its memory kept (for a spill).
+    fn drain_sorted(&mut self, bits: u32) -> (Vec<W>, Vec<u32>) {
+        match self {
+            Hash::Wide(h) => h.drain_sorted(bits),
+            Hash::Packed(h) => h.drain_sorted(bits),
+        }
+    }
+
+    /// Bytes per slot of a table for k-mers below 2^`bits`.
+    fn slot_bytes(bits: u32) -> usize {
+        if Self::packs(bits) { 8 } else { std::mem::size_of::<Slot<W>>() }
+    }
+
+    /// Slots and bytes per slot.
+    fn slots(&self) -> (usize, usize) {
+        match self {
+            Hash::Wide(h) => (h.slots.len(), std::mem::size_of::<Slot<W>>()),
+            Hash::Packed(h) => (h.slots.len(), 8),
+        }
+    }
+
+    /// Bytes held (the side table of a packed one at about 48 per entry).
+    fn bytes(&self) -> usize {
+        let (n, s) = self.slots();
+        n * s + if let Hash::Packed(h) = self { h.big.len() * 48 } else { 0 }
     }
 
     fn len(&self) -> usize {
@@ -952,10 +1282,34 @@ impl<W: Word> Acc<W> {
         self.hash.as_ref().map_or(self.ks.len(), |h| h.len())
     }
 
-    /// Moves the k-mers (below 2^`bits`) into a hash table with room for
-    /// `more` new ones.
-    fn switch_to_hash(&mut self, more: usize, bits: u32) {
-        let mut h = Hash::new(self.ks.len() + more, bits);
+    /// Bytes held.
+    fn bytes(&self) -> usize {
+        match &self.hash {
+            Some(h) => h.bytes(),
+            None => self.ks.capacity() * std::mem::size_of::<W>() + self.cs.capacity() * 4,
+        }
+    }
+
+    /// Bytes that adding `f` k-mers could add: a table grown to hold them
+    /// all as new ones, or the sorted vectors grown as [`Acc::merge`] grows
+    /// them.
+    fn growth(&self, f: usize) -> usize {
+        match &self.hash {
+            Some(h) => {
+                let (n, s) = h.slots();
+                table_slots(h.len() + f).saturating_sub(n) * s
+            }
+            None => {
+                let (a, cap) = (self.ks.len(), self.ks.capacity());
+                if cap - a >= f { 0 } else { f.max(a / 4) * (std::mem::size_of::<W>() + 4) }
+            }
+        }
+    }
+
+    /// Moves the k-mers (below 2^`bits`) into a hash table of `slots` slots
+    /// (or more if they need more).
+    fn switch_to_hash(&mut self, slots: usize, bits: u32) {
+        let mut h = Hash::with_slots(slots.max(table_slots(self.ks.len())), bits);
         for (&x, &c) in self.ks.iter().zip(&self.cs) {
             h.add(x, c);
         }
@@ -969,6 +1323,15 @@ impl<W: Word> Acc<W> {
         match self.hash {
             Some(h) => h.into_sorted(bits),
             None => (self.ks, self.cs),
+        }
+    }
+
+    /// As [`Acc::into_sorted`], leaving the accumulator empty; a hash table
+    /// keeps its memory.
+    fn drain_sorted(&mut self, bits: u32) -> (Vec<W>, Vec<u32>) {
+        match &mut self.hash {
+            Some(h) => h.drain_sorted(bits),
+            None => (std::mem::take(&mut self.ks), std::mem::take(&mut self.cs)),
         }
     }
 
@@ -1048,50 +1411,50 @@ struct HashAcc<W: Copy> {
     /// gathered) returns the memory at once, which the heap may not
     slots: Buf<Slot<W>>,
     len: usize,
-    bits: u32,
 }
 
 impl<W: Word> HashAcc<W> {
-    /// A table with room for about `n` k-mers.
-    fn new(n: usize) -> HashAcc<W> {
-        let bits = table_bits(n);
-        HashAcc { slots: Buf::zeroed(1 << bits), len: 0, bits }
+    /// A table of `slots` slots.
+    fn with_slots(slots: usize) -> HashAcc<W> {
+        HashAcc { slots: Buf::zeroed(slots.max(8)), len: 0 }
     }
 
     #[inline(always)]
     fn home(&self, x: W) -> usize {
-        (x.to_u64().wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - self.bits)) as usize
+        home(x.to_u64(), self.slots.len())
     }
 
     /// Adds `c` to the count of `x`.
     #[inline]
     fn add(&mut self, x: W, c: u32) {
-        let mask = self.slots.len() - 1;
+        let n = self.slots.len();
         let mut i = self.home(x);
         loop {
-            // SAFETY: i <= mask.
+            // SAFETY: i < n.
             let s = unsafe { self.slots.get_unchecked_mut(i) };
-            let n = s.count;
-            if n == 0 {
+            let have = s.count;
+            if have == 0 {
                 *s = Slot { key: x, count: c };
                 self.len += 1;
-                if self.len * 8 > self.slots.len() * max_load() {
-                    self.grow();
+                if self.len * 8 > n * max_load() {
+                    self.grow_to(grown(n));
                 }
                 return;
             }
             let key = s.key;
             if key == x {
-                s.count = n.saturating_add(c);
+                s.count = have.saturating_add(c);
                 return;
             }
-            i = (i + 1) & mask;
+            i += 1;
+            if i == n {
+                i = 0;
+            }
         }
     }
 
-    fn grow(&mut self) {
-        let old = std::mem::replace(&mut self.slots, Buf::zeroed(2 << self.bits));
-        self.bits += 1;
+    fn grow_to(&mut self, slots: usize) {
+        let old = std::mem::replace(&mut self.slots, Buf::zeroed(slots));
         self.len = 0;
         for s in old.iter() {
             let (key, count) = (s.key, s.count);
@@ -1117,8 +1480,8 @@ impl<W: Word> HashAcc<W> {
         }
     }
 
-    /// The k-mers in order (sorted by their low `bits` bits) and counts.
-    fn into_sorted(self, bits: u32) -> (Vec<W>, Vec<u32>) {
+    /// The k-mers and counts, unsorted.
+    fn entries(&self) -> (Vec<W>, Vec<u32>) {
         let mut ks = Vec::with_capacity(self.len);
         let mut cs = Vec::with_capacity(self.len);
         for s in self.slots.iter() {
@@ -1128,7 +1491,21 @@ impl<W: Word> HashAcc<W> {
                 cs.push(count);
             }
         }
+        (ks, cs)
+    }
+
+    /// The k-mers in order (sorted by their low `bits` bits) and counts.
+    fn into_sorted(self, bits: u32) -> (Vec<W>, Vec<u32>) {
+        let (ks, cs) = self.entries();
         drop(self.slots);
+        sort_pairs(ks, cs, bits)
+    }
+
+    /// As [`HashAcc::into_sorted`], leaving the table empty.
+    fn drain_sorted(&mut self, bits: u32) -> (Vec<W>, Vec<u32>) {
+        let (ks, cs) = self.entries();
+        self.slots.fill(Slot::default());
+        self.len = 0;
         sort_pairs(ks, cs, bits)
     }
 }
@@ -1141,32 +1518,30 @@ struct PackedAcc {
     /// (in a mapping of its own, as [`HashAcc`]'s)
     slots: Buf<u64>,
     len: usize,
-    bits: u32,
     cb: u32,
     big: std::collections::HashMap<u64, u64>,
 }
 
 impl PackedAcc {
-    /// A table with room for about `n` k-mers, `cb` count bits per slot.
-    fn new(n: usize, cb: u32) -> PackedAcc {
+    /// A table of `slots` slots, `cb` count bits per slot.
+    fn with_slots(slots: usize, cb: u32) -> PackedAcc {
         debug_assert!((PACK_MIN..=32).contains(&cb));
-        let bits = table_bits(n);
-        PackedAcc { slots: Buf::zeroed(1 << bits), len: 0, bits, cb, big: Default::default() }
+        PackedAcc { slots: Buf::zeroed(slots.max(8)), len: 0, cb, big: Default::default() }
     }
 
     #[inline(always)]
     fn home(&self, x: u64) -> usize {
-        (x.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - self.bits)) as usize
+        home(x, self.slots.len())
     }
 
     /// Adds `c` (> 0) to the count of `x` (below 2^(64 - cb)).
     #[inline]
     fn add(&mut self, x: u64, c: u64) {
-        let (cb, mask) = (self.cb, self.slots.len() - 1);
+        let (cb, n) = (self.cb, self.slots.len());
         let full = (1u64 << cb) - 1;
         let mut i = self.home(x);
         loop {
-            // SAFETY: i <= mask.
+            // SAFETY: i < n.
             let s = unsafe { self.slots.get_unchecked_mut(i) };
             if *s == 0 {
                 *s = x << cb | c.min(full);
@@ -1174,8 +1549,8 @@ impl PackedAcc {
                     *self.big.entry(x).or_insert(0) += c - full;
                 }
                 self.len += 1;
-                if self.len * 8 > self.slots.len() * max_load() {
-                    self.grow();
+                if self.len * 8 > n * max_load() {
+                    self.grow_to(grown(n));
                 }
                 return;
             }
@@ -1190,21 +1565,27 @@ impl PackedAcc {
                 }
                 return;
             }
-            i = (i + 1) & mask;
+            i += 1;
+            if i == n {
+                i = 0;
+            }
         }
     }
 
-    /// Doubles the table; slots move whole (carries stay in `big`).
-    fn grow(&mut self) {
-        let old = std::mem::replace(&mut self.slots, Buf::zeroed(2 << self.bits));
-        self.bits += 1;
-        let (cb, mask) = (self.cb, self.slots.len() - 1);
+    /// Grows the table to `slots` slots; slots move whole (carries stay in
+    /// `big`).
+    fn grow_to(&mut self, slots: usize) {
+        let old = std::mem::replace(&mut self.slots, Buf::zeroed(slots));
+        let (cb, n) = (self.cb, self.slots.len());
         for &s in old.iter() {
             if s != 0 {
                 let mut i = self.home(s >> cb);
-                // SAFETY: i <= mask.
+                // SAFETY: i < n.
                 while unsafe { *self.slots.get_unchecked(i) } != 0 {
-                    i = (i + 1) & mask;
+                    i += 1;
+                    if i == n {
+                        i = 0;
+                    }
                 }
                 self.slots[i] = s;
             }
@@ -1226,9 +1607,8 @@ impl PackedAcc {
         }
     }
 
-    /// The k-mers in order (keys below 2^`bits`) and their exact counts
-    /// (saturating at u32::MAX, as the wide table's).
-    fn into_sorted<W: Word>(self, bits: u32) -> (Vec<W>, Vec<u32>) {
+    /// The k-mers and the counts in their slots, unsorted.
+    fn entries<W: Word>(&self) -> (Vec<W>, Vec<u32>) {
         let (cb, full) = (self.cb, (1u64 << self.cb) - 1);
         let mut ks = Vec::with_capacity(self.len);
         let mut cs = Vec::with_capacity(self.len);
@@ -1238,13 +1618,33 @@ impl PackedAcc {
                 cs.push((s & full) as u32);
             }
         }
-        drop(self.slots);
+        (ks, cs)
+    }
+
+    /// Sorts `entries` and adds the carries in `big`.
+    fn finish<W: Word>((ks, cs): (Vec<W>, Vec<u32>), big: std::collections::HashMap<u64, u64>, bits: u32) -> (Vec<W>, Vec<u32>) {
         let (ks, mut cs) = sort_pairs(ks, cs, bits);
-        for (x, more) in self.big {
+        for (x, more) in big {
             let i = ks.binary_search(&W::from_u64(x)).expect("a carried k-mer has a slot");
             cs[i] = (cs[i] as u64 + more).min(u32::MAX as u64) as u32;
         }
         (ks, cs)
+    }
+
+    /// The k-mers in order (keys below 2^`bits`) and their exact counts
+    /// (saturating at u32::MAX, as the wide table's).
+    fn into_sorted<W: Word>(self, bits: u32) -> (Vec<W>, Vec<u32>) {
+        let e = self.entries();
+        drop(self.slots);
+        Self::finish(e, self.big, bits)
+    }
+
+    /// As [`PackedAcc::into_sorted`], leaving the table empty.
+    fn drain_sorted<W: Word>(&mut self, bits: u32) -> (Vec<W>, Vec<u32>) {
+        let e = self.entries();
+        self.slots.fill(0);
+        self.len = 0;
+        Self::finish(e, std::mem::take(&mut self.big), bits)
     }
 }
 
@@ -1332,9 +1732,56 @@ impl Input<'_> {
     }
 }
 
-fn count_in_memory(k: usize, threads: usize, seqs: Input, memory: usize) -> Counts {
-    let (words32, mode) = choose(k);
-    if words32 { engine::<u32, 16>(k, threads, seqs, memory, mode) } else { engine::<u64, 8>(k, threads, seqs, memory, mode) }
+/// How a count divides its memory ([`Counter::memory`]): the input batches
+/// read while counting, the fill being counted, and the counts so far,
+/// which are spilled to disk when they would pass what the others leave.
+#[derive(Clone, Copy, Debug)]
+struct Budget {
+    /// Bytes in all (`usize::MAX`: counts are never spilled).
+    total: usize,
+    /// Most k-mers counted in one round (in place: a word and a `u16` count
+    /// each).
+    round: u64,
+    /// Bases per input batch when files are read as they are counted (an
+    /// input of at most one batch is counted in one round, with the batch
+    /// held too: a word, a count and a base per k-mer).
+    batch: usize,
+    /// K-mers per fill while fills are sorted (a word and a `u32` count
+    /// each).
+    fill: u64,
+    /// K-mers per fill once the counts are hash tables (a word each).
+    hash_fill: u64,
+}
+
+impl Budget {
+    /// The budget of `memory` bytes for `word`-byte words.
+    fn new(memory: usize, word: usize) -> Budget {
+        Budget {
+            total: memory,
+            round: ((memory / (word + 2)) as u64).max(1 << 10),
+            batch: (memory / (word + 3)).max(1 << 12),
+            fill: ((memory / 4 / (word + 4)) as u64).max(1 << 10),
+            hash_fill: ((HASH_FILL.min(memory / 8) / word) as u64).max(1 << 10),
+        }
+    }
+
+    /// Bytes the counts so far may take beside `fill` bytes of fill buffers
+    /// and `held` bytes of input (at least an eighth of the budget).
+    fn counts(&self, fill: usize, held: usize) -> usize {
+        if self.total == usize::MAX {
+            return usize::MAX;
+        }
+        self.total.saturating_sub(fill + held).max(self.total / 8)
+    }
+
+    /// The budget the engine had before it was one (for tests of fills and
+    /// rounds): `words` k-mers per round and per sorted fill, nothing
+    /// spilled.
+    #[cfg(test)]
+    fn words<W>(words: usize) -> Budget {
+        let w = words as u64;
+        Budget { total: usize::MAX, round: w, batch: words, fill: w, hash_fill: (HASH_FILL / std::mem::size_of::<W>()) as u64 }
+    }
 }
 
 /// Whether k-mers are stored in `u32` words, and the [`Mode`] (from the
@@ -1362,39 +1809,52 @@ fn choose(k: usize) -> (bool, Mode) {
 #[allow(clippy::too_many_arguments)]
 fn count_streamed<W: Storable, const N: usize, P: AsRef<Path>>(
     k: usize,
-    threads: usize,
-    memory: usize,
+    budget: Budget,
+    temp: &Path,
     mode: Mode,
     paths: &[P],
-    reference: Option<&Path>,
+    opts: &crate::ReadOptions,
     pool: &rayon::ThreadPool,
-) -> Result<Counts> {
-    let words = ((memory / std::mem::size_of::<W>()) as u64).max(1);
-    let target = words as usize;
+) -> Result<(Counts, crate::seqs::Tally)> {
+    let threads = opts.threads;
+    let target = budget.batch;
+    // later batches: a quarter of the first, but at least a hash fill
+    let then = (target / 4).max(budget.hash_fill as usize).min(target);
     // bigger than a batch: sized as for a few batches
     let bbits = bucket_bits((target as u64).saturating_mul(4), threads, 2 * k as u32, W::BITS);
     let mut filler: Option<Filler<W>> = None;
     let mut ph = Phases::new();
-    let mut sink = |batch: Sequences| -> anyhow::Result<Sequences> {
+    // one batch counted while the next is read
+    let mut held = target + then;
+    let mut tally = crate::seqs::Tally::default();
+    let mut sink = |batch: Sequences, cut: bool| -> anyhow::Result<Sequences> {
+        tally.note(&batch, cut, k - 1);
         pool.install(|| {
             let lay = Layout::with_bbits(k, threads, &batch, bbits);
             ph.mark("pass1");
-            filler.get_or_insert_with(|| Filler::new(&lay, words, mode.hash)).add::<N>(&lay, batch.arena(), &mut ph);
-        });
+            let f = filler.get_or_insert_with(|| Filler::new(&lay, budget, held, temp, mode.hash));
+            f.held = held;
+            held = 2 * then;
+            f.add::<N>(&lay, batch.arena(), &mut ph)
+        })?;
         Ok(batch)
     };
-    let mut b = Batcher { target, overlap: k - 1, sink: &mut sink, handed: 0 };
-    let last = Sequences::read_files_batched(paths, threads, reference, &mut b)?;
-    Ok(pool.install(|| match filler {
-        None => engine::<W, N>(k, threads, Input::Owned(last), memory, mode),
+    let mut b = Batcher { target, then, overlap: k - 1, sink: &mut sink, handed: 0 };
+    let last = Sequences::read_files_batched(paths, opts, &mut b)?;
+    tally.note(&last, false, k - 1);
+    let counts = pool.install(|| match filler {
+        None => engine::<W, N>(k, threads, Input::Owned(last), budget, temp, mode),
         Some(mut f) => {
             let lay = Layout::with_bbits(k, threads, &last, bbits);
             ph.mark("pass1");
-            f.add::<N>(&lay, last.arena(), &mut ph);
+            f.held = then;
+            f.add::<N>(&lay, last.arena(), &mut ph)?;
             drop_later(last);
-            f.gather(&mut ph).into_counts(k, bbits, &mut ph)
+            f.held = 0;
+            Ok(f.gather(&mut ph)?.into_counts(k, bbits, &mut ph))
         }
-    }))
+    })?;
+    Ok((counts, tally))
 }
 
 /// How the engine counts data bigger than its memory (switches for
@@ -1410,10 +1870,11 @@ struct Mode {
     hash: Option<bool>,
 }
 
-/// Counts with `W` words. Data with more k-mers than fit in `memory` are
-/// read once, in fills (see below), or with `rescan` in rounds over ranges
-/// of buckets that each rescan the input (the old way, for comparison).
-fn engine<W: Storable, const N: usize>(k: usize, threads: usize, seqs: Input, memory: usize, mode: Mode) -> Counts {
+/// Counts with `W` words. Data with more k-mers than one round of the
+/// budget are read once, in fills (see below), or with `rescan` in rounds
+/// over ranges of buckets that each rescan the input (the old way, for
+/// comparison). The input given is not part of the budget.
+fn engine<W: Storable, const N: usize>(k: usize, threads: usize, seqs: Input, budget: Budget, temp: &Path, mode: Mode) -> Result<Counts> {
     let mut ph = Phases::new();
     let lay = Layout::new(k, threads, seqs.get(), W::BITS, 0);
     ph.mark("pass1");
@@ -1422,7 +1883,7 @@ fn engine<W: Storable, const N: usize>(k: usize, threads: usize, seqs: Input, me
     let n: usize = lay.tot.iter().sum::<u64>() as usize;
     let streams = 1usize << env_bits("MMKT_SBITS").unwrap_or(14);
     let biggest = lay.tot.iter().copied().max().unwrap_or(0);
-    let words = ((memory / std::mem::size_of::<W>()) as u64).max(1);
+    let words = budget.round;
     let cap = words.max(biggest);
     let rounds = lay.rounds(streams, cap);
     let per_bucket = lay.per_bucket();
@@ -1462,7 +1923,7 @@ fn engine<W: Storable, const N: usize>(k: usize, threads: usize, seqs: Input, me
         clipped = c;
         (buf, cs)
     } else if fills {
-        let mut f = Filler::<W>::new(&lay, words, mode.hash);
+        let mut f = Filler::<W>::new(&lay, budget, 0, temp, mode.hash);
         // each fill planned as it starts (fills shrink once hashing)
         let mut c0 = 0;
         while c0 < lay.rel.len() {
@@ -1475,9 +1936,9 @@ fn engine<W: Storable, const N: usize>(k: usize, threads: usize, seqs: Input, me
                     drop_later(s);
                 }
             }
-            f.count(&lay, &mut ph);
+            f.count(&lay, &mut ph)?;
         }
-        let g = f.gather(&mut ph);
+        let g = f.gather(&mut ph)?;
         (start, len, ends, ibits, clipped) = (g.start, g.len, g.ends, g.ibits, g.clipped);
         (g.kmers, g.counts)
     } else {
@@ -1518,7 +1979,7 @@ fn engine<W: Storable, const N: usize>(k: usize, threads: usize, seqs: Input, me
         (out_k, out_c)
     };
     let g = Gathered { kmers, counts, start, len, ends, ibits, clipped };
-    g.into_counts(k, lay.bbits, &mut ph)
+    Ok(g.into_counts(k, lay.bbits, &mut ph))
 }
 
 /// Counted k-mers before they are [`Counts`].
@@ -1569,7 +2030,11 @@ impl<W: Storable> Gathered<W> {
 /// Fills may come from one [`Layout`] or from many with the same buckets
 /// (batches of a stream).
 struct Filler<W: Copy> {
+    /// K-mers per fill.
     words: u64,
+    budget: Budget,
+    /// Bytes of input held beside the counts (batches being read).
+    held: usize,
     nb: usize,
     bbits: u32,
     kbits: u32,
@@ -1584,12 +2049,29 @@ struct Filler<W: Copy> {
     done: usize,
     hashing: bool,
     hash: Option<bool>,
+    /// Where counts are spilled (made when first needed).
+    temp: PathBuf,
+    spill: Option<Spill>,
+    /// Per bucket, the share of the last fill's k-mers that were new to
+    /// its counts (buckets differ: repeats and low-complexity k-mers fall
+    /// in some more than others).
+    rates: Vec<f32>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs this thread's last count spilled, for tests.
+    static SPILLED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl<W: Storable> Filler<W> {
-    fn new(lay: &Layout, words: u64, hash: Option<bool>) -> Filler<W> {
+    fn new(lay: &Layout, budget: Budget, held: usize, temp: &Path, hash: Option<bool>) -> Filler<W> {
+        #[cfg(test)]
+        SPILLED.with(|c| c.set(0));
         Filler {
-            words,
+            words: budget.fill,
+            budget,
+            held,
             nb: lay.nb,
             bbits: lay.bbits,
             kbits: lay.kbits,
@@ -1602,14 +2084,70 @@ impl<W: Storable> Filler<W> {
             done: 0,
             hashing: false,
             hash,
+            temp: temp.to_path_buf(),
+            spill: None,
+            rates: vec![1.0; lay.nb],
         }
+    }
+
+    /// Bytes the counts so far may take beside the fill buffers and input.
+    fn counts_cap(&self) -> usize {
+        let fill = self.buf.len() * std::mem::size_of::<W>() + self.rcs.len() * 4;
+        self.budget.counts(fill, self.held)
+    }
+
+    /// Whether adding the scattered fill could take the counts past their
+    /// share: what they hold plus what the fill could add to them (tables
+    /// that may double, sorted counts that may grow).
+    fn over_budget(&self) -> bool {
+        let cap = self.counts_cap();
+        if cap == usize::MAX {
+            return false;
+        }
+        let st = &self.starts;
+        let (now, more) = self
+            .acc
+            .par_iter()
+            .enumerate()
+            .with_min_len(64)
+            .map(|(b, a)| (a.bytes(), a.growth(st[b + 1] - st[b])))
+            .reduce(|| (0, 0), |x, y| (x.0 + y.0, x.1 + y.1));
+        now > 0 && now + more > cap
+    }
+
+    /// Writes the counts so far to the spill file as a run, and starts them
+    /// again empty (hash tables keep their memory, to fill again).
+    fn spill(&mut self, ph: &mut Phases) -> Result<()> {
+        if self.spill.is_none() {
+            self.spill = Some(Spill::create(&self.temp)?);
+        }
+        let shift = self.shift;
+        let s = self.spill.as_ref().expect("made above");
+        // each bucket written as soon as it is encoded, where it reserves
+        let segs = self
+            .acc
+            .par_iter_mut()
+            .with_max_len(1)
+            .map_init(Vec::new, |out, a| {
+                let (ks, cs) = a.drain_sorted(shift);
+                out.clear();
+                spill::encode(&ks, &cs, out);
+                s.write(out, ks.len() as u64)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.spill.as_mut().expect("made above").add_run(segs);
+        #[cfg(test)]
+        SPILLED.with(|c| c.set(c.get() + 1));
+        ph.mark("spill");
+        Ok(())
     }
 
     /// Scatters the fill of `lay`'s chunks `cr` (`n` k-mers).
     fn scatter<const N: usize>(&mut self, lay: &Layout, arena: &[u8], cr: std::ops::Range<usize>, n: usize, ph: &mut Phases) {
         debug_assert_eq!((lay.nb, lay.shift), (self.nb, self.shift));
         if self.done == 0 && self.hash == Some(true) {
-            self.start_hashing(Some(n / self.nb + 1));
+            let per = vec![table_slots(n / self.nb + 1); self.nb];
+            self.start_hashing(Some(&per));
         }
         if self.buf.len() < n + N {
             // the first fill, or a bigger one (sized from pass 1); hash
@@ -1626,46 +2164,155 @@ impl<W: Storable> Filler<W> {
     /// already counted (data with repeats: reads with coverage), the
     /// accumulators become hash tables (or as `hash` says). Small fills of
     /// reads may only reach a quarter after a few.
-    fn count(&mut self, lay: &Layout, ph: &mut Phases) {
+    fn count(&mut self, lay: &Layout, ph: &mut Phases) -> Result<()> {
+        if self.hashing {
+            self.make_room(ph)?;
+        } else if self.over_budget() {
+            self.spill(ph)?;
+        }
+        let before: Vec<usize> = if self.hashing { self.acc.iter().map(|a| a.len()).collect() } else { Vec::new() };
         let (hits, merged) = lay.add_fill(&mut self.buf, &mut self.rcs, &self.starts, &mut self.acc, &self.scratch);
         ph.mark(if self.hashing { "hashadd" } else { "sortmerge" });
+        if self.hashing {
+            let st = &self.starts;
+            for (b, (r, a)) in self.rates.iter_mut().zip(&self.acc).enumerate() {
+                let f = st[b + 1] - st[b];
+                if f > 0 {
+                    *r = (a.len() - before[b]) as f32 / f as f32;
+                }
+            }
+        } else {
+            let r = (merged - hits) as f32 / self.starts[self.nb].max(1) as f32;
+            self.rates.fill(r);
+        }
         if self.done >= 1 && !self.hashing && self.hash.is_none() && hits * 4 >= merged {
-            self.start_hashing(None);
+            self.begin_hashing(ph)?;
             ph.mark("tohash");
         }
+        // sorted merges, the switch to tables and spills free many vectors
+        crate::util::trim_heap();
+        ph.mark("trim");
         self.done += 1;
+        Ok(())
+    }
+
+    /// Switches the sorted accumulators to hash tables with room for three
+    /// times as many k-mers again (reads' distinct k-mers go on growing:
+    /// tables made big at once seldom grow), or as much room as the budget
+    /// leaves; if it leaves too little for the k-mers already counted, they
+    /// are spilled first and the tables share the budget.
+    fn begin_hashing(&mut self, ph: &mut Phases) -> Result<()> {
+        let slot = Hash::<W>::slot_bytes(self.shift);
+        // the budget once the sort buffers have shrunk to a hash fill
+        let fill = self.buf.len().min(self.budget.hash_fill as usize) * std::mem::size_of::<W>();
+        let room = self.budget.counts(fill, self.held) / slot;
+        let lens: Vec<usize> = self.acc.iter().map(|a| a.len()).collect();
+        let least: usize = lens.iter().map(|&n| table_slots(n)).sum();
+        let want: usize = lens.iter().map(|&n| table_slots(4 * n)).sum();
+        let slots: Vec<usize> = if want <= room {
+            lens.iter().map(|&n| table_slots(4 * n)).collect()
+        } else if least <= room {
+            let frac = (room - least) as f64 / (want - least) as f64;
+            lens.iter().map(|&n| table_slots(n) + ((table_slots(4 * n) - table_slots(n)) as f64 * frac) as usize).collect()
+        } else {
+            self.spill(ph)?;
+            let total = lens.iter().sum::<usize>().max(1) as f64;
+            lens.iter().map(|&n| ((room as f64 * n as f64 / total) as usize).max(table_slots(0))).collect()
+        };
+        self.start_hashing(Some(&slots));
+        Ok(())
+    }
+
+    /// Before a fill is added to the hash tables: grows each table that the
+    /// fill's new k-mers could fill past [`max_load`] (estimated from the
+    /// last fill's share of new ones), to twice its size, or as far as the
+    /// budget allows; if it allows too little, the counts are spilled first
+    /// (the tables keep their memory). A table an estimate falls short for
+    /// grows as it is added to.
+    fn make_room(&mut self, ph: &mut Phases) -> Result<()> {
+        let cap = self.counts_cap();
+        let mut p = self.room_plan();
+        let now: usize = self.acc.iter().map(|a| a.bytes()).sum();
+        if std::env::var_os("MMKT_RSS").is_some() {
+            // the tables and their cap, GiB (with MMKT_TIMING's phases)
+            eprintln!("  @tables {:.3} {:.3}", now as f64 / (1u64 << 30) as f64, cap as f64 / (1u64 << 30) as f64);
+        }
+        let extra = |p: &[(usize, usize, usize, usize)], pick: fn(&(usize, usize, usize, usize)) -> usize| -> usize { p.iter().map(|e| (pick(e) - e.0) * e.3).sum() };
+        let (least, most) = (extra(&p, |e| e.1), extra(&p, |e| e.2));
+        let sizes: Vec<usize> = if least == 0 {
+            return Ok(());
+        } else if cap == usize::MAX || now + most <= cap {
+            p.iter().map(|e| e.2).collect()
+        } else if now + least <= cap {
+            let frac = (cap - now - least) as f64 / (most - least) as f64;
+            p.iter().map(|e| e.1 + ((e.2 - e.1) as f64 * frac) as usize).collect()
+        } else {
+            self.spill(ph)?;
+            // empty tables: only one smaller than a fill's new k-mers grows
+            p = self.room_plan();
+            p.iter().map(|e| e.1).collect()
+        };
+        self.acc.par_iter_mut().zip(sizes).with_max_len(1).for_each(|(a, t)| {
+            let h = a.hash.as_mut().expect("hashing");
+            if t > h.slots().0 {
+                h.grow_to(t);
+            }
+        });
+        ph.mark("grow");
+        Ok(())
+    }
+
+    /// Per table, for [`Filler::make_room`]: its slots, the slots the next
+    /// fill needs, the slots it would grow to, and bytes per slot.
+    fn room_plan(&self) -> Vec<(usize, usize, usize, usize)> {
+        let st = &self.starts;
+        self.acc
+            .par_iter()
+            .enumerate()
+            .with_min_len(64)
+            .map(|(b, a)| {
+                let h = a.hash.as_ref().expect("hashing");
+                let (n, s) = h.slots();
+                let f = st[b + 1] - st[b];
+                let est = ((f as f64 * self.rates[b] as f64 * 1.25) as usize + 16).min(f);
+                let need = table_slots(h.len() + est);
+                if need <= n { (n, n, n, s) } else { (n, need, need.max(2 * n), s) }
+            })
+            .collect()
     }
 
     /// Scatters and counts every fill of `lay` over `arena`, each planned
     /// as it starts (the fill size shrinks once hashing).
-    fn add<const N: usize>(&mut self, lay: &Layout, arena: &[u8], ph: &mut Phases) {
+    fn add<const N: usize>(&mut self, lay: &Layout, arena: &[u8], ph: &mut Phases) -> Result<()> {
         let mut c0 = 0;
         while c0 < lay.rel.len() {
             let (cr, n) = lay.next_fill(c0, self.words);
             c0 = cr.end;
             self.scatter::<N>(lay, arena, cr, n, ph);
-            self.count(lay, ph);
+            self.count(lay, ph)?;
         }
+        Ok(())
     }
 
-    /// Makes the accumulators hash tables with room for `per` more k-mers
-    /// each. Hash tables take a fill unsorted, so a fill's size no longer
-    /// matters much: fills shrink to [`HASH_FILL`] bytes of words, freeing
-    /// the rest of the sort buffer (the default 4 GB is there for inputs
-    /// sorted whole, such as assemblies).
-    fn start_hashing(&mut self, per: Option<usize>) {
+    /// Makes the accumulators hash tables of `slots[b]` slots each (else
+    /// with room for as many k-mers again, or for a fill when forced at the
+    /// start). Hash tables take a fill unsorted, so a fill's size no longer
+    /// matters much: fills shrink to the budget's `hash_fill` (at most
+    /// [`HASH_FILL`] bytes of words), freeing the rest of the sort buffer
+    /// for the counts.
+    fn start_hashing(&mut self, slots: Option<&[usize]>) {
         // the buffers go first (and now, not on another thread), so that
         // they and the new tables are never held together
         drop(std::mem::replace(&mut self.rcs, Buf::zeroed(0)));
-        let small = (HASH_FILL / std::mem::size_of::<W>()) as u64;
+        let small = self.budget.hash_fill;
         if self.words > small && std::env::var_os("MMKT_HASHFILL").is_none_or(|v| v != "0") {
             self.words = small;
             drop(std::mem::replace(&mut self.buf, Buf::zeroed(0)));
         }
         let bits = self.shift;
-        self.acc.par_iter_mut().for_each(|a| {
-            let more = per.unwrap_or(a.len());
-            a.switch_to_hash(more, bits);
+        self.acc.par_iter_mut().enumerate().for_each(|(b, a)| {
+            let n = slots.map_or_else(|| table_slots(2 * a.len()), |s| s[b]);
+            a.switch_to_hash(n, bits);
         });
         self.hashing = true;
         #[cfg(test)]
@@ -1674,10 +2321,13 @@ impl<W: Storable> Filler<W> {
 
     /// Gathers the accumulators into the table, clipping the counts; the
     /// lookup index is sized for the distinct k-mers.
-    fn gather(self, ph: &mut Phases) -> Gathered<W> {
-        let Filler { nb, bbits, kbits, shift, buf, rcs, acc, .. } = self;
+    fn gather(self, ph: &mut Phases) -> Result<Gathered<W>> {
+        let Filler { nb, bbits, kbits, shift, buf, rcs, acc, spill, .. } = self;
         drop_later(buf);
         drop_later(rcs);
+        if let Some(s) = spill {
+            return merge_spilled(acc, s, (nb, bbits, kbits, shift), ph);
+        }
         let (mut start, mut len) = (vec![0usize; nb], vec![0usize; nb]);
         let mut cursor = 0usize;
         for (b, a) in acc.iter().enumerate() {
@@ -1685,9 +2335,11 @@ impl<W: Storable> Filler<W> {
             len[b] = a.len();
             cursor += a.len();
         }
-        let ibits = index_bits(cursor as u64, bbits, kbits);
+        let ibits = index_bits(cursor as u64, INDEX_PER, bbits, kbits);
         let per_bucket = 1usize << (ibits - bbits);
         let islot_shift = kbits - ibits;
+        let held: usize = acc.iter().map(|a| a.bytes()).sum();
+        check_fits(cursor * (std::mem::size_of::<W>() + 2) + nb * per_bucket * 4, held, cursor)?;
         let mut ends = vec![0u32; nb * per_bucket];
         let mut out_k: Buf<W> = Buf::zeroed(cursor);
         let mut out_c: Buf<u16> = Buf::zeroed(cursor);
@@ -1716,8 +2368,92 @@ impl<W: Storable> Filler<W> {
             })
             .sum();
         ph.mark("gather");
-        Gathered { kmers: out_k, counts: out_c, start, len, ends, ibits, clipped }
+        Ok(Gathered { kmers: out_k, counts: out_c, start, len, ends, ibits, clipped })
     }
+}
+
+/// [`Filler::gather`] after spills: each bucket's runs merged with what is
+/// still in memory. A bucket is given room for every k-mer of every source
+/// (its distinct k-mers are only known once merged); the room it does not
+/// use is never written, so it takes no memory.
+fn merge_spilled<W: Storable>(acc: Vec<Acc<W>>, spill: Spill, (nb, bbits, kbits, shift): (usize, u32, u32, u32), ph: &mut Phases) -> Result<Gathered<W>> {
+    let room: Vec<usize> = (0..nb).map(|b| acc[b].len() + spill.segments(b).map(|s| s.n as usize).sum::<usize>()).collect();
+    let mut start = vec![0usize; nb];
+    let mut cursor = 0usize;
+    for b in 0..nb {
+        start[b] = cursor;
+        cursor += room[b];
+    }
+    // The distinct k-mers are at least each bucket's biggest source and at
+    // most their sum, and the outputs have room for the sum; but their
+    // pages are only touched as k-mers are written, so only the distinct
+    // k-mers must fit. If even the least cannot, stop now; else merge,
+    // stopping once more are found than fit.
+    let w = std::mem::size_of::<W>() + 2;
+    let held: usize = acc.iter().map(|a| a.bytes()).sum();
+    let least: usize = (0..nb).map(|b| spill.segments(b).map(|s| s.n as usize).fold(acc[b].len(), usize::max)).sum();
+    check_fits(least * w, held, least)?;
+    let room_now = crate::util::memory_available().map(|r| r.saturating_add(held));
+    let fit = room_now.map_or(usize::MAX, |r| r / w);
+    // k-mers found, and the room of the buckets they came from
+    let (found, done) = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0));
+    let mut out_k: Buf<W> = Buf::zeroed(cursor);
+    let mut out_c: Buf<u16> = Buf::zeroed(cursor);
+    let (ok, oc) = (SyncPtr(out_k.as_mut_ptr()), SyncPtr(out_c.as_mut_ptr()));
+    let (st, rm, sp, fd, dn) = (&start, &room, &spill, &found, &done);
+    let merged: Vec<Result<(usize, u64)>> = acc
+        .into_par_iter()
+        .enumerate()
+        .with_max_len(1)
+        .map(|(b, a)| {
+            let (ok, oc) = (ok, oc);
+            if fd.load(std::sync::atomic::Ordering::Relaxed) > fit {
+                return Ok((0, 0)); // the error is reported below
+            }
+            let (aks, acs) = a.into_sorted(shift);
+            let runs = read_runs(sp, b)?;
+            // SAFETY: bucket b's k-mers go to their own range
+            // start[b]..start[b] + room[b] of the outputs.
+            let (dk, dc) = unsafe { (std::slice::from_raw_parts_mut(ok.0.add(st[b]), rm[b]), std::slice::from_raw_parts_mut(oc.0.add(st[b]), rm[b])) };
+            let (u, cl) = spill::merge(&aks, &acs, &runs, dk, dc, u16::tally);
+            fd.fetch_add(u, std::sync::atomic::Ordering::Relaxed);
+            dn.fetch_add(rm[b], std::sync::atomic::Ordering::Relaxed);
+            Ok((u, cl))
+        })
+        .collect();
+    let n = found.into_inner();
+    if let Some(r) = room_now.filter(|_| n > fit) {
+        // the rest of the buckets as distinct as those merged
+        let est = (n as f64 * cursor as f64 / done.into_inner().max(1) as f64) as usize;
+        return Err(too_big(est, "about ", est * w, r));
+    }
+    let mut len = vec![0usize; nb];
+    let mut clipped = 0u64;
+    for (b, m) in merged.into_iter().enumerate() {
+        let (u, cl) = m?;
+        len[b] = u;
+        clipped += cl;
+    }
+    // the lookup index, sized for the merged k-mers
+    let ibits = index_bits(len.iter().sum::<usize>() as u64, INDEX_PER, bbits, kbits);
+    let per_bucket = 1usize << (ibits - bbits);
+    let mut ends = vec![0u32; nb * per_bucket];
+    let ks: &[W] = &out_k;
+    ends.par_chunks_mut(per_bucket).enumerate().for_each(|(b, es)| slot_ends(&ks[start[b]..start[b] + len[b]], es, kbits - ibits));
+    ph.mark("merge");
+    Ok(Gathered { kmers: out_k, counts: out_c, start, len, ends, ibits, clipped })
+}
+
+/// Bucket `b` of every run of `spill`, encoded.
+fn read_runs(spill: &Spill, b: usize) -> Result<Vec<Vec<u8>>> {
+    spill
+        .segments(b)
+        .map(|seg| {
+            let mut v = Vec::new();
+            spill.read(seg, &mut v)?;
+            Ok(v)
+        })
+        .collect()
 }
 
 /// Sorts one bucket's k-mers (`ks`, as their low `bits` bits), moves its
@@ -1846,6 +2582,13 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
+    /// Where tests spill (not the system's temporary directory).
+    fn test_tmp() -> PathBuf {
+        let d = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/tmp");
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
     fn naive(seqs: &[&[u8]], k: usize) -> BTreeMap<u64, usize> {
         let mut m = BTreeMap::new();
         for s in seqs {
@@ -1926,13 +2669,14 @@ mod tests {
                 let seqs: Sequences = refs.iter().collect();
                 let c = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap().install(|| {
                     // a budget of ~n/7 words forces several rounds
-                    let mem = if mem == usize::MAX { mem } else { (n as usize / 7).max(64) * (lay_words / 8) };
+                    let w = if mem == usize::MAX { usize::MAX / lay_words } else { (n as usize / 7).max(64) };
                     if words == 32 {
-                        engine::<u32, 16>(k, 3, Input::Borrowed(&seqs), mem, mode)
+                        engine::<u32, 16>(k, 3, Input::Borrowed(&seqs), Budget::words::<u32>(w), &test_tmp(), mode)
                     } else {
-                        engine::<u64, 8>(k, 3, Input::Borrowed(&seqs), mem, mode)
+                        engine::<u64, 8>(k, 3, Input::Borrowed(&seqs), Budget::words::<u64>(w), &test_tmp(), mode)
                     }
-                });
+                })
+                .unwrap();
                 let got: Vec<(u64, usize)> = c.iter().map(|(x, n)| (x.bits(), n as usize)).collect();
                 assert!(got == want, "k={k} words={words} mem={mem} rescan={rescan} hash={hash:?}");
                 assert_eq!(c.histogram().distinct() as usize, c.len());
@@ -1996,7 +2740,8 @@ mod tests {
                 .num_threads(2)
                 .build()
                 .unwrap()
-                .install(|| engine::<u64, 8>(5, 2, Input::Borrowed(&seqs), 64 * 8, mode));
+                .install(|| engine::<u64, 8>(5, 2, Input::Borrowed(&seqs), Budget::words::<u64>(64), &test_tmp(), mode))
+                .unwrap();
             let got: Vec<(u64, usize)> = c.iter().map(|(x, n)| (x.bits(), n as usize)).collect();
             let w: Vec<(u64, usize)> = want.iter().map(|(&x, &n)| (x, n.min(32767))).collect();
             assert!(got == w, "rescan={rescan} hash={hash:?}");
@@ -2020,30 +2765,41 @@ mod tests {
         for (bits, cb) in [(56u32, 8u32), (50, 14), (36, 28)] {
             let keymask = (1u64 << bits) - 1;
             let common: Vec<u64> = (0..20).map(|_| next() & keymask).chain([0, keymask]).collect();
-            let mut want: BTreeMap<u64, u64> = BTreeMap::new();
-            let mut packed = PackedAcc::new(4, cb);
-            let mut wide = HashAcc::<u64>::new(4);
-            let mut xs = Vec::new();
-            for i in 0..300_000 {
-                let x = if i % 3 == 0 { common[(next() % common.len() as u64) as usize] } else { next() % 50_000 & keymask };
-                xs.push(x);
-                *want.entry(x).or_insert(0) += 1;
+            // tables of odd sizes; each drained (a spill) and filled again,
+            // grown to a size of no particular form in between
+            let mut packed = PackedAcc::with_slots(5, cb);
+            let mut wide = HashAcc::<u64>::with_slots(5);
+            for round in 0..2 {
+                let mut want: BTreeMap<u64, u64> = BTreeMap::new();
+                let mut xs = Vec::new();
+                for i in 0..300_000 {
+                    let x = if i % 3 == 0 { common[(next() % common.len() as u64) as usize] } else { next() % 50_000 & keymask };
+                    xs.push(x);
+                    *want.entry(x).or_insert(0) += 1;
+                }
+                packed.add_all(&xs);
+                wide.add_all(&xs);
+                for &(x, c) in &[(common[0], 1_000_000u64), (common[1], 255), (common[2], 256), (12_345, 70_000), (common[3], 300_000_000)] {
+                    packed.add(x, c);
+                    wide.add(x, c as u32);
+                    *want.entry(x).or_insert(0) += c;
+                }
+                assert!(!packed.big.is_empty(), "cb {cb}: no carries tested");
+                let ((pk, pc), (wk, wc)) = if round == 0 {
+                    let got = (packed.drain_sorted::<u64>(bits), wide.drain_sorted(bits));
+                    assert!(packed.len == 0 && packed.big.is_empty() && wide.len == 0, "cb {cb}: drained");
+                    packed.grow_to(packed.slots.len() + 12_347);
+                    wide.grow_to(wide.slots.len() + 12_347);
+                    got
+                } else {
+                    (std::mem::replace(&mut packed, PackedAcc::with_slots(8, cb)).into_sorted::<u64>(bits), std::mem::replace(&mut wide, HashAcc::with_slots(8)).into_sorted(bits))
+                };
+                let wk2: Vec<u64> = want.keys().copied().collect();
+                let wc2: Vec<u32> = want.values().map(|&c| c as u32).collect();
+                assert_eq!(pk, wk2, "cb {cb} round {round}: keys");
+                assert_eq!(pc, wc2, "cb {cb} round {round}: counts");
+                assert_eq!((pk, pc), (wk, wc), "cb {cb} round {round}: packed vs wide");
             }
-            packed.add_all(&xs);
-            wide.add_all(&xs);
-            for &(x, c) in &[(common[0], 1_000_000u64), (common[1], 255), (common[2], 256), (12_345, 70_000), (common[3], 300_000_000)] {
-                packed.add(x, c);
-                wide.add(x, c as u32);
-                *want.entry(x).or_insert(0) += c;
-            }
-            assert!(!packed.big.is_empty(), "cb {cb}: no carries tested");
-            let (pk, pc) = packed.into_sorted::<u64>(bits);
-            let (wk, wc) = wide.into_sorted(bits);
-            let wk2: Vec<u64> = want.keys().copied().collect();
-            let wc2: Vec<u32> = want.values().map(|&c| c as u32).collect();
-            assert_eq!(pk, wk2, "cb {cb}: keys");
-            assert_eq!(pc, wc2, "cb {cb}: counts");
-            assert_eq!((pk, pc), (wk, wc), "cb {cb}: packed vs wide");
         }
     }
 
@@ -2094,10 +2850,11 @@ mod tests {
                 let (c, at) = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap().install(|| {
                     SWITCHED_AT.with(|c| c.set(0));
                     let c = if k <= 23 {
-                        engine::<u32, 16>(k, 3, Input::Borrowed(&seqs), 100_000, mode)
+                        engine::<u32, 16>(k, 3, Input::Borrowed(&seqs), Budget::words::<u32>(25_000), &test_tmp(), mode)
                     } else {
-                        engine::<u64, 8>(k, 3, Input::Borrowed(&seqs), 200_000, mode)
-                    };
+                        engine::<u64, 8>(k, 3, Input::Borrowed(&seqs), Budget::words::<u64>(25_000), &test_tmp(), mode)
+                    }
+                    .unwrap();
                     (c, SWITCHED_AT.with(|c| c.get()))
                 });
                 let tag = format!("{what} k={k} hash={hash:?}");
@@ -2115,6 +2872,59 @@ mod tests {
                 }
             }
           }
+        }
+    }
+
+    #[test]
+    fn spills_and_merges_exactly() {
+        // reads at 30x of a 20 kb genome after 300 kb seen once, counted on
+        // budgets so small that the counts are spilled many times, in every
+        // mode: the merged counts must equal a naive count
+        let mut seed = 29;
+        let genome = lcg_seq(20_000, &mut seed);
+        let mut data = vec![lcg_seq(150_000, &mut seed), lcg_seq(150_000, &mut seed)];
+        for _ in 0..300 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let at = (seed >> 33) as usize % (genome.len() - 2000);
+            data.push(genome[at..at + 2000].to_vec());
+        }
+        // one k-mer past the clip, spread over runs
+        data.extend((0..40).map(|_| vec![b'A'; 1004]));
+        let refs: Vec<&[u8]> = data.iter().map(|v| v.as_slice()).collect();
+        let seqs: Sequences = refs.iter().collect();
+        for k in [21usize, 31] {
+            let want: Vec<(u64, usize)> = naive(&refs, k).into_iter().map(|(x, n)| (x, n.min(32767))).collect();
+            for (mem, hash) in [(64 << 10, None), (64 << 10, Some(true)), (64 << 10, Some(false)), (1 << 20, None)] {
+                let mode = Mode { rescan: false, hash };
+                let (c, runs) = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap().install(|| {
+                    let c = if k <= 23 {
+                        engine::<u32, 16>(k, 3, Input::Borrowed(&seqs), Budget::new(mem, 4), &test_tmp(), mode)
+                    } else {
+                        engine::<u64, 8>(k, 3, Input::Borrowed(&seqs), Budget::new(mem, 8), &test_tmp(), mode)
+                    }
+                    .unwrap();
+                    (c, SPILLED.with(|c| c.get()))
+                });
+                let tag = format!("k={k} mem={mem} hash={hash:?}");
+                assert!(runs > 1, "{tag}: {runs} runs");
+                let got: Vec<(u64, usize)> = c.iter().map(|(x, n)| (x.bits(), n as usize)).collect();
+                assert!(got == want, "{tag}");
+                assert_eq!(c.histogram().distinct() as usize, c.len(), "{tag}");
+                assert_eq!(c.histogram().get(32767), 1, "{tag}");
+                let total: usize = naive(&refs, k).values().sum();
+                assert_eq!(c.histogram().instances() as usize, total, "{tag}");
+                for &(x, n) in want.iter().step_by(17) {
+                    assert_eq!(c.lookup_bits(x) as usize, n, "{tag}");
+                    assert_eq!(c.lookup_bits(x ^ 2), want.binary_search_by_key(&(x ^ 2), |p| p.0).map_or(0, |i| want[i].1 as u16), "{tag}");
+                }
+                let mut buf = crate::profile::SegmentBuf::default();
+                let (lo, hi) = (want[want.len() / 4].0, want[3 * want.len() / 4].0);
+                let (ks, _) = crate::profile::Sealed::segment(&c, lo, hi, &mut buf);
+                let w: Vec<u64> = want.iter().map(|p| p.0).filter(|&x| x >= lo && x <= hi).collect();
+                assert_eq!(ks, &w[..], "{tag}: segment");
+                let pieces: usize = c.pieces().iter().map(|p| p.counts.len()).sum();
+                assert_eq!(pieces, want.len(), "{tag}: pieces");
+            }
         }
     }
 

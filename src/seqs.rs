@@ -6,31 +6,92 @@ use crate::{Error, Result};
 
 mod align;
 mod par;
+mod xform;
+
+pub(crate) use xform::Xform;
 
 /// Where [`Sequences::read_files_batched`] hands its batches.
 pub(crate) struct Batcher<'f> {
     /// bases per batch (about: a batch is handed over once it has as many)
     pub(crate) target: usize,
+    /// bases per batch after the first (the first decides whether the
+    /// input is counted in one round; later ones are held beside the counts)
+    pub(crate) then: usize,
     /// bases of a record cut at a batch's end that the next batch repeats
     pub(crate) overlap: usize,
-    /// takes a batch, and gives back a set whose memory is used again
-    pub(crate) sink: &'f mut (dyn FnMut(Sequences) -> anyhow::Result<Sequences> + Send),
+    /// takes a batch, and whether its last record is cut (goes on in the
+    /// next batch, which starts with its last `overlap` bases again), and
+    /// gives back a set whose memory is used again
+    pub(crate) sink: &'f mut (dyn FnMut(Sequences, bool) -> anyhow::Result<Sequences> + Send),
     /// records (or pieces of records) handed over so far
     pub(crate) handed: usize,
 }
 
 impl Batcher<'_> {
-    /// Hands `s` over; returns the set to read into next, emptied.
-    fn hand_over(&mut self, s: Sequences) -> anyhow::Result<Sequences> {
+    /// Hands `s` over (`cut`: its last record goes on in the next batch);
+    /// returns the set to read into next, emptied.
+    fn hand_over(&mut self, s: Sequences, cut: bool) -> anyhow::Result<Sequences> {
         self.handed += s.ends.len();
-        let mut back = (self.sink)(s)?;
+        self.target = self.then;
+        let mut back = (self.sink)(s, cut)?;
         back.bases.clear();
         back.ends.clear();
+        // a first batch bigger than the rest: its pages would stay resident
+        if back.bases.capacity() > 2 * self.target + (1 << 20) {
+            back.bases.shrink_to(self.target + self.target / 4);
+            back.ends.shrink_to_fit();
+        }
         Ok(back)
     }
 }
 
+/// Whole records and their bases, from the batches a [`Batcher`] hands
+/// over, in which a record may be cut into pieces.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Tally {
+    pub(crate) records: u64,
+    pub(crate) bases: u64,
+    /// bases the next batch repeats, if the last one was cut
+    keep: Option<usize>,
+}
+
+impl Tally {
+    /// Notes the next batch (`cut` as [`Batcher::sink`] is told; `overlap`
+    /// as the batcher's).
+    pub(crate) fn note(&mut self, s: &Sequences, cut: bool, overlap: usize) {
+        let (mut records, mut bases) = (s.len() as u64, s.total_bases() as u64);
+        if let Some(k) = self.keep.take() {
+            // the first record goes on from the last batch
+            records = records.saturating_sub(1);
+            bases -= k as u64;
+        }
+        if cut && !s.is_empty() {
+            self.keep = Some(s.get(s.len() - 1).len().min(overlap));
+        }
+        self.records += records;
+        self.bases += bases;
+    }
+}
+
 /// How [`Sequences::read_files_with`] reads.
+///
+/// `hoco` and `skip` change each sequence as it is read, as FastK's `-c` and
+/// `-bc` do, so that counts and profiles are of the changed sequences: with
+/// both, `AAACCGGTTA` and `skip: 2` give `GTA` (compressed to `ACGTA`, then
+/// `AC` skipped), and `GGGG` gives an empty sequence (`G`, skipped).
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// # let dir = std::env::temp_dir().join(format!("mmkt-doc-{}-readopts", std::process::id()));
+/// # std::fs::create_dir_all(&dir)?;
+/// use mmkt::{ReadOptions, Sequences};
+/// std::fs::write(dir.join("r.fa"), ">a\nAAACCGGTTA\n>b\nGGGG\n")?;
+/// let opts = ReadOptions { hoco: true, skip: 2, ..Default::default() };
+/// let s = Sequences::read_files_with(&[dir.join("r.fa")], &opts)?;
+/// assert_eq!(s.iter().collect::<Vec<_>>(), [b"GTA".as_slice(), b""]);
+/// # std::fs::remove_dir_all(&dir)?;
+/// # Ok(()) }
+/// ```
 #[derive(Clone, Debug, Default)]
 pub struct ReadOptions {
     /// Threads (0 = [`default_threads`](crate::default_threads)).
@@ -41,6 +102,25 @@ pub struct ReadOptions {
     /// a CRAM header's `@SQ UR:` tags, if it exists, or else the copies
     /// named by its `@SQ M5:` tags in `REF_PATH`'s local directories.
     pub reference: Option<PathBuf>,
+    /// Homopolymer-compress every sequence (FastK's `-c`): each run of one
+    /// letter becomes one letter, so `AAAACGG` reads as `ACG`. As FastK
+    /// does, runs are of identical bytes: case matters (`AaAa` is not a
+    /// run), and a run of `N`s becomes one `N`. See
+    /// [`Sequences::hoco`].
+    pub hoco: bool,
+    /// Ignore the first `skip` bases of every sequence, such as bar codes
+    /// (FastK's `-bc`). With `hoco`, they are the first bases of the
+    /// compressed sequence, as in FastK. A sequence of `skip` bases or fewer
+    /// is read as empty (it keeps its place, with an empty profile). See
+    /// [`Sequences::skip`].
+    pub skip: usize,
+}
+
+impl ReadOptions {
+    /// The change made to each sequence.
+    pub(crate) fn xform(&self) -> Xform {
+        Xform { hoco: self.hoco, skip: self.skip }
+    }
 }
 
 /// A set of sequences (reads, contigs, chromosomes) in input order, held
@@ -48,8 +128,9 @@ pub struct ReadOptions {
 /// [`Counts::write_profiles`](crate::Counts::write_profiles) and
 /// [`Table::write_profiles`](crate::Table::write_profiles).
 ///
-/// Records keep their bases as read (any case, any letters); counting
-/// treats only a/c/g/t as bases. Names are not kept: FastK does not use
+/// Records keep their bases as read (any case, any letters), unless read
+/// with [`ReadOptions::hoco`] or [`ReadOptions::skip`]; counting treats only
+/// a/c/g/t as bases. Names are not kept: FastK does not use
 /// them ([`windows`](crate::windows) reads names itself).
 ///
 /// ```
@@ -102,30 +183,70 @@ impl Sequences {
     /// # Ok(()) }
     /// ```
     pub fn read_files<P: AsRef<Path>>(paths: &[P], threads: usize) -> Result<Sequences> {
-        Sequences::read_files_with(paths, &ReadOptions { threads, reference: None })
+        Sequences::read_files_with(paths, &ReadOptions { threads, ..Default::default() })
     }
 
     /// [`read_files`](Sequences::read_files) with [`ReadOptions`]: for
-    /// CRAM, the reference its mapped reads are stored against.
+    /// CRAM, the reference its mapped reads are stored against; FastK's
+    /// homopolymer compression and bar-code prefix.
     ///
     /// ```no_run
     /// # fn main() -> mmkt::Result<()> {
     /// use mmkt::{ReadOptions, Sequences};
-    /// let opts = ReadOptions { threads: 8, reference: Some("asm.fa".into()) };
+    /// let opts = ReadOptions { threads: 8, reference: Some("asm.fa".into()), ..Default::default() };
     /// let reads = Sequences::read_files_with(&["hic.cram"], &opts)?;
     /// # Ok(()) }
     /// ```
     pub fn read_files_with<P: AsRef<Path>>(paths: &[P], opts: &ReadOptions) -> Result<Sequences> {
         let mut s = Sequences::new();
         for p in paths {
-            s.read_file_with(p.as_ref(), opts.threads, opts.reference.as_deref(), None)?;
+            s.read_file_with(p.as_ref(), opts, None)?;
         }
         Ok(s)
     }
 
     /// Appends every record of one file.
     pub fn read_file(&mut self, path: impl AsRef<Path>, threads: usize) -> Result<()> {
-        self.read_file_with(path.as_ref(), threads, None, None)
+        self.read_file_with(path.as_ref(), &ReadOptions { threads, ..Default::default() }, None)
+    }
+
+    /// Homopolymer-compresses every sequence in place, as FastK's `-c` does
+    /// to what it reads (and [`ReadOptions::hoco`] as files are read): each
+    /// run of one byte becomes one byte. Runs are of identical bytes, so
+    /// case matters, and a run of `N`s becomes one `N`. FastK compresses
+    /// before it skips a bar-code prefix: call this before
+    /// [`skip`](Sequences::skip).
+    ///
+    /// ```
+    /// use mmkt::Sequences;
+    /// let mut s: Sequences = ["AAAACGGT", "AaAaNNNNTT"].into_iter().collect();
+    /// s.hoco();
+    /// assert_eq!(s.iter().collect::<Vec<_>>(), [b"ACGT".as_slice(), b"AaAaNT"]);
+    /// ```
+    pub fn hoco(&mut self) {
+        self.transform(Xform { hoco: true, skip: 0 });
+    }
+
+    /// Drops the first `n` bases of every sequence in place, as FastK's
+    /// `-bc` ignores bar codes (and [`ReadOptions::skip`] as files are
+    /// read); a sequence of `n` bases or fewer becomes empty and keeps its
+    /// place.
+    ///
+    /// ```
+    /// use mmkt::Sequences;
+    /// let mut s: Sequences = ["ACGTACGTAC", "ACG"].into_iter().collect();
+    /// s.skip(4);
+    /// assert_eq!(s.iter().collect::<Vec<_>>(), [b"ACGTAC".as_slice(), b""]);
+    /// assert_eq!(s.len(), 2);
+    /// ```
+    pub fn skip(&mut self, n: usize) {
+        self.transform(Xform { hoco: false, skip: n });
+    }
+
+    /// Applies `xf` to every sequence (as FastK treats FASTA records).
+    fn transform(&mut self, xf: Xform) {
+        let mut run = xf.start(true);
+        xf.apply_arena(&mut self.bases, &mut self.ends, 0, &mut run, true, 1);
     }
 
     /// Reads files as [`read_files`](Sequences::read_files) does, but hands
@@ -133,25 +254,22 @@ impl Sequences {
     /// returns the last batch. A batch may end inside a record: the next
     /// batch then starts with the record's last `b.overlap` bases again, so
     /// that with an overlap of k - 1 every k-mer is in exactly one batch
-    /// (right for counting, not for profiles).
-    pub(crate) fn read_files_batched<P: AsRef<Path>>(
-        paths: &[P],
-        threads: usize,
-        reference: Option<&Path>,
-        b: &mut Batcher,
-    ) -> Result<Sequences> {
+    /// (right for counting, not for profiles). The sequences are changed as
+    /// `opts` says before they are cut, so each batch holds pieces of the
+    /// changed sequences.
+    pub(crate) fn read_files_batched<P: AsRef<Path>>(paths: &[P], opts: &ReadOptions, b: &mut Batcher) -> Result<Sequences> {
         let mut s = Sequences::new();
         for p in paths {
-            s.read_file_with(p.as_ref(), threads, reference, Some(b))?;
+            s.read_file_with(p.as_ref(), opts, Some(b))?;
             if s.bases.len() >= b.target {
                 // between files: whole records only
-                s = b.hand_over(s).map_err(|e| Error::Input { path: p.as_ref().to_path_buf(), source: e })?;
+                s = b.hand_over(s, false).map_err(|e| Error::Input { path: p.as_ref().to_path_buf(), source: e })?;
             }
         }
         Ok(s)
     }
 
-    fn read_file_with(&mut self, path: &Path, threads: usize, reference: Option<&Path>, batch: Option<&mut Batcher>) -> Result<()> {
+    fn read_file_with(&mut self, path: &Path, opts: &ReadOptions, batch: Option<&mut Batcher>) -> Result<()> {
         let input = |e: anyhow::Error| Error::Input { path: path.to_path_buf(), source: e };
         let stdin = path == Path::new("-");
         let size = match stdin {
@@ -162,20 +280,21 @@ impl Sequences {
                 Err(e) => return Err(Error::io(path, e)),
             },
         };
-        let threads = crate::util::threads_or_default(threads);
+        let threads = crate::util::threads_or_default(opts.threads);
+        let xf = opts.xform();
         // SAM, BAM and CRAM, told by their first bytes (not from stdin)
         if !stdin && let Some(kind) = align::sniff(path).map_err(input)? {
-            return align::read(self, path, kind, threads, reference, batch).map_err(input);
+            return align::read(self, path, kind, threads, opts.reference.as_deref(), xf, batch).map_err(input);
         }
         // in batches even on one thread, so that memory stays bounded
         let res = if (threads > 1 || batch.is_some()) && size.is_none_or(|n| n >= par::MIN_SIZE) {
-            par::read_file(self, path, stdin, size, threads, batch)
+            par::read_file(self, path, stdin, size, threads, xf, batch)
         } else {
             if let Some(n) = size {
                 // a guess that saves regrowing the arena for plain input
                 self.bases.reserve(n as usize);
             }
-            mmft::open_with_threads(path, threads.clamp(1, 8)).and_then(|mut r| self.append(&mut r))
+            mmft::open_with_threads(path, threads.clamp(1, 8)).and_then(|mut r| self.append(&mut r, xf))
         };
         res.map_err(|e| match stdin {
             // a parse error at the start of stdin may be an alignment file
@@ -186,20 +305,23 @@ impl Sequences {
         })
     }
 
-    /// Appends the rest of `r`'s records, one at a time on this thread.
-    fn append(&mut self, r: &mut mmft::Reader) -> anyhow::Result<()> {
-        self.append_skipping(r, 0)
+    /// Appends the rest of `r`'s records, one at a time on this thread,
+    /// each changed by `xf`.
+    fn append(&mut self, r: &mut mmft::Reader, xf: Xform) -> anyhow::Result<()> {
+        self.append_skipping(r, 0, xf)
     }
 
     /// [`append`](Sequences::append) after passing over `skip` records.
-    fn append_skipping(&mut self, r: &mut mmft::Reader, skip: usize) -> anyhow::Result<()> {
+    fn append_skipping(&mut self, r: &mut mmft::Reader, skip: usize, xf: Xform) -> anyhow::Result<()> {
         for _ in 0..skip {
             if r.next()?.is_none() {
                 return Ok(());
             }
         }
         while let Some(rec) = r.next()? {
+            let at = self.bases.len();
             push_bases(&rec, &mut self.bases);
+            xf.record(&mut self.bases, at, true);
             self.ends.push(self.bases.len());
         }
         Ok(())

@@ -295,6 +295,40 @@ impl Table {
         crate::profile::write_profiles(self, seqs, prefix.as_ref(), opts)
     }
 
+    /// Writes the profiles of the sequences in files (read as `read`
+    /// says) against this table, as [`write_profiles`](Table::write_profiles)
+    /// does for sequences in memory, with the same files as a result. The
+    /// files are read in batches, never held whole (stdin, `-`, is). With
+    /// more than one part they are read twice: first for the number of
+    /// sequences and their bases, which FastK's split into parts needs.
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let dir = std::env::temp_dir().join(format!("mmkt-doc-{}-tprofiles", std::process::id()));
+    /// # std::fs::create_dir_all(&dir)?;
+    /// use mmkt::{Counter, ProfileOptions, Profiles, ReadOptions, Table, TableOptions};
+    /// std::fs::write(dir.join("r.fa"), ">a\nACGTACGTAC\n>b\nTTACGTACG\n")?;
+    /// let counts = Counter::new(5)?.threads(2).count_file(dir.join("r.fa"))?;
+    /// counts.write_table(dir.join("t"), &TableOptions::default())?;
+    /// let table = Table::open(dir.join("t"))?;
+    /// let opts = ProfileOptions { parts: 2, threads: 2 };
+    /// table.write_profiles_files(&[dir.join("r.fa")], &ReadOptions::default(), dir.join("r"), &opts)?;
+    /// let p = Profiles::open(dir.join("r"))?;
+    /// assert_eq!(p.get(1)?, [1, 5, 5, 5, 5]);
+    /// # std::fs::remove_dir_all(&dir)?;
+    /// # Ok(()) }
+    /// ```
+    pub fn write_profiles_files<P: AsRef<Path>>(&self, paths: &[P], read: &crate::ReadOptions, prefix: impl AsRef<Path>, opts: &ProfileOptions) -> Result<PathBuf> {
+        let read = crate::ReadOptions { threads: crate::util::threads_or_default(read.threads), ..read.clone() };
+        if paths.iter().any(|p| p.as_ref() == Path::new("-")) {
+            let seqs = crate::Sequences::read_files_with(paths, &read)?;
+            return self.write_profiles(&seqs, prefix, opts);
+        }
+        let pool = crate::util::pool(opts.threads)?;
+        let batch = crate::profile::profile_batch(crate::default_memory());
+        crate::profile::write_profiles_files(self, paths, &read, prefix.as_ref(), opts.parts, None, batch, &pool)
+    }
+
     /// The underlying FastK-layout table.
     pub(crate) fn as_fastk(&self) -> &FastkTable {
         &self.inner

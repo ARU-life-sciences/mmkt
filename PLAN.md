@@ -35,6 +35,9 @@ FastK semantics to keep (from its source):
 - `-t[N]`: table of k-mers with count >= N (stub records N). `-p` profiles,
   `-p:TABLE` relative profiles (then no histogram and no table).
 - `-c` homopolymer compression, `-bc N` skip the first N bases of each read.
+  Runs are of identical bytes (case-sensitive; N runs become one N), the
+  prefix is taken from the compressed read, and profiles are of the changed
+  reads (FK-27; done: `--hoco`, `--skip N`).
 - `.ktab` index width: 3 bytes if > 0x4000000 k-mers and k >= 12, 2 if
   >= 0x40000 and k >= 8, else 1. Parts split only at first-byte boundaries.
 - Profile codec: first count absolute (1 or 2 bytes), then first differences
@@ -165,9 +168,9 @@ the crate docs, and every help says what the command's example inputs are.
 3. Profiles (`-p`, `-p:table`) + `profile` command; FastK-layout `.prof`.
 4. Logex (expression parser and multi-table merge) + `merge`.
 5. Shim binaries; switch ploidyspec over and check its outputs are unchanged.
-6. u128 words (k <= 64); native formats; engine 2 for read sets; `-c`, `-bc`;
+6. u128 words (k <= 64); native formats; engine 2 for read sets;
    Python bindings if ploidyspec wants in-process counting. (SAM/BAM/CRAM
-   input: done, with mmst.)
+   input: done, with mmst. `-c`, `-bc`: done.)
 
 ## Status
 
@@ -280,6 +283,62 @@ See bottom of this file and `~/hub/projects/mmkt.md`.
     149 vs 192 s with equal user time). Logs: mmkt_mmst022, mmkt_bamphase,
     mmkt_readrss in reports/perf_results/runs.txt.
 
+- 2026-12-04: FastK's `-c` and `-bc`.
+  - `--hoco` and `--skip N` on `count` and `profile`; `-c` and `-bc<int>`
+    in `mmkt compat count`, parsed as FastK parses them, with its messages.
+    Library: `ReadOptions::{hoco, skip}`, `Counter::{hoco, skip}`,
+    `Sequences::{hoco, skip}`.
+  - Applied as sequences are read (src/seqs/xform.rs), in place (both only
+    shorten), before a batch is cut, so every reader (whole and streamed,
+    every format, stdin) and every consumer (count, -p, -p:TABLE, `mmkt
+    profile`) sees the same sequences. A FASTA record cut across chunks or
+    batches carries its run state; large arenas are changed on threads, in
+    groups of whole records.
+  - bench/compare_hoco.sh (k 5, 12, 21, 32; -T1, -T3; -c, -bc16, -c -bc16,
+    -c -bc3, -bc0; wrapped FASTA, FASTQ, gzip, 25,000 reads, two FASTQ
+    files together; mixed case, N runs, reads shorter than k and the
+    prefix): 200 of 200 identical (.hist, stub, table entries, part at -T1,
+    Tabex, -p through both Profex, -p:TABLE).
+    chr1 in 10 kb records (47 Mb), k21 -T4: identical in memory and
+    streamed (--mem 0.05), FastK 3.7-4.6 s, mmkt 1.6 s. SAM: identical
+    except FK-47. New FastK bugs FK-46, FK-47.
+
+- 2026-12-04 (later): a real memory budget, default --mem, streamed -p, the
+  memory preflight (M-7).
+  - `--mem` bounds all but the finished table: input batches, fill buffers
+    and the counts so far. Hash tables take any number of slots and grow
+    before each fill to hold the new k-mers the bucket's last fill
+    predicts, as far as the budget allows; past it the counts are spilled
+    (one temp file in --tmp, unlinked at once; per-bucket delta+LEB128
+    runs written in parallel) and heap-merged at the end. glibc kept the
+    freed per-bucket vectors resident (2 GiB over a 12 GiB budget, found
+    by sampling RSS against the tables' size): `malloc_trim` after each
+    fill (269 calls, 0.8 s).
+  - Default --mem (and `compat -M`): 3/4 of the memory left (MemAvailable,
+    cgroup room, RLIMIT_RSS - RSS, i.e. LSF's -M), 1-12 GB; a --mem above
+    the memory left warns. `mmkt::{default_memory, memory_available}`.
+  - M-7: the in-memory gather checks the counts fit; the spill merge
+    checks its lower bound (each bucket's largest source) first and stops
+    once more k-mers are merged than fit, estimating the total from the
+    buckets done (chr1: 37.07-37.12M vs 37,082,344). The error gives the
+    memory needed instead of the job being killed.
+  - -p streams: the input is read again a batch at a time (--mem/24
+    bases); PartWriter splits parts as FastK does; a record cut between
+    batches repeats k-1 bases. In-memory counts answer profile queries
+    through their own index, rebuilt at 4 k-mers a slot for profiling
+    (a byte a k-mer), in prefetched groups of 32. Copying each bucket's
+    k-mers out once a batch was the old way: 3.1 Gb of reads, lookup
+    88 -> 24 s (a prefetch pipeline was slower: 32 s).
+  - ddMalSylv1 HiFi (26.8 Gb gz, 888M distinct 31-mers), T7, node-14-22,
+    identical .hist and table: --mem 12 160 s 11.7 GiB, --mem 4 267 s
+    9.4 GiB (the finished table), FastK 375 s 8.9 GiB; count + -p (7
+    parts) 536 s 15.6 GiB vs FastK -p 532 s 8.9 GiB. Before: 505d02b
+    249 s 24.2 GiB (node-13-13); streamed -p with the old lookups 2514 s.
+  - Checks: 149 tests; bench/compare.sh, compare_prof.sh, compare_hoco.sh
+    all same; batched -p (chr1 at -M1 T1/T3, sample2k at --mem 0.05 T3)
+    equal to FastK by Profex, -A and -z. Profile bytes can differ from
+    FastK's where it splits a zero run (13+39 vs 52): README corrected.
+
 ## Deliberate differences from FastK
 
 From the review in notes/fastk_review.md (FK-nn / M-n there); results are
@@ -331,6 +390,13 @@ otherwise identical. Regression tests: tests/regress.rs.
 - Logex keeps histogram bins only up to count 32768 per worker (counts stop
   at 32767), so a huge `-hL:H` needs one histogram's memory; when even that
   fails it says FastK's "Out of memory (Allocating histogram)".
-- Still to do from the review: a memory preflight (M-7), case-sensitive
-  `-c` when it lands (FK-27),
-  magic/version/checksum in native formats.
+- `-c` and `-bc` (`--hoco`, `--skip`): FastK's results, except where its
+  reader cuts a sequence. A record over 1 MB is cut into data blocks with a
+  k-1 overlap and FastK skips the `-bc` prefix again at each cut, losing
+  the N k-mers that start there (FK-46); mmkt skips it once per sequence.
+  In SAM/BAM with `-c`, a read that does not fit the current data block is
+  compressed twice, the second time with the stale tail of the
+  uncompressed read after the NUL, whose k-mers are counted again (FK-47);
+  mmkt compresses each read once.
+- Still to do from the review: magic/version/checksum in native formats
+  (M-7, the memory preflight, done 2026-12-04).

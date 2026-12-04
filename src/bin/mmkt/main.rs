@@ -95,13 +95,22 @@ struct CountArgs {
     /// Threads [default: $LSB_DJOB_NUMPROC, else all cores]
     #[arg(short = 'T', long, default_value_t = 0, hide_default_value = true, value_parser = parse_threads)]
     threads: usize,
-    /// GB of memory for sorting k-mers [default: 4]
+    /// GB of memory for counting [default: 12, or 3/4 of the memory free if less]
     ///
-    /// Data with more k-mers than fit are counted a part at a time as they are read, each part
-    /// merged into the counts so far (FastK -M); with -p the input is held whole. The counts are
-    /// held in memory as well (10-18 bytes per distinct k-mer).
+    /// FastK's -M. It holds the input being read, the k-mers being sorted and the counts so far;
+    /// data with more k-mers than fit are counted a part at a time as they are read, and counts
+    /// that would pass it are spilled to a temporary file (--tmp) and merged back at the end. The
+    /// finished table is held in memory whatever this is: 6 bytes per distinct k-mer for k <= 23,
+    /// 10 above, and a byte more with -p; if it cannot fit in the memory left, the count stops
+    /// with a message giving the memory it needs. Under LSF, the memory free is the job's -M.
     #[arg(long, value_name = "GB")]
     mem: Option<f64>,
+    /// Directory for the file counts are spilled to [default: $TMPDIR, else /tmp]
+    ///
+    /// Only used when the counts pass --mem (FastK's -P). The file is removed as soon as it is
+    /// made, so nothing is left there however the count ends.
+    #[arg(long, value_name = "DIR")]
+    tmp: Option<PathBuf>,
     /// Hidden part files the table and profiles are split into
     ///
     /// FastK writes one per thread; give FastK's -T to get the same part files as FastK. More
@@ -114,6 +123,19 @@ struct CountArgs {
     /// read through its .fai if it has one, else into memory.
     #[arg(long, value_name = "FASTA")]
     reference: Option<PathBuf>,
+    /// Homopolymer-compress every sequence before counting (FastK -c)
+    ///
+    /// Each run of one letter becomes one letter: AAAACGG is counted as ACG, and --profile gives
+    /// the profiles of the compressed sequences. As FastK: case matters (AaAa is not a run), and a
+    /// run of Ns becomes one N.
+    #[arg(long)]
+    hoco: bool,
+    /// Ignore the first N bases of every sequence, such as bar codes (FastK -bc)
+    ///
+    /// With --hoco, the first N of the compressed sequence, as FastK does. A sequence of N bases or
+    /// fewer has no k-mers (and an empty profile).
+    #[arg(long, value_name = "N", default_value_t = 0, hide_default_value = true)]
+    skip: usize,
     /// Report counts, timings and peak memory on stderr
     #[arg(short, long)]
     verbose: bool,
@@ -148,6 +170,18 @@ struct ProfileArgs {
     /// read through its .fai if it has one, else into memory.
     #[arg(long, value_name = "FASTA")]
     reference: Option<PathBuf>,
+    /// Homopolymer-compress every sequence before profiling it (FastK -c)
+    ///
+    /// Each run of one letter becomes one letter (case-sensitive; a run of Ns becomes one N), and
+    /// the profile is of the compressed sequence. For a table counted with 'count --hoco'.
+    #[arg(long)]
+    hoco: bool,
+    /// Ignore the first N bases of every sequence, such as bar codes (FastK -bc)
+    ///
+    /// With --hoco, the first N of the compressed sequence. The profile starts after them; a
+    /// sequence of N bases or fewer has an empty profile.
+    #[arg(long, value_name = "N", default_value_t = 0, hide_default_value = true)]
+    skip: usize,
     /// Report timings and peak memory on stderr
     #[arg(short, long)]
     verbose: bool,
@@ -694,12 +728,12 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Cmd::Count(a) => {
             let out = compat::out_prefix(a.out.as_deref(), &a.inputs)?;
             let mem = a.mem.map(|g| (g * (1u64 << 30) as f64) as usize);
-            let io = Io { reference: a.reference.as_deref() };
+            let io = Io { reference: a.reference.as_deref(), temp: a.tmp.as_deref(), hoco: a.hoco, skip: a.skip };
             count(&a.inputs, a.k, a.table, a.profile, a.threads, Some(a.parts), mem, &out, a.verbose, io)?;
         }
         Cmd::Profile(a) => {
             let out = compat::out_prefix(a.out.as_deref(), &a.inputs)?;
-            let io = Io { reference: a.reference.as_deref() };
+            let io = Io { reference: a.reference.as_deref(), hoco: a.hoco, skip: a.skip, ..Default::default() };
             profile_against(&a.inputs, &a.table, None, a.threads, Some(a.parts), &out, a.verbose, io)?;
         }
         Cmd::Combine(a) => {
@@ -868,12 +902,17 @@ fn pool(threads: usize) -> anyhow::Result<rayon::ThreadPool> {
 pub(crate) struct Io<'a> {
     /// CRAM's reference
     pub(crate) reference: Option<&'a std::path::Path>,
+    /// Where counts are spilled
+    pub(crate) temp: Option<&'a std::path::Path>,
+    /// homopolymer-compress each sequence (FastK -c)
+    pub(crate) hoco: bool,
+    /// bases skipped at the start of each sequence (FastK -bc)
+    pub(crate) skip: usize,
 }
 
 impl Io<'_> {
-    fn read(&self, inputs: &[PathBuf], threads: usize) -> mmkt::Result<mmkt::Sequences> {
-        let opts = mmkt::ReadOptions { threads, reference: self.reference.map(|p| p.to_path_buf()) };
-        mmkt::Sequences::read_files_with(inputs, &opts)
+    fn options(&self, threads: usize) -> mmkt::ReadOptions {
+        mmkt::ReadOptions { threads, reference: self.reference.map(|p| p.to_path_buf()), hoco: self.hoco, skip: self.skip }
     }
 }
 
@@ -898,18 +937,16 @@ pub(crate) fn profile_against(
     {
         anyhow::bail!("-p table k-mer size ({}) != k-mer specified ({k})", t.k());
     }
-    let seqs = io.read(inputs, threads)?;
-    let t1 = Instant::now();
-    t.write_profiles(&seqs, out, &ProfileOptions { parts: parts.unwrap_or(threads), threads })?;
+    // read in batches, never held whole
+    let stub = t.write_profiles_files(inputs, &io.options(threads), out, &ProfileOptions { parts: parts.unwrap_or(threads), threads })?;
     if verbose {
+        let n = mmkt::Profiles::open(&stub)?.len();
         eprintln!(
-            "mmkt: profiled {} sequences against {} ({} {}-mers): read {:.2}s, profile {:.2}s, peak memory {}",
-            seqs.len(),
+            "mmkt: profiled {n} sequences against {} ({} {}-mers): read and profile {:.2}s, peak memory {}",
             table.display(),
             t.len(),
             t.k(),
-            (t1 - t0).as_secs_f64(),
-            t1.elapsed().as_secs_f64(),
+            t0.elapsed().as_secs_f64(),
             peak_memory()
         );
     }
@@ -933,46 +970,52 @@ pub(crate) fn count(
 ) -> anyhow::Result<()> {
     let threads = threads_or_default(threads);
     let t0 = Instant::now();
-    let mut counter = Counter::new(k)?.threads(threads);
+    // -c and -bc apply to files the counter reads, and to `io.read`'s
+    let mut counter = Counter::new(k)?.threads(threads).hoco(io.hoco).skip(io.skip);
     if let Some(r) = io.reference {
         counter = counter.reference(r);
     }
-    if let Some(m) = memory {
-        counter = counter.memory(m);
+    if let Some(t) = io.temp {
+        counter = counter.temp_dir(t);
     }
-    // profiles need the whole input; without them it is counted as it is
-    // read (and never held whole if bigger than the memory)
-    let (counts, seqs, t1) = if profile {
-        let seqs = io.read(inputs, threads)?;
-        let t1 = Instant::now();
-        (counter.count(&seqs)?, Some(seqs), Some(t1))
+    if let (Some(m), Some(room)) = (memory, mmkt::memory_available())
+        && m > room
+    {
+        eprintln!(
+            "mmkt: warning: --mem {:.1} GB is more than the {:.1} GB left (the free memory, or what the job may use)",
+            m as f64 / (1u64 << 30) as f64,
+            room as f64 / (1u64 << 30) as f64
+        );
+    }
+    let memory = memory.unwrap_or_else(mmkt::default_memory);
+    counter = counter.memory(memory);
+    // counted as it is read, never held whole; profiles read it again
+    let parts = parts.unwrap_or(threads);
+    let counts = if profile {
+        counter.count_files_profiled(inputs, out, &ProfileOptions { parts, threads })?
     } else {
-        (counter.count_files(inputs)?, None, None)
+        counter.count_files(inputs)?
     };
     let t2 = Instant::now();
     counts.write_hist(out)?;
-    let parts = parts.unwrap_or(threads);
     if let Some(min_count) = table {
         counts.write_table(out, &TableOptions { min_count, parts, threads })?;
-    }
-    if let Some(seqs) = &seqs {
-        counts.write_profiles(seqs, out, &ProfileOptions { parts, threads })?;
     }
     let t3 = Instant::now();
     if verbose {
         let mut e = std::io::stderr().lock();
         let h = counts.histogram();
-        writeln!(e, "mmkt: {} distinct {k}-mers, {} instances", h.distinct(), h.instances())?;
-        let counted = match t1 {
-            Some(t1) => format!("read {:.2}s, count {:.2}s", (t1 - t0).as_secs_f64(), (t2 - t1).as_secs_f64()),
-            None => format!("read and count {:.2}s", (t2 - t0).as_secs_f64()),
-        };
+        let hoco = if io.hoco { "hoco-" } else { "" };
+        writeln!(e, "mmkt: {} distinct {k}-{hoco}mers, {} instances", h.distinct(), h.instances())?;
+        let what = if profile { "read, count and profile" } else { "read and count" };
+        let counted = format!("{what} {:.2}s", (t2 - t0).as_secs_f64());
         writeln!(
             e,
-            "mmkt: {counted}, write {:.2}s, total {:.2}s on {threads} threads, peak memory {}",
+            "mmkt: {counted}, write {:.2}s, total {:.2}s on {threads} threads, peak memory {} (--mem {:.1})",
             (t3 - t2).as_secs_f64(),
             (t3 - t0).as_secs_f64(),
-            peak_memory()
+            peak_memory(),
+            memory as f64 / (1u64 << 30) as f64
         )?;
     }
     Ok(())

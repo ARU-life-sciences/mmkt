@@ -14,6 +14,13 @@
 //! ([`Placer`]), so that the arena's pages are faulted in on every thread.
 //! FASTQ is cut and parsed by [`mmft::fastq_records`] and placed the same
 //! way.
+//!
+//! FastK's `-c` and `-bc` ([`Xform`]) are applied to the arena's bytes
+//! once they are placed ([`Pending`]): before a batch is handed over, and
+//! at the end of the file. A FASTA record a batch ends inside is changed up
+//! to the cut, and the rest of it later with the state carried over, so the
+//! batches hold pieces of the changed record (whose last k - 1 bases start
+//! the next batch).
 
 use std::fs::File;
 use std::io::Read;
@@ -26,8 +33,38 @@ use mmft::io::fasta::Rest;
 use mmft::io::input::Compression;
 use mmft::{Format, Reader};
 
-use super::{Batcher, Sequences};
+use super::xform::Run;
+use super::{Batcher, Sequences, Xform};
 use crate::util::SyncPtr;
+
+/// The bytes placed in the arena but not yet changed by an [`Xform`].
+struct Pending {
+    xf: Xform,
+    /// bytes below this are changed
+    done: usize,
+    /// records ending at `ends[..rec]` are changed
+    rec: usize,
+    /// the state of the record at `done`
+    run: Run,
+    threads: usize,
+}
+
+impl Pending {
+    /// For the records appended to `seqs` from now on; `None` if `xf`
+    /// changes nothing.
+    fn new(xf: Xform, seqs: &Sequences, threads: usize) -> Option<Pending> {
+        (!xf.is_identity()).then(|| Pending { xf, done: seqs.bases.len(), rec: seqs.ends.len(), run: xf.start(true), threads })
+    }
+
+    /// Changes the bytes placed since the last call: `bases[done..]`, the
+    /// records ending at `ends[rec..]`, and after them the bytes so far of
+    /// a record not yet ended, whose state is kept.
+    fn catch_up(&mut self, bases: &mut Vec<u8>, ends: &mut [usize]) {
+        self.xf.apply_arena(bases, &mut ends[self.rec..], self.done, &mut self.run, true, self.threads);
+        self.done = bases.len();
+        self.rec = ends.len();
+    }
+}
 
 /// Files smaller than this are read on one thread: starting the threads
 /// costs more than they save. In unit tests every file but an empty one
@@ -46,9 +83,18 @@ const CHUNK: usize = 4 << 20;
 const CHUNK: usize = 1000;
 
 /// Appends the records of `path` (`stdin`: standard input; `size`: the
-/// file's size) to `seqs` on `threads` (> 1) threads; with `batch`, hands
-/// over each batch as it fills (see [`Sequences::read_files_batched`]).
-pub(super) fn read_file(seqs: &mut Sequences, path: &Path, stdin: bool, size: Option<u64>, threads: usize, mut batch: Option<&mut Batcher>) -> Result<()> {
+/// file's size) to `seqs` on `threads` (> 1) threads, each changed by `xf`;
+/// with `batch`, hands over each batch as it fills (see
+/// [`Sequences::read_files_batched`]).
+pub(super) fn read_file(
+    seqs: &mut Sequences,
+    path: &Path,
+    stdin: bool,
+    size: Option<u64>,
+    threads: usize,
+    xf: Xform,
+    mut batch: Option<&mut Batcher>,
+) -> Result<()> {
     let comp = if stdin { None } else { Some(mmft::io::input::file_compression(path)?) };
     // BGZF is read again from its start by the workers, so the reader that
     // finds the format needn't inflate ahead on many threads; plain gzip is
@@ -61,7 +107,7 @@ pub(super) fn read_file(seqs: &mut Sequences, path: &Path, stdin: bool, size: Op
     if r.flat_file().is_some() || (format == Format::Fastq && stdin) {
         // GenBank/EMBL (converted to FASTA on one thread anyway), and FASTQ
         // from stdin, which can't be read again (see below)
-        return seqs.append(&mut r);
+        return seqs.append(&mut r, xf);
     }
     if let (Some(n), Some(c)) = (size, comp) {
         // a guess at the bases (plain DNA gzips 4-6 fold); more room is
@@ -73,19 +119,27 @@ pub(super) fn read_file(seqs: &mut Sequences, path: &Path, stdin: bool, size: Op
     }
     let (bases, ends) = (seqs.bases.len(), seqs.ends.len());
     let handed = batch.as_ref().map_or(0, |b| b.handed);
+    let mut pending = Pending::new(xf, seqs, threads);
     match format {
         Format::Fasta => {
             let (rest, base) = r.take_rest();
-            let res = fasta(seqs, rest, base, threads, &mut batch);
+            let res = fasta(seqs, rest, base, threads, &mut batch, &mut pending);
             if res.is_err() {
                 // keep the records read whole, as when reading in turn
                 let keep = if seqs.ends.len() > ends { seqs.ends[seqs.ends.len() - 1] } else { bases };
                 seqs.bases.truncate(keep);
+                return res;
             }
-            res
+            if let Some(p) = &mut pending {
+                p.catch_up(&mut seqs.bases, &mut seqs.ends);
+            }
+            Ok(())
         }
         Format::Fastq => {
-            if fastq(seqs, &mut r, threads, &mut batch).is_ok() {
+            if fastq(seqs, &mut r, threads, &mut batch, &mut pending).is_ok() {
+                if let Some(p) = &mut pending {
+                    p.catch_up(&mut seqs.bases, &mut seqs.ends);
+                }
                 return Ok(());
             }
             // mmft's parallel FASTQ parse checks a `\r` inside a line
@@ -96,14 +150,18 @@ pub(super) fn read_file(seqs: &mut Sequences, path: &Path, stdin: bool, size: Op
                 Some(b) if b.handed > handed => {
                     // batches went out: they hold this file's first records
                     // (FASTQ records are never cut), and the set the
-                    // records after them; read on from there
+                    // records after them, which are changed now; read on
+                    // from there
+                    if let Some(p) = &mut pending {
+                        p.catch_up(&mut seqs.bases, &mut seqs.ends);
+                    }
                     let taken = b.handed - handed - ends + seqs.ends.len();
-                    seqs.append_skipping(&mut again, taken)
+                    seqs.append_skipping(&mut again, taken, xf)
                 }
                 _ => {
                     seqs.bases.truncate(bases);
                     seqs.ends.truncate(ends);
-                    seqs.append(&mut again)
+                    seqs.append(&mut again, xf)
                 }
             }
         }
@@ -112,7 +170,14 @@ pub(super) fn read_file(seqs: &mut Sequences, path: &Path, stdin: bool, size: Op
 
 /// Appends the FASTA records of `rest` (whose records start at stream
 /// offset `base`; see [`Reader::take_rest`]).
-fn fasta(seqs: &mut Sequences, rest: Rest, base: u64, threads: usize, batch: &mut Option<&mut Batcher>) -> Result<()> {
+fn fasta(
+    seqs: &mut Sequences,
+    rest: Rest,
+    base: u64,
+    threads: usize,
+    batch: &mut Option<&mut Batcher>,
+    pending: &mut Option<Pending>,
+) -> Result<()> {
     let Sequences { bases, ends } = seqs;
     placing(bases, threads, |pl, pool| {
         let mut st = Stitch::new();
@@ -135,13 +200,13 @@ fn fasta(seqs: &mut Sequences, rest: Rest, base: u64, threads: usize, batch: &mu
                     },
                     |p| {
                         st.take(p, pl, ends);
-                        flush(pl, ends, st.open, batch)
+                        flush(pl, ends, st.open, batch, pending)
                     },
                 )?;
             }
             Rest::Stream(first, src) => stream(first, src, threads, |d| Part::of(d, pool.take()), |p| {
                 st.take(p, pl, ends);
-                flush(pl, ends, st.open, batch)
+                flush(pl, ends, st.open, batch, pending)
             })?,
             Rest::Bgzf(path) => {
                 let file = File::open(&path).with_context(|| format!("cannot open {}", path.display()))?;
@@ -164,7 +229,7 @@ fn fasta(seqs: &mut Sequences, rest: Rest, base: u64, threads: usize, batch: &mu
                         } else {
                             st.take(p, pl, ends);
                         }
-                        flush(pl, ends, st.open, batch)
+                        flush(pl, ends, st.open, batch, pending)
                     },
                 )?;
             }
@@ -184,7 +249,7 @@ struct Reads {
 
 /// Appends the rest of `r`'s FASTQ records, parsed by mmft on `threads`
 /// threads.
-fn fastq(seqs: &mut Sequences, r: &mut Reader, threads: usize, batch: &mut Option<&mut Batcher>) -> Result<()> {
+fn fastq(seqs: &mut Sequences, r: &mut Reader, threads: usize, batch: &mut Option<&mut Batcher>, pending: &mut Option<Pending>) -> Result<()> {
     let Sequences { bases, ends } = seqs;
     placing(bases, threads, |pl, pool| {
         mmft::fastq_records(
@@ -204,7 +269,7 @@ fn fastq(seqs: &mut Sequences, r: &mut Reader, threads: usize, batch: &mut Optio
                 anyhow::ensure!(!o.odd, "a FASTQ read's sequence and quality lengths differ");
                 ends.extend(o.ends.iter().map(|&e| pl.len + e));
                 pl.put(o.bases, 0);
-                flush(pl, ends, false, batch)?;
+                flush(pl, ends, false, batch, pending)?;
                 Ok(true)
             },
         )
@@ -250,9 +315,10 @@ fn stream<O: Send>(
 /// When reading in batches, hands the arena over once it holds a batch:
 /// the records ended so far, and the bytes of the open record (if `open`)
 /// as a record of its own, whose last `overlap` bytes start the next batch.
-/// The stitching goes on as before: it notes record ends by where the
+/// The bytes are changed first (`pending`), the open record's up to the
+/// cut. The stitching goes on as before: it notes record ends by where the
 /// arena has got to.
-fn flush(pl: &mut Placer, ends: &mut Vec<usize>, open: bool, batch: &mut Option<&mut Batcher>) -> Result<()> {
+fn flush(pl: &mut Placer, ends: &mut Vec<usize>, open: bool, batch: &mut Option<&mut Batcher>, pending: &mut Option<Pending>) -> Result<()> {
     let Some(b) = batch else { return Ok(()) };
     if pl.len < b.target {
         return Ok(());
@@ -260,6 +326,10 @@ fn flush(pl: &mut Placer, ends: &mut Vec<usize>, open: bool, batch: &mut Option<
     pl.busy.wait();
     // SAFETY: every byte below `len` has been written (no copies in flight)
     unsafe { pl.arena.set_len(pl.len) };
+    if let Some(p) = pending.as_mut() {
+        p.catch_up(pl.arena, ends);
+        pl.len = pl.arena.len();
+    }
     let last = ends.last().copied().unwrap_or(0);
     let cut = open && pl.len > last;
     if cut {
@@ -268,11 +338,16 @@ fn flush(pl: &mut Placer, ends: &mut Vec<usize>, open: bool, batch: &mut Option<
     let keep = if cut { (pl.len - last).min(b.overlap) } else { 0 };
     let tail = pl.arena[pl.len - keep..].to_vec();
     let full = Sequences { bases: std::mem::take(pl.arena), ends: std::mem::take(ends) };
-    let back = b.hand_over(full)?;
+    let back = b.hand_over(full, cut)?;
     *pl.arena = back.bases;
     *ends = back.ends;
     pl.arena.extend_from_slice(&tail);
     pl.len = pl.arena.len();
+    if let Some(p) = pending.as_mut() {
+        // the tail is changed already; the open record's state goes on
+        p.done = pl.len;
+        p.rec = ends.len();
+    }
     Ok(())
 }
 
@@ -707,7 +782,7 @@ mod tests {
     fn serial(text: &[u8]) -> Sequences {
         let mut s = Sequences::new();
         let mut r = Reader::new(std::io::Cursor::new(text.to_vec()));
-        s.append(&mut r).unwrap();
+        s.append(&mut r, Xform::default()).unwrap();
         s
     }
 
@@ -840,6 +915,54 @@ mod tests {
         Sequences::read_files(paths, threads)
     }
 
+    fn options(threads: usize, xf: Xform) -> crate::ReadOptions {
+        crate::ReadOptions { threads, hoco: xf.hoco, skip: xf.skip, ..Default::default() }
+    }
+
+    /// FastK's `-c` and `-bc` in the combinations tested.
+    const XFORMS: [Xform; 4] = [
+        Xform { hoco: false, skip: 0 },
+        Xform { hoco: true, skip: 0 },
+        Xform { hoco: false, skip: 16 },
+        Xform { hoco: true, skip: 3 },
+    ];
+
+    /// `s` with each record changed by `xf` on its own (the reference for
+    /// reading with `xf`).
+    fn changed(s: &Sequences, xf: Xform) -> Sequences {
+        let mut out = Sequences::new();
+        for r in s.iter() {
+            let mut b = r.to_vec();
+            let mut run = xf.start(true);
+            let w = xf.apply(&mut run, &mut b, 0, r.len(), 0);
+            out.push(&b[..w]);
+        }
+        out
+    }
+
+    /// FASTA of homopolymer runs (1 to 40 of a letter, mixed case, N runs),
+    /// wrapped at any width, so that runs cross line ends, chunks and
+    /// batches.
+    fn runs_text(s: &mut u64, bases: usize) -> Vec<u8> {
+        let mut t = Vec::new();
+        while t.len() < bases {
+            t.extend_from_slice(format!(">h{}\n", t.len()).as_bytes());
+            let len = if next(s).is_multiple_of(4) { next(s) as usize % 40 } else { next(s) as usize % 30_000 };
+            let width = 7 + next(s) as usize % 70;
+            let crlf = next(s).is_multiple_of(5);
+            let mut seq = Vec::new();
+            while seq.len() < len {
+                let c = b"ACGTacgtNA"[next(s) as usize % 10];
+                seq.extend(std::iter::repeat_n(c, 1 + (next(s) as usize % 40) * (next(s) as usize % 2)));
+            }
+            for line in seq.chunks(width) {
+                t.extend_from_slice(line);
+                t.extend_from_slice(if crlf { b"\r\n" } else { b"\n" });
+            }
+        }
+        t
+    }
+
     /// FASTA with long one-line records, wrapped ones with `\n` or `\r\n`
     /// line ends, blank lines, empty records and odd bytes, after some
     /// blank lines.
@@ -901,13 +1024,20 @@ mod tests {
         t
     }
 
+    /// Reading on several threads gives what reading in turn gives, and
+    /// with `-c`/`-bc` the records read in turn, each changed on its own.
     fn compare(paths: &[std::path::PathBuf], what: &str) {
-        let want = read(paths, 1);
-        for threads in [2, 3, 8] {
-            match (&want, read(paths, threads)) {
-                (Ok(w), Ok(g)) => same(&g, w, &format!("{what} on {threads} threads")),
-                (Err(w), Err(g)) => assert_eq!(g.to_string(), w.to_string(), "{what} on {threads} threads"),
-                (w, g) => panic!("{what} on {threads} threads: {:?} vs {:?}", w.as_ref().err(), g.err()),
+        let plain = read(paths, 1);
+        for xf in XFORMS {
+            let want = plain.as_ref().map(|s| changed(s, xf));
+            let threads: &[usize] = if xf.is_identity() { &[2, 3, 8] } else { &[1, 2, 8] };
+            for &threads in threads {
+                let tag = format!("{what} on {threads} threads, {xf:?}");
+                match (&want, Sequences::read_files_with(paths, &options(threads, xf))) {
+                    (Ok(w), Ok(g)) => same(&g, w, &tag),
+                    (Err(w), Err(g)) => assert_eq!(g.to_string(), w.to_string(), "{tag}"),
+                    (w, g) => panic!("{tag}: {:?} vs {:?}", w.as_ref().err(), g.err()),
+                }
             }
         }
     }
@@ -920,7 +1050,8 @@ mod tests {
         let s = &mut 11u64;
         let fa = write_all(&d, "a.fa", &fasta_text(s, 5 << 20));
         let fq = write_all(&d, "b.fq", &fastq_text(s, 3 << 20));
-        for f in fa.iter().chain(&fq) {
+        let runs = write_all(&d, "h.fa", &runs_text(s, 2 << 20));
+        for f in fa.iter().chain(&fq).chain(&runs) {
             compare(std::slice::from_ref(f), &f.display().to_string());
         }
         // several files in order, of any kinds
@@ -954,20 +1085,63 @@ mod tests {
         }
     }
 
+    /// The records of batches put back together: a cut record's pieces
+    /// joined less the bases each next piece repeats.
+    #[derive(Default)]
+    struct Stitched {
+        records: Vec<Vec<u8>>,
+        open: Option<(Vec<u8>, usize)>,
+        tally: crate::seqs::Tally,
+    }
+
+    impl Stitched {
+        fn take(&mut self, b: &Sequences, cut: bool, overlap: usize) {
+            self.tally.note(b, cut, overlap);
+            for i in 0..b.len() {
+                let piece = b.get(i);
+                let mut rec = match self.open.take() {
+                    Some((mut r, keep)) => {
+                        assert_eq!(&r[r.len() - keep..], &piece[..keep], "a piece starts with the last one's end");
+                        r.extend_from_slice(&piece[keep..]);
+                        r
+                    }
+                    None => piece.to_vec(),
+                };
+                if cut && i + 1 == b.len() {
+                    let keep = piece.len().min(overlap);
+                    self.open = Some((std::mem::take(&mut rec), keep));
+                } else {
+                    self.records.push(rec);
+                }
+            }
+        }
+    }
+
     /// Reads `paths` in batches of about `target` bases with an overlap of
-    /// `k - 1`: the windows of all batches, and how many were handed over.
-    fn batched(paths: &[std::path::PathBuf], threads: usize, target: usize, k: usize) -> crate::Result<(std::collections::HashMap<Vec<u8>, usize>, usize)> {
+    /// `k - 1`, each sequence changed by `xf`: the windows of all batches,
+    /// how many were handed over, and the records stitched together.
+    fn batched(
+        paths: &[std::path::PathBuf],
+        threads: usize,
+        xf: Xform,
+        target: usize,
+        k: usize,
+    ) -> crate::Result<(std::collections::HashMap<Vec<u8>, usize>, usize, Stitched)> {
         let mut got = std::collections::HashMap::new();
         let mut batches = 0;
-        let mut sink = |b: Sequences| -> Result<Sequences> {
+        let mut st = Stitched::default();
+        let mut sink = |b: Sequences, cut: bool| -> Result<Sequences> {
             windows(&b, k, &mut got);
+            st.take(&b, cut, k - 1);
             batches += 1;
             Ok(b)
         };
-        let mut b = Batcher { target, overlap: k - 1, sink: &mut sink, handed: 0 };
-        let last = Sequences::read_files_batched(paths, threads, None, &mut b)?;
+        let mut b = Batcher { target, then: target / 2 + 1, overlap: k - 1, sink: &mut sink, handed: 0 };
+        let last = Sequences::read_files_batched(paths, &options(threads, xf), &mut b)?;
         windows(&last, k, &mut got);
-        Ok((got, batches))
+        st.take(&last, false, k - 1);
+        assert!(st.open.is_none(), "the last batch ends its records");
+        Ok((got, batches, st))
     }
 
     #[test]
@@ -984,26 +1158,37 @@ mod tests {
         bad.extend_from_slice(b"@x\nACGT\n+\nIII\n");
         let bad = write_all(&d, "bad.fq", &bad);
         let small = write_all(&d, "c.fa", b">s\nACGTACGTTTGACCA\n>t\nGGGGCCCCAAAATTTT\n");
-        let mut sets: Vec<(Vec<std::path::PathBuf>, String)> = fa.iter().chain(&fq).chain(&odd).chain(&bad).map(|f| (vec![f.clone()], f.display().to_string())).collect();
+        let runs = write_all(&d, "h.fa", &runs_text(s, 1 << 20));
+        let mut sets: Vec<(Vec<std::path::PathBuf>, String)> =
+            fa.iter().chain(&fq).chain(&odd).chain(&bad).chain(&runs).map(|f| (vec![f.clone()], f.display().to_string())).collect();
         sets.push((vec![fa[2].clone(), small[0].clone(), fq[1].clone(), fa[0].clone(), small[1].clone()], "five files".into()));
         for (paths, what) in &sets {
-            for k in [5usize, 21] {
-                let mut want = std::collections::HashMap::new();
-                let whole = read(paths, 1);
-                if let Ok(w) = &whole {
-                    windows(w, k, &mut want);
-                }
-                for threads in [1, 2, 3, 8] {
-                    for target in [5_000usize, 70_000] {
-                        let tag = format!("{what}, k {k}, {threads} threads, batches of {target}");
-                        match (&whole, batched(paths, threads, target, k)) {
-                            (Ok(_), Ok((got, n))) => {
-                                assert!(got == want, "{tag}: windows differ");
-                                // (a stream's first read can hold a whole small file)
-                                assert!(n >= 1 || paths.iter().all(|p| p.ends_with("c.fa")), "{tag}: no batch handed over");
+            let whole = read(paths, 1);
+            for xf in XFORMS {
+                // -c and -bc change each record before it is cut: the windows
+                // are those of the changed records, each once
+                let threads: &[usize] = if xf.is_identity() { &[1, 2, 3, 8] } else { &[1, 3] };
+                for k in [5usize, 21] {
+                    let mut want = std::collections::HashMap::new();
+                    if let Ok(w) = &whole {
+                        windows(&changed(w, xf), k, &mut want);
+                    }
+                    for &threads in threads {
+                        for target in [5_000usize, 70_000] {
+                            let tag = format!("{what}, k {k}, {threads} threads, batches of {target}, {xf:?}");
+                            match (&whole, batched(paths, threads, xf, target, k)) {
+                                (Ok(w), Ok((got, n, st))) => {
+                                    assert!(got == want, "{tag}: windows differ");
+                                    let w = changed(w, xf);
+                                    let recs: Vec<&[u8]> = (0..w.len()).map(|i| w.get(i)).collect();
+                                    assert!(st.records.iter().map(|r| r.as_slice()).eq(recs.iter().copied()), "{tag}: records stitched back differ");
+                                    assert_eq!((st.tally.records, st.tally.bases), (w.len() as u64, w.total_bases() as u64), "{tag}: tally");
+                                    // (a stream's first read can hold a whole small file)
+                                    assert!(n >= 1 || paths.iter().all(|p| p.ends_with("c.fa")), "{tag}: no batch handed over");
+                                }
+                                (Err(w), Err(g)) => assert_eq!(g.to_string(), w.to_string(), "{tag}"),
+                                (w, g) => panic!("{tag}: {:?} vs {:?}", w.as_ref().err(), g.err()),
                             }
-                            (Err(w), Err(g)) => assert_eq!(g.to_string(), w.to_string(), "{tag}"),
-                            (w, g) => panic!("{tag}: {:?} vs {:?}", w.as_ref().err(), g.err()),
                         }
                     }
                 }

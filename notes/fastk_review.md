@@ -381,9 +381,22 @@ empty.fa, onlyN.fa, short.fa, ml.fq, hi.fa, long.fa (all < 4 KB).
   canonicalise.
 
 ### FK-27 Homopolymer compression (-c) is case-sensitive
-- Where: io.c ADD macro (`c != lastc`), io.c:284-294 `homo_compress`. *Code.*
+- Where: io.c ADD macro (`c != lastc`, io.c:557-570), io.c:284-294 `homo_compress`. *Confirmed.*
 - `AaAa` is not a homopolymer run for FastK; runs of N collapse to one N.
-- Recommendation: when mmkt implements -c, reproduce exactly for compatibility and document.
+- Details (FASTA/FASTQ, the ADD path): runs join across line breaks; `lastc` is 0 at the start of
+  each input block (io.c:647) and NUL after each record (END_SEQ, io.c:548), so a NUL byte at the
+  start of a record is dropped. SAM/BAM (`homo_compress` from Add_Data_Block, io.c:309) always
+  keeps a read's first byte. `-bc` is applied after compression (split.c:154, 1075: `s +=
+  BC_PREFIX` on the stored, compressed read), and a read left with fewer than k bases has an empty
+  profile. `-bc` is parsed as option `b` whose value must start with `c` (FastK.c:257-265), so its
+  messages are `-c '…' argument is not an integer` and `Bar code prefiex must be non-negative`,
+  `-b`/`-bx` give `--b is not a legal optional argument`, and `-cbc3` (flags) gives `-b is an
+  illegal option`. Values over 2^31 wrap (`-bc4294967296` is 0).
+- mmkt (2026-12-04): reproduced: `--hoco`, `--skip N` (`mmkt count`, `mmkt profile`), `-c`,
+  `-bc<int>` in `mmkt compat count` with FastK's parsing and messages (values over 2^31-1 are
+  refused). bench/compare_hoco.sh: identical .hist, tables and profiles (-p, -p:TABLE) for
+  FASTA, FASTQ, gzip, mixed case, N runs, reads shorter than k and the prefix, k 5..32. Except
+  FK-46 and FK-47.
 
 ### FK-28 BAM/SAM semantics (for the mmst-based reader)
 - Where: io.c:1357, 1466 (skip records with flag & 0x900), io.c:1317-1400.
@@ -508,6 +521,26 @@ mmkt agrees with a naive model.
   same records give 2,400 profiled reads as BAM and 3,000 as CRAM.
 - mmkt (mmst's CRAM 3.0/3.1 reader): skips 0x900 records in CRAM too, so CRAM, BAM and SAM agree; on
   the CRAMs FastK can read (3.0, unaligned, which hold no 0x900 records) the counts are FastK's.
+
+### FK-46 `-bc` is applied again wherever a long record is cut into data blocks (found adding -c/-bc, 2026-12-04)
+- *Confirmed.* FastK reads into data blocks of 1 MB (`DT_BLOCK`, io.c:64). A record that does not fit
+  is cut: the ADD macro (io.c:557-570; Add_Data_Block, io.c:313-322, for SAM/BAM) ends the block and
+  starts the next with the last k-1 bases, so the k-mers across the cut are counted from the next
+  piece. split.c treats every piece as a read and skips `BC_PREFIX` bases from each (split.c:154,
+  1075), so the N k-mers that start at a cut are lost: `-k21 -bc5` on one 2.5 Mb record (two cuts)
+  counts 10 fewer k-mer instances than the same record cut by hand.
+- *Hits* only records over ~1 MB (assemblies), where a bar-code prefix makes little sense.
+- mmkt: skips the prefix once per sequence; bench/compare_hoco.sh keeps to shorter records.
+
+### FK-47 `-c` on SAM/BAM compresses a read twice when it starts a new data block (found adding -c/-bc, 2026-12-04)
+- *Confirmed.* The SAM/BAM reader calls `while (Add_Data_Block(dset,theR->len,theR->seq))`
+  (io.c:1604). Add_Data_Block compresses `seq` in place first (io.c:308-309, `homo_compress` writes a
+  NUL after the compressed bases) and then returns 1 if the block is full (io.c:311-321), and the
+  retry passes the original `len` again: the read is compressed a second time as its compressed
+  bases, a NUL, and the stale uncompressed tail, whose k-mers are counted again: `-k21 -c` on
+  25,000 reads with runs (60-200 runs each) gives 1,940,937 k-mer instances as SAM and 1,940,857 as
+  FASTQ (the same 1,940,579 distinct k-mers).
+- mmkt: compresses each read once, so SAM, BAM, CRAM and FASTA give the same counts.
 
 ---
 

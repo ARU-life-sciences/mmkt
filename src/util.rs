@@ -52,7 +52,10 @@ impl<T: Copy> Buf<T> {
             return Buf { ptr: std::ptr::NonNull::dangling(), len: n, mapped: 0 };
         }
         let populate = std::env::var_os("MMKT_POPULATE").is_some_and(|v| v == "1");
-        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | if populate { libc::MAP_POPULATE } else { 0 };
+        // NORESERVE: a buffer with room for the worst case (as a merge's
+        // output) is mostly never touched, so no swap is set aside for it,
+        // and the kernel's overcommit guess does not refuse it
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | if populate { libc::MAP_POPULATE } else { 0 };
         // SAFETY: a fresh private anonymous mapping; checked for failure.
         let p = unsafe { libc::mmap(std::ptr::null_mut(), bytes, libc::PROT_READ | libc::PROT_WRITE, flags, -1, 0) };
         if p == libc::MAP_FAILED {
@@ -149,6 +152,83 @@ pub fn default_threads() -> usize {
         .and_then(|s| s.parse().ok())
         .filter(|&n: &usize| n > 0)
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()))
+}
+
+/// Gives the heap's free memory back to the system. glibc keeps what is
+/// freed in its arenas resident, so vectors of a few hundred kB freed in
+/// their thousands (a bucket's sorted counts, once they become a hash table
+/// or are spilled) would stay part of the process's memory: 2 GB of it when
+/// 31-mers of 27 Gb of reads are counted in 12 GB. Cheap when there is
+/// little to give back.
+pub(crate) fn trim_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: malloc_trim only releases free pages of the heap
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
+/// Bytes of memory this process may still use, if anything says: the least
+/// of the free memory (`MemAvailable`), the room left under its control
+/// group's limit (cgroup v2 or v1, as containers and Slurm set), and the
+/// room left under its resident-memory limit (`ulimit -m`, which LSF sets
+/// to a job's `-M`). [`default_memory`](crate::default_memory) is three
+/// quarters of it (at most 12 GiB).
+///
+/// ```
+/// if let Some(n) = mmkt::memory_available() {
+///     println!("{:.1} GB to spare", n as f64 / 1e9);
+/// }
+/// ```
+pub fn memory_available() -> Option<usize> {
+    let mut least: Option<u64> = None;
+    let mut take = |v: u64| least = Some(least.map_or(v, |l| l.min(v)));
+    if let Ok(s) = std::fs::read_to_string("/proc/meminfo")
+        && let Some(kb) = s.lines().find(|l| l.starts_with("MemAvailable:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
+    {
+        take(kb * 1024);
+    }
+    if let Some(room) = cgroup_room() {
+        take(room);
+    }
+    let mut r = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: getrlimit writes the struct it is given.
+    if unsafe { libc::getrlimit(libc::RLIMIT_RSS, &mut r) } == 0 && r.rlim_cur != libc::RLIM_INFINITY {
+        #[allow(clippy::unnecessary_cast)] // rlim_t is 32 bits on 32-bit Linux
+        take((r.rlim_cur as u64).saturating_sub(resident().unwrap_or(0)));
+    }
+    least.map(|l| l.min(usize::MAX as u64) as usize)
+}
+
+/// This process's resident memory (`VmRSS`), in bytes.
+fn resident() -> Option<u64> {
+    let s = std::fs::read_to_string("/proc/self/status").ok()?;
+    let kb: u64 = s.lines().find(|l| l.starts_with("VmRSS:"))?.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kb * 1024)
+}
+
+/// The room left under this process's control-group memory limits.
+fn cgroup_room() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let mut least: Option<u64> = None;
+    for line in text.lines() {
+        let mut f = line.splitn(3, ':');
+        let (Some(_), Some(ctrl), Some(path)) = (f.next(), f.next(), f.next()) else { continue };
+        let (dir, limit, usage) = if ctrl.is_empty() {
+            (format!("/sys/fs/cgroup{path}"), "memory.max", "memory.current")
+        } else if ctrl.split(',').any(|c| c == "memory") {
+            (format!("/sys/fs/cgroup/memory{path}"), "memory.limit_in_bytes", "memory.usage_in_bytes")
+        } else {
+            continue;
+        };
+        let read = |f: &str| std::fs::read_to_string(format!("{dir}/{f}")).ok()?.trim().parse::<u64>().ok();
+        // "max", or a huge number, is no limit
+        if let Some(l) = read(limit).filter(|&l| l < 1 << 60) {
+            let room = l.saturating_sub(read(usage).unwrap_or(0));
+            least = Some(least.map_or(room, |m| m.min(room)));
+        }
+    }
+    least
 }
 
 /// `threads`, or [`default_threads`] if it is 0 (the crate's convention).
