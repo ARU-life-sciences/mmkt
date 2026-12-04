@@ -178,6 +178,12 @@ pub(super) fn merge<W: Word, C: Copy>(
 /// so each k-mer costs a few comparisons however many runs there are.
 pub(super) fn merge_with<W: Word>(ks: &[W], cs: &[u32], runs: &[Vec<u8>], mut emit: impl FnMut(u64, u64)) {
     use std::cmp::Reverse;
+    if runs.is_empty() {
+        for (&x, &c) in ks.iter().zip(cs) {
+            emit(x.to_u64(), c as u64);
+        }
+        return;
+    }
     let mut decs: Vec<Decoder> = runs.iter().map(|r| Decoder::new(r)).collect();
     // source `mem` is the k-mers in memory; entries are (k-mer, source, count)
     let mem = decs.len();

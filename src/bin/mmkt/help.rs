@@ -11,7 +11,8 @@ histograms, tables of k-mers and their counts, per-position count profiles, set 
 tables, merges, and comparisons between tables.
 
 mmkt is based on FastK (https://github.com/thegenemyers/FASTK) and compatible with it:
-  - the same input gives the same histogram, table and profiles as FastK, byte for byte;
+  - the same input gives the same histogram, table and profiles as FastK (the histogram byte
+    for byte, and the table too when it is one part file, FastK's -T1);
   - its files are in FastK's layouts (.hist, .ktab, .prof and their hidden part files), so
     FastK's tools (Histex, Tabex, Profex, Logex, GeneScope.FK, MerquryFK, ...) read mmkt's files
     and mmkt reads FastK's;
@@ -74,13 +75,13 @@ records are skipped (FastK keeps them in CRAM), and the rest are taken as stored
 included. CRAM's mapped reads need the reference: --reference, or else, as samtools finds it, the
 file its @SQ UR tags name or its copy in REF_PATH (by the @SQ M5 tags).
 
-As FastK: the same input gives the same .hist and .ktab files as 'FastK -k -t' (the part files
-too when --parts is FastK's -T), and the same profiles as its -p. The input is counted as it is
+As FastK: the same input gives the same .hist and .ktab files as 'FastK -k -t' (byte for byte
+with one part; with more, the parts can split at other places), and the same profiles as its -p. The input is counted as it is
 read, never held whole; with -p it is read again for the profiles, a batch at a time. --mem
 (FastK's -M) bounds the memory counting takes: counts that would pass it are spilled to a
-temporary file in --tmp (FastK's -P) and merged back at the end. The finished counts are held in
-memory as well: 6 bytes per distinct k-mer for k <= 23, 10 above, and a byte more with -p. Print
-the results with 'mmkt hist', 'mmkt table' and 'mmkt prof'. --hoco (FastK -c) homopolymer-
+temporary file in --tmp (FastK's -P) and merged back at the end, as the table is written. With -p
+the finished counts are held in memory as well, for the profiles: 7 bytes per distinct k-mer for
+k <= 23 and 11 above. Print the results with 'mmkt hist', 'mmkt table' and 'mmkt prof'. --hoco (FastK -c) homopolymer-
 compresses each sequence first, and --skip N (FastK -bc) ignores its first N bases (of the
 compressed sequence with --hoco); profiles are then of the changed sequences.
 

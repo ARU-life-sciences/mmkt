@@ -31,7 +31,10 @@
 //!    `spill`; tables are emptied in place and filled again) and merged
 //!    back into the table at the end, so only the finished table may take
 //!    more; if even that cannot fit, the count fails with a message rather
-//!    than being killed for its memory.
+//!    than being killed for its memory. A count that goes to disk
+//!    ([`Counter::count_files_to`]) merges a window of buckets at a time
+//!    and writes each window's part of the table as it goes, so it never
+//!    holds the table.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -41,7 +44,7 @@ use rayon::prelude::*;
 mod spill;
 use spill::Spill;
 
-use crate::fastk::ktab::{write_ktab, Keys, Piece};
+use crate::fastk::ktab::{write_ktab, Chunk, Keys, KtabStream, Piece};
 use crate::hist::{Histogram, MAX_COUNT};
 use crate::kmer::{check_k, for_each_canonical, Kmer};
 use crate::radix::{leaf_sort, msd_sort, split_into, Word, LEAF_MAX};
@@ -225,6 +228,8 @@ impl Counter {
     /// finished [`Counts`] are held in memory whatever the budget: about 6
     /// bytes per distinct k-mer for k <= 23 and 10 above. The methods given
     /// [`Sequences`] hold them too, outside the budget.
+    /// [`count_files_to`](Counter::count_files_to) writes the table as it is
+    /// merged instead, so it is never held.
     pub fn memory(mut self, bytes: usize) -> Counter {
         self.memory = bytes.max(1 << 20);
         self
@@ -259,17 +264,66 @@ impl Counter {
             let seqs = Sequences::read_files_with(paths, &opts)?;
             return pool.install(|| self.in_memory(Input::Owned(seqs)));
         }
-        Ok(self.streamed(paths, &opts, &pool)?.0)
+        Ok(self.streamed(paths, &opts, &pool, Ending::Counts)?.0.counts())
+    }
+
+    /// Counts the k-mers of sequence files, as
+    /// [`count_files`](Counter::count_files), and writes their histogram
+    /// as `<prefix>.hist` and, given `table`, their table as
+    /// `<prefix>.ktab` (as [`Counts::write_hist`] and
+    /// [`Counts::write_table`]; `table.threads` is the counter's). Returns
+    /// the histogram. Once the input is bigger than the
+    /// [`memory`](Counter::memory) budget's first batch, the table is
+    /// written as the counts are merged, so it is never held in memory:
+    /// the count takes about its budget however big the table.
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let dir = std::env::temp_dir().join(format!("mmkt-doc-{}-cfto", std::process::id()));
+    /// # std::fs::create_dir_all(&dir)?;
+    /// use mmkt::{Counter, Table, TableOptions};
+    /// std::fs::write(dir.join("r.fa"), ">a\nACGTACGTAC\n>b\nCGTACG\n")?;
+    /// let h = Counter::new(5)?.threads(2).count_files_to(&[dir.join("r.fa")], dir.join("r"), Some(&TableOptions::default()))?;
+    /// assert_eq!(h.distinct(), 2);
+    /// assert_eq!(Table::open(dir.join("r.ktab"))?.len(), 2);
+    /// # std::fs::remove_dir_all(&dir)?;
+    /// # Ok(()) }
+    /// ```
+    pub fn count_files_to<P: AsRef<Path>>(&self, paths: &[P], prefix: impl AsRef<Path>, table: Option<&TableOptions>) -> Result<Histogram> {
+        let prefix = prefix.as_ref();
+        let pool = self.pool()?;
+        let (_, mode) = choose(self.k);
+        let opts = self.read_options();
+        let table = table.map(|t| TableOptions { threads: self.threads, ..t.clone() });
+        let ended = if mode.rescan || std::env::var_os("MMKT_STREAM").is_some_and(|v| v == "0") {
+            let seqs = Sequences::read_files_with(paths, &opts)?;
+            Ended::Counts(pool.install(|| self.in_memory(Input::Owned(seqs)))?)
+        } else {
+            self.streamed(paths, &opts, &pool, Ending::Disk(table.as_ref().map(|t| (prefix, t))))?.0
+        };
+        match ended {
+            Ended::Counts(c) => {
+                if let Some(t) = &table {
+                    c.write_table(prefix, t)?;
+                }
+                c.write_hist(prefix)?;
+                Ok(c.hist)
+            }
+            Ended::Disk(h) => {
+                h.write(prefix)?;
+                Ok(h)
+            }
+        }
     }
 
     /// Counts files as they are read; also returns their records and bases.
-    fn streamed<P: AsRef<Path>>(&self, paths: &[P], opts: &crate::ReadOptions, pool: &rayon::ThreadPool) -> Result<(Counts, crate::seqs::Tally)> {
+    fn streamed<P: AsRef<Path>>(&self, paths: &[P], opts: &crate::ReadOptions, pool: &rayon::ThreadPool, ending: Ending) -> Result<(Ended, crate::seqs::Tally)> {
         let (words32, mode) = choose(self.k);
         let temp = self.temp();
         if words32 {
-            count_streamed::<u32, 16, P>(self.k, Budget::new(self.memory, 4), &temp, mode, paths, opts, pool)
+            count_streamed::<u32, 16, P>(self.k, Budget::new(self.memory, 4), &temp, mode, paths, opts, pool, ending)
         } else {
-            count_streamed::<u64, 8, P>(self.k, Budget::new(self.memory, 8), &temp, mode, paths, opts, pool)
+            count_streamed::<u64, 8, P>(self.k, Budget::new(self.memory, 8), &temp, mode, paths, opts, pool, ending)
         }
     }
 
@@ -305,7 +359,8 @@ impl Counter {
             counts.write_profiles(&seqs, prefix, &ProfileOptions { parts: opts.parts, threads: self.threads })?;
             return Ok(counts);
         }
-        let (mut counts, tally) = self.streamed(paths, &read, &pool)?;
+        let (counts, tally) = self.streamed(paths, &read, &pool, Ending::Counts)?;
+        let mut counts = counts.counts();
         pool.install(|| counts.index_finely());
         let batch = crate::profile::profile_batch(self.memory);
         crate::profile::write_profiles_files(&counts, paths, &read, prefix.as_ref(), opts.parts, Some(tally), batch, &pool)?;
@@ -1815,7 +1870,8 @@ fn count_streamed<W: Storable, const N: usize, P: AsRef<Path>>(
     paths: &[P],
     opts: &crate::ReadOptions,
     pool: &rayon::ThreadPool,
-) -> Result<(Counts, crate::seqs::Tally)> {
+    ending: Ending,
+) -> Result<(Ended, crate::seqs::Tally)> {
     let threads = opts.threads;
     let target = budget.batch;
     // later batches: a quarter of the first, but at least a hash fill
@@ -1842,8 +1898,8 @@ fn count_streamed<W: Storable, const N: usize, P: AsRef<Path>>(
     let mut b = Batcher { target, then, overlap: k - 1, sink: &mut sink, handed: 0 };
     let last = Sequences::read_files_batched(paths, opts, &mut b)?;
     tally.note(&last, false, k - 1);
-    let counts = pool.install(|| match filler {
-        None => engine::<W, N>(k, threads, Input::Owned(last), budget, temp, mode),
+    let ended = pool.install(|| match filler {
+        None => engine::<W, N>(k, threads, Input::Owned(last), budget, temp, mode).map(Ended::Counts),
         Some(mut f) => {
             let lay = Layout::with_bbits(k, threads, &last, bbits);
             ph.mark("pass1");
@@ -1851,10 +1907,38 @@ fn count_streamed<W: Storable, const N: usize, P: AsRef<Path>>(
             f.add::<N>(&lay, last.arena(), &mut ph)?;
             drop_later(last);
             f.held = 0;
-            Ok(f.gather(&mut ph)?.into_counts(k, bbits, &mut ph))
+            match ending {
+                Ending::Counts => Ok(Ended::Counts(f.gather(&mut ph)?.into_counts(k, bbits, &mut ph))),
+                Ending::Disk(table) => Ok(Ended::Disk(f.merge_out(k, table, &mut ph)?)),
+            }
         }
     })?;
-    Ok((counts, tally))
+    Ok((ended, tally))
+}
+
+/// How a count of files ends: with its [`Counts`] in memory, or (`Disk`)
+/// with its histogram and, given, its table written to disk as the counts
+/// are merged ([`Filler::merge_out`]).
+#[derive(Clone, Copy)]
+enum Ending<'a> {
+    Counts,
+    Disk(Option<(&'a Path, &'a TableOptions)>),
+}
+
+/// What a count of files ended with: [`Ending::Disk`] gives `Disk` unless
+/// the input fit in one batch, counted in memory.
+enum Ended {
+    Counts(Counts),
+    Disk(Histogram),
+}
+
+impl Ended {
+    fn counts(self) -> Counts {
+        match self {
+            Ended::Counts(c) => c,
+            Ended::Disk(_) => unreachable!("only Ending::Disk ends on disk"),
+        }
+    }
 }
 
 /// How the engine counts data bigger than its memory (switches for
@@ -2370,6 +2454,129 @@ impl<W: Storable> Filler<W> {
         ph.mark("gather");
         Ok(Gathered { kmers: out_k, counts: out_c, start, len, ends, ibits, clipped })
     }
+
+    /// Ends the count as [`Filler::gather`] does, but into the histogram
+    /// and, given `table` (prefix and options), the table on disk, instead
+    /// of [`Counts`]: each bucket's runs are merged with what is still in
+    /// memory, a window of buckets at a time, then encoded and written in
+    /// order, so only a window's k-mers are held (about a quarter of the
+    /// budget, the room the fill buffers leave).
+    fn merge_out(self, k: usize, table: Option<(&Path, &TableOptions)>, ph: &mut Phases) -> Result<Histogram> {
+        let Filler { nb, shift, buf, rcs, acc, spill, budget, .. } = self;
+        drop_later(buf);
+        drop_later(rcs);
+        let spill = spill.as_ref();
+        // per bucket, its biggest source (it has at least that many
+        // distinct k-mers) and all its sources' k-mers (at most that many)
+        let (least, room): (Vec<usize>, Vec<usize>) = (0..nb)
+            .map(|b| {
+                let a = acc[b].len();
+                spill.map_or((a, a), |s| s.segments(b).fold((a, a), |(m, t), g| (m.max(g.n as usize), t + g.n as usize)))
+            })
+            .unzip();
+        let mut out = match table {
+            // the table's size guessed from the least it can be (exact
+            // without spills, and certain at the sizes spills come at)
+            Some((prefix, t)) => Some(KtabStream::create(prefix, k, t.min_count, t.parts, least.iter().sum::<usize>() as u64)?),
+            None => None,
+        };
+        let enc = out.as_ref().map(|o| o.encoder());
+        let eb = enc.map_or(0, |e| e.entry_bytes()) as f64;
+        let threads = rayon::current_num_threads().max(1);
+        // per thread: its histogram, and room for a bucket's merged k-mers
+        type Scratch = (Vec<u64>, Vec<u64>, Vec<u16>);
+        let scratch: Vec<Mutex<Scratch>> = (0..threads).map(|_| Mutex::new((vec![0u64; MAX_COUNT as usize + 1], Vec::new(), Vec::new()))).collect();
+        // a window is written while the next is merged: each about an
+        // eighth of the budget
+        let window = (budget.total / 8).max(32 << 20) as f64;
+        // distinct k-mers per source k-mer: in the buckets merged so far,
+        // or in the bounds before any are
+        let (mut found, mut seen) = (0f64, 0f64);
+        let first = least.iter().sum::<usize>() as f64 / room.iter().sum::<usize>().max(1) as f64;
+        let mut clipped = 0u64;
+        let mut accs = acc.into_iter();
+        let (mut b0, mut written) = (0, Vec::new());
+        while b0 < nb || !written.is_empty() {
+            let ratio = if seen > 0.0 { found / seen } else { first };
+            let (mut b1, mut bytes) = (b0, 0f64);
+            while b1 < nb && (b1 - b0 < 4 * threads || bytes < window) {
+                bytes += room[b1] as f64 * ratio * eb;
+                b1 += 1;
+            }
+            let win: Vec<Acc<W>> = accs.by_ref().take(b1 - b0).collect();
+            let (rm, sc) = (&room, &scratch);
+            let last: Vec<Chunk> = std::mem::take(&mut written);
+            let o = &mut out;
+            let (w, merged) = rayon::join(
+                move || -> Result<()> {
+                    if let Some(o) = o.as_mut() {
+                        o.append(&last)?;
+                    }
+                    drop_later(last);
+                    Ok(())
+                },
+                || -> Vec<Result<(Chunk, usize, u64)>> {
+                    win.into_par_iter()
+                        .enumerate()
+                        .with_max_len(1)
+                        .map(|(j, a)| {
+                            let b = b0 + j;
+                            let (aks, acs) = a.into_sorted(shift);
+                            let runs = match spill {
+                                Some(s) => read_runs(s, b)?,
+                                None => Vec::new(),
+                            };
+                            let base = (b as u64) << shift;
+                            let (mut u, mut cl) = (0usize, 0u64);
+                            let mut guard = sc[rayon::current_thread_index().unwrap_or(0) % threads].lock().unwrap_or_else(|e| e.into_inner());
+                            let (h, ks, cs) = &mut *guard;
+                            ks.clear();
+                            cs.clear();
+                            ks.reserve((rm[b] as f64 * ratio * 1.05) as usize);
+                            cs.reserve((rm[b] as f64 * ratio * 1.05) as usize);
+                            spill::merge_with(&aks, &acs, &runs, |m, c| {
+                                let (v, x) = u16::tally(c as usize);
+                                h[v as usize] += 1;
+                                cl += x;
+                                u += 1;
+                                if enc.is_some() {
+                                    ks.push(base | m);
+                                    cs.push(v);
+                                }
+                            });
+                            drop((aks, acs, runs));
+                            let (mut bytes, mut pr) = (Vec::new(), Vec::new());
+                            if let Some(e) = &enc {
+                                e.encode(ks, cs, &mut bytes, &mut pr);
+                            }
+                            Ok(((bytes, pr), u, cl))
+                        })
+                        .collect()
+                },
+            );
+            w?;
+            for (j, m) in merged.into_iter().enumerate() {
+                let (chunk, u, cl) = m?;
+                found += u as f64;
+                seen += room[b0 + j] as f64;
+                clipped += cl;
+                written.push(chunk);
+            }
+            b0 = b1;
+        }
+        ph.mark("merge");
+        if let Some(o) = out {
+            o.finish()?;
+            ph.mark("w:table");
+        }
+        let mut unique = vec![0u64; MAX_COUNT as usize + 1];
+        for m in scratch {
+            let (h, ..) = m.into_inner().unwrap_or_else(|e| e.into_inner());
+            unique.iter_mut().zip(h).for_each(|(a, b)| *a += b);
+        }
+        crate::util::trim_heap();
+        Ok(Histogram::from_unique(k, &unique, clipped))
+    }
 }
 
 /// [`Filler::gather`] after spills: each bucket's runs merged with what is
@@ -2873,6 +3080,72 @@ mod tests {
             }
           }
         }
+    }
+
+    #[test]
+    fn writes_tables_as_it_merges() {
+        // counted from a file on budgets small enough to spill, the table
+        // written as it is merged must be the one the in-memory counts
+        // write, byte for byte (index width guessed right and wrong; one
+        // part and several), and the histograms the same
+        let mut seed = 31;
+        let genome = lcg_seq(20_000, &mut seed);
+        let mut fa = String::new();
+        for (i, s) in [lcg_seq(150_000, &mut seed), lcg_seq(150_000, &mut seed)].iter().enumerate() {
+            fa += &format!(">r{i}\n{}\n", String::from_utf8_lossy(s));
+        }
+        for i in 0..300 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let at = (seed >> 33) as usize % (genome.len() - 2000);
+            fa += &format!(">g{i}\n{}\n", String::from_utf8_lossy(&genome[at..at + 2000]));
+        }
+        for i in 0..40 {
+            fa += &format!(">a{i}\n{}\n", "A".repeat(1004));
+        }
+        let dir = test_tmp().join(format!("disk-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("in.fa");
+        std::fs::write(&input, fa).unwrap();
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
+        let opts = crate::ReadOptions { threads: 3, ..Default::default() };
+        let files = |p: &Path, parts: usize| -> Vec<Vec<u8>> {
+            let (stub, hidden) = crate::fastk::ktab_paths(p, parts);
+            let mut v = vec![std::fs::read(stub).unwrap(), std::fs::read(p.with_extension("hist")).unwrap()];
+            v.extend(hidden.iter().map(|h| std::fs::read(h).unwrap()));
+            v
+        };
+        for k in [21usize, 31] {
+            for (mem, hash) in [(64 << 10, None), (64 << 10, Some(true)), (1 << 20, None), (4 << 20, None)] {
+                let mode = Mode { rescan: false, hash };
+                let run = |ending: Ending| {
+                    if k <= 23 {
+                        count_streamed::<u32, 16, _>(k, Budget::new(mem, 4), &test_tmp(), mode, &[&input], &opts, &pool, ending)
+                    } else {
+                        count_streamed::<u64, 8, _>(k, Budget::new(mem, 8), &test_tmp(), mode, &[&input], &opts, &pool, ending)
+                    }
+                    .unwrap()
+                    .0
+                };
+                let disk = |ending: Ending| match run(ending) {
+                    Ended::Disk(h) => h,
+                    Ended::Counts(_) => panic!("k={k} mem={mem}: counted in one batch"),
+                };
+                let c = run(Ending::Counts).counts();
+                assert_eq!(&disk(Ending::Disk(None)), c.histogram(), "k={k} mem={mem} hash={hash:?}: no table");
+                for (min_count, parts) in [(1u16, 1usize), (2, 3), (1, 4)] {
+                    let tag = format!("k={k} mem={mem} hash={hash:?} -t{min_count} parts={parts}");
+                    let t = TableOptions { min_count, parts, threads: 3 };
+                    let (a, b) = (dir.join("mem"), dir.join("disk"));
+                    c.write_table(&a, &t).unwrap();
+                    c.write_hist(&a).unwrap();
+                    let h = disk(Ending::Disk(Some((&b, &t))));
+                    h.write(&b).unwrap();
+                    assert_eq!(&h, c.histogram(), "{tag}");
+                    assert!(files(&a, parts) == files(&b, parts), "{tag}");
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

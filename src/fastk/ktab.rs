@@ -966,9 +966,11 @@ pub(crate) fn write_ktab(
     }
     let sub_kept: Vec<u64> = subs.par_iter().map(|u| u.counts.iter().filter(|&&c| c >= keep).count() as u64).collect();
     let kept: Vec<u64> = units.iter().map(|r| sub_kept[r.clone()].iter().sum()).collect();
+    // parts split at first bytes by every k-mer, kept or not: FastK picks
+    // the split before the cutoff
     let mut bins = [0u64; 256];
-    for (r, &n) in units.iter().zip(&kept) {
-        bins[fbyte(&subs[r.start])] += n;
+    for r in &units {
+        bins[fbyte(&subs[r.start])] += subs[r.clone()].iter().map(|u| u.len() as u64).sum::<u64>();
     }
     let total: u64 = kept.iter().sum();
     let ibyte = index_bytes(total, k);
@@ -1133,4 +1135,347 @@ pub(crate) fn write_ktab(
     write_atomic_parts(&stub, &[&head, &u64s_le(&index)])?;
     ph.mark("w:stub");
     Ok(())
+}
+
+/// Entries encoded by [`Encoder::put`], with their prefix runs.
+pub(crate) type Chunk = (Vec<u8>, Vec<Run>);
+
+/// K-mers given to [`Encoder::put`] with one prefix: (prefix, kept, all).
+pub(crate) type Run = (u32, u64, u64);
+
+/// Encodes a [`KtabStream`]'s entries; copied to every thread that encodes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Encoder {
+    k: u32,
+    keep: u16,
+    pad: u32,
+    ibyte: usize,
+    hbyte: usize,
+    /// Bits of the prefixes entries are counted by (the widest index FastK
+    /// gives a table of this k).
+    fbits: u32,
+}
+
+impl Encoder {
+    fn new(k: usize, keep: u16, ibyte: usize) -> Encoder {
+        let kbyte = kmer_bytes(k);
+        Encoder {
+            k: k as u32,
+            keep,
+            pad: (8 * kbyte - 2 * k) as u32,
+            ibyte,
+            hbyte: kbyte - ibyte,
+            fbits: 8 * index_bytes(u64::MAX, k) as u32,
+        }
+    }
+
+    /// Bytes per entry.
+    pub(crate) fn entry_bytes(&self) -> usize {
+        self.hbyte + 2
+    }
+
+    /// Appends the entry of k-mer `x` with count `c` to `out` if `c` is
+    /// kept, counting it in `runs` (prefix, kept, all), in order.
+    #[inline]
+    pub(crate) fn put(&self, x: u64, c: u16, out: &mut Vec<u8>, runs: &mut Vec<Run>) {
+        let p = (x >> (2 * self.k - self.fbits)) as u32;
+        let kept = (c >= self.keep) as u64;
+        match runs.last_mut() {
+            Some((q, n, a)) if *q == p => {
+                *n += kept;
+                *a += 1;
+            }
+            _ => runs.push((p, kept, 1)),
+        }
+        if kept == 1 {
+            let v = (x << self.pad) << (64 - 8 * self.hbyte as u32);
+            out.extend_from_slice(&v.to_be_bytes()[..self.hbyte]);
+            out.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+}
+
+impl Encoder {
+    /// Appends the entries of the sorted k-mers `ks` (counts `cs`) that are
+    /// kept to `out`, counting them in `runs`, as [`Encoder::put`] does one
+    /// at a time.
+    pub(crate) fn encode(&self, ks: &[u64], cs: &[u16], out: &mut Vec<u8>, runs: &mut Vec<Run>) {
+        let sh = 2 * self.k - self.fbits;
+        let (mut i, mut kept) = (0usize, 0usize);
+        while i < ks.len() {
+            let p = ks[i] >> sh;
+            let (mut j, mut n) = (i, 0u64);
+            while j < ks.len() && ks[j] >> sh == p {
+                n += (cs[j] >= self.keep) as u64;
+                j += 1;
+            }
+            runs.push((p as u32, n, (j - i) as u64));
+            kept += n as usize;
+            i = j;
+        }
+        let eb = self.hbyte + 2;
+        out.reserve(kept * eb + 16);
+        let sh = 64 - 8 * self.hbyte as u32;
+        // SAFETY: each entry is written at the end of the entries kept so
+        // far, at most kept * eb bytes past the old length, by an 8-byte
+        // store and a 2-byte one at most 7 bytes on: within 16 bytes of
+        // there, inside the reserve.
+        unsafe {
+            let p0 = out.as_mut_ptr().add(out.len());
+            let mut p = p0;
+            for (&x, &c) in ks.iter().zip(cs) {
+                let v = (x << self.pad) << sh;
+                (p as *mut [u8; 8]).write_unaligned(v.to_be_bytes());
+                (p.add(self.hbyte) as *mut [u8; 2]).write_unaligned(c.to_le_bytes());
+                p = p.add(if c >= self.keep { eb } else { 0 });
+            }
+            out.set_len(out.len() + p.offset_from(p0) as usize);
+        }
+    }
+}
+
+/// A FastK table written as its k-mers come, in order, so that it is never
+/// held whole (a count's last merge): the entries are encoded by the
+/// threads that merge ([`Encoder::encode`]) and written after those so far
+/// ([`KtabStream::append`]), all to the first part; [`KtabStream::finish`]
+/// moves the later parts' entries to their files and writes the stub last.
+/// The entry size depends on the index width, which FastK picks from the
+/// number of entries, known only at the end: it is guessed at the start,
+/// and the entries are rewritten in the rare case the guess was wrong, so
+/// the table is the one [`write_ktab`] writes, byte for byte.
+pub(crate) struct KtabStream {
+    k: usize,
+    stub: PathBuf,
+    hidden: Vec<PathBuf>,
+    file: File,
+    enc: Encoder,
+    /// Entries written.
+    n: u64,
+    /// Entries per prefix of `enc.fbits` bits.
+    fine: Vec<u64>,
+    /// K-mers given, kept or not, per first byte (which parts split by).
+    firsts: [u64; 256],
+}
+
+impl KtabStream {
+    /// Starts the table `<prefix>.ktab` (removing the old stub) of the
+    /// k-mers seen at least `min_count` times, in `parts` parts, guessing
+    /// it will hold `guess` of them.
+    pub(crate) fn create(prefix: &Path, k: usize, min_count: u16, parts: usize, guess: u64) -> Result<KtabStream> {
+        let (stub, hidden) = ktab_paths(prefix, parts.max(1));
+        begin_output(&stub)?;
+        remove_stale_parts(prefix, "ktab", hidden.len());
+        let file = open_rw(&hidden[0])?;
+        let enc = Encoder::new(k, min_count.max(1), index_bytes(guess, k));
+        let fine = vec![0u64; 1 << enc.fbits];
+        Ok(KtabStream { k, stub, hidden, file, enc, n: 0, fine, firsts: [0; 256] })
+    }
+
+    pub(crate) fn encoder(&self) -> Encoder {
+        self.enc
+    }
+
+    /// Writes `chunks` (entries from [`Encoder::encode`] or
+    /// [`Encoder::put`], each with its prefix runs), in order, after the
+    /// entries so far, on this thread (a count writes one window of buckets
+    /// while the next is merged).
+    pub(crate) fn append(&mut self, chunks: &[Chunk]) -> Result<()> {
+        use std::os::unix::fs::FileExt;
+        let eb = self.enc.entry_bytes() as u64;
+        let mut at = PART_HEADER as u64 + self.n * eb;
+        for (bytes, runs) in chunks {
+            self.file.write_all_at(bytes, at).at(&self.hidden[0])?;
+            at += bytes.len() as u64;
+            for &(p, c, a) in runs {
+                self.fine[p as usize] += c;
+                self.firsts[(p >> (self.enc.fbits - 8)) as usize] += a;
+            }
+        }
+        self.n = (at - PART_HEADER as u64) / eb;
+        Ok(())
+    }
+
+    /// Ends the table: rewrites the entries if the index width was guessed
+    /// wrong, splits them into parts at first bytes as [`write_ktab`] does
+    /// (by every k-mer given, kept or not, as FastK),
+    /// and writes the parts' headers and then the stub. Returns the number
+    /// of entries.
+    pub(crate) fn finish(mut self) -> Result<u64> {
+        use std::os::unix::fs::FileExt;
+        let (k, total) = (self.k, self.n);
+        let ibyte = index_bytes(total, k);
+        if ibyte != self.enc.ibyte {
+            self.reencode(ibyte)?;
+        }
+        let fbits = self.enc.fbits;
+        let eb = self.enc.entry_bytes() as u64;
+        let index: Vec<u64> = self
+            .fine
+            .chunks(1 << (fbits - 8 * ibyte as u32))
+            .scan(0u64, |acc, c| {
+                *acc += c.iter().sum::<u64>();
+                Some(*acc)
+            })
+            .collect();
+        let parts = self.hidden.len();
+        let mut fill = vec![total];
+        if parts > 1 {
+            let mut kept = [0u64; 256];
+            for (b, c) in kept.iter_mut().zip(self.fine.chunks(1 << (fbits - 8))) {
+                *b = c.iter().sum();
+            }
+            let split = split_first_bytes(&self.firsts, parts);
+            let first = |x: usize| kept[..x.min(256)].iter().sum::<u64>();
+            fill = split.iter().map(|&(a, b)| first(b) - first(a)).collect();
+            let from: Vec<u64> = split.iter().map(|&(a, _)| first(a)).collect();
+            let src = &self.file;
+            let hidden = &self.hidden;
+            let fl = &fill;
+            (1..parts).into_par_iter().try_for_each(|p| -> Result<()> {
+                let dst = open_rw(&hidden[p])?;
+                dst.write_all_at(&part_header(k, fl[p]), 0).at(&hidden[p])?;
+                copy_at(src, &hidden[0], PART_HEADER as u64 + from[p] * eb, fl[p] * eb, &dst, &hidden[p], PART_HEADER as u64)
+            })?;
+            self.file.set_len(PART_HEADER as u64 + fill[0] * eb).at(&self.hidden[0])?;
+        }
+        self.file.write_all_at(&part_header(k, fill[0]), 0).at(&self.hidden[0])?;
+        let mut head = Vec::with_capacity(16);
+        for v in [k as i32, parts as i32, self.enc.keep as i32, ibyte as i32] {
+            head.extend_from_slice(&v.to_le_bytes());
+        }
+        write_atomic_parts(&self.stub, &[&head, &u64s_le(&index)])?;
+        Ok(total)
+    }
+
+    /// Rewrites the entries for an index of `ibyte` bytes: each k-mer is
+    /// its prefix (from the prefix counts, in order) and its entry's bits.
+    fn reencode(&mut self, ibyte: usize) -> Result<()> {
+        use std::os::unix::fs::FileExt;
+        let (old, new) = (self.enc, Encoder::new(self.k, self.enc.keep, ibyte));
+        let (oeb, kbits) = (old.entry_bytes(), 8 * kmer_bytes(self.k) as u32);
+        let low = kbits - old.fbits; // bits of a padded k-mer below its prefix
+        let path = self.hidden[0].clone();
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let tmp = path.with_file_name(format!("{name}.re{}", std::process::id()));
+        let out = open_rw(&tmp)?;
+        let (mut p, mut left) = (0usize, 0u64);
+        let (mut i, mut w) = (0u64, PART_HEADER as u64);
+        let (mut buf, mut bytes, mut runs) = (vec![0u8; oeb << 16], Vec::new(), Vec::new());
+        while i < self.n {
+            let m = (self.n - i).min(1 << 16) as usize;
+            self.file.read_exact_at(&mut buf[..m * oeb], PART_HEADER as u64 + i * oeb as u64).at(&path)?;
+            bytes.clear();
+            for e in buf[..m * oeb].chunks_exact(oeb) {
+                while left == 0 {
+                    left = self.fine[p];
+                    p += 1;
+                }
+                left -= 1;
+                let mut s = [0u8; 8];
+                s[8 - old.hbyte..].copy_from_slice(&e[..old.hbyte]);
+                let low_bits = u64::from_be_bytes(s) & ((1u64 << low) - 1);
+                let x = ((((p - 1) as u64) << low) | low_bits) >> old.pad;
+                new.put(x, u16::from_le_bytes([e[old.hbyte], e[old.hbyte + 1]]), &mut bytes, &mut runs);
+            }
+            runs.clear();
+            out.write_all_at(&bytes, w).at(&tmp)?;
+            w += bytes.len() as u64;
+            i += m as u64;
+        }
+        // the open file is the part from here on, under its name
+        std::fs::rename(&tmp, &path).at(&path)?;
+        self.file = out;
+        self.enc = new;
+        Ok(())
+    }
+}
+
+/// A part's header: `k`, then its `n` entries.
+fn part_header(k: usize, n: u64) -> [u8; PART_HEADER] {
+    let mut head = [0u8; PART_HEADER];
+    head[..4].copy_from_slice(&(k as i32).to_le_bytes());
+    head[4..].copy_from_slice(&(n as i64).to_le_bytes());
+    head
+}
+
+/// Opens `path` to read and write, made empty.
+fn open_rw(path: &Path) -> Result<File> {
+    std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(path).at(path)
+}
+
+/// Copies `len` bytes at `from` in `src` to `to` in `dst`.
+fn copy_at(src: &File, sp: &Path, from: u64, len: u64, dst: &File, dp: &Path, to: u64) -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    let mut buf = vec![0u8; (len as usize).min(8 << 20)];
+    let mut done = 0u64;
+    while done < len {
+        let n = ((len - done) as usize).min(buf.len());
+        src.read_exact_at(&mut buf[..n], from + done).at(sp)?;
+        dst.write_all_at(&buf[..n], to + done).at(dp)?;
+        done += n as u64;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read_all(prefix: &Path, parts: usize) -> Vec<Vec<u8>> {
+        let (stub, hidden) = ktab_paths(prefix, parts);
+        std::iter::once(stub).chain(hidden).map(|p| std::fs::read(p).unwrap()).collect()
+    }
+
+    #[test]
+    fn streams_tables_as_written_whole() {
+        // a table streamed in chunks, its index width guessed right or
+        // wrong either way, is the table write_ktab writes, byte for byte
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("target/tmp/ktab-stream-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut seed = 7u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed >> 11
+        };
+        for (k, n) in [(5usize, 400usize), (9, 1000), (13, 300_000), (16, 0), (16, 1), (21, 5000), (31, 300_000), (32, 2000)] {
+            let mask = if k == 32 { u64::MAX } else { (1u64 << (2 * k)) - 1 };
+            let mut ks: Vec<u64> = (0..n).map(|_| next() & mask).collect();
+            ks.sort_unstable();
+            ks.dedup();
+            let cs: Vec<u16> = ks.iter().map(|_| (next() % 6) as u16 + if next() % 1000 == 0 { 32760 } else { 1 }).collect();
+            for (keep, parts) in [(1u16, 1usize), (2, 3), (1, 7)] {
+                let whole = dir.join("whole");
+                let piece = Piece { base: 0, keys: Keys::U64(&ks), counts: &cs };
+                write_ktab(&whole, k, &[piece], keep, parts).unwrap();
+                let want = read_all(&whole, parts);
+                for guess in [0u64, ks.len() as u64, u64::MAX] {
+                    let tag = format!("k={k} n={} -t{keep} parts={parts} guess={guess}", ks.len());
+                    let streamed = dir.join("streamed");
+                    let mut s = KtabStream::create(&streamed, k, keep, parts, guess).unwrap();
+                    let e = s.encoder();
+                    let mut chunks = Vec::new();
+                    for (i, (kc, cc)) in ks.chunks(977).zip(cs.chunks(977)).enumerate() {
+                        let (mut bytes, mut runs) = (Vec::new(), Vec::new());
+                        if i % 2 == 0 {
+                            e.encode(kc, cc, &mut bytes, &mut runs);
+                        } else {
+                            for (&x, &c) in kc.iter().zip(cc) {
+                                e.put(x, c, &mut bytes, &mut runs);
+                            }
+                        }
+                        chunks.push((bytes, runs));
+                        if chunks.len() == 5 {
+                            s.append(&chunks).unwrap();
+                            chunks.clear();
+                        }
+                    }
+                    s.append(&chunks).unwrap();
+                    let kept = s.finish().unwrap();
+                    assert_eq!(kept as usize, cs.iter().filter(|&&c| c >= keep).count(), "{tag}");
+                    assert!(read_all(&streamed, parts) == want, "{tag}");
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

@@ -100,9 +100,11 @@ struct CountArgs {
     /// FastK's -M. It holds the input being read, the k-mers being sorted and the counts so far;
     /// data with more k-mers than fit are counted a part at a time as they are read, and counts
     /// that would pass it are spilled to a temporary file (--tmp) and merged back at the end. The
-    /// finished table is held in memory whatever this is: 6 bytes per distinct k-mer for k <= 23,
-    /// 10 above, and a byte more with -p; if it cannot fit in the memory left, the count stops
-    /// with a message giving the memory it needs. Under LSF, the memory free is the job's -M.
+    /// table is written as they are merged, never held, so the count takes about this much
+    /// however big the table. With -p the finished table is held in memory for the profiles: 7
+    /// bytes per distinct k-mer for k <= 23 and 11 above; if it cannot fit in the memory left,
+    /// the count stops with a message giving the memory it needs. Under LSF, the memory free is
+    /// the job's -M.
     #[arg(long, value_name = "GB")]
     mem: Option<f64>,
     /// Directory for the file counts are spilled to [default: $TMPDIR, else /tmp]
@@ -991,28 +993,31 @@ pub(crate) fn count(
     counter = counter.memory(memory);
     // counted as it is read, never held whole; profiles read it again
     let parts = parts.unwrap_or(threads);
-    let counts = if profile {
-        counter.count_files_profiled(inputs, out, &ProfileOptions { parts, threads })?
+    let table = table.map(|min_count| TableOptions { min_count, parts, threads });
+    let (h, t2) = if profile {
+        let counts = counter.count_files_profiled(inputs, out, &ProfileOptions { parts, threads })?;
+        let t2 = Instant::now();
+        counts.write_hist(out)?;
+        if let Some(t) = &table {
+            counts.write_table(out, t)?;
+        }
+        (counts.histogram().clone(), Some(t2))
     } else {
-        counter.count_files(inputs)?
+        // the table written as it is merged, never held
+        (counter.count_files_to(inputs, out, table.as_ref())?, None)
     };
-    let t2 = Instant::now();
-    counts.write_hist(out)?;
-    if let Some(min_count) = table {
-        counts.write_table(out, &TableOptions { min_count, parts, threads })?;
-    }
     let t3 = Instant::now();
     if verbose {
         let mut e = std::io::stderr().lock();
-        let h = counts.histogram();
         let hoco = if io.hoco { "hoco-" } else { "" };
         writeln!(e, "mmkt: {} distinct {k}-{hoco}mers, {} instances", h.distinct(), h.instances())?;
-        let what = if profile { "read, count and profile" } else { "read and count" };
-        let counted = format!("{what} {:.2}s", (t2 - t0).as_secs_f64());
+        let done = match t2 {
+            Some(t2) => format!("read, count and profile {:.2}s, write {:.2}s", (t2 - t0).as_secs_f64(), (t3 - t2).as_secs_f64()),
+            None => "read, count and write".into(),
+        };
         writeln!(
             e,
-            "mmkt: {counted}, write {:.2}s, total {:.2}s on {threads} threads, peak memory {} (--mem {:.1})",
-            (t3 - t2).as_secs_f64(),
+            "mmkt: {done}, total {:.2}s on {threads} threads, peak memory {} (--mem {:.1})",
             (t3 - t0).as_secs_f64(),
             peak_memory(),
             memory as f64 / (1u64 << 30) as f64

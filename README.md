@@ -74,19 +74,20 @@ Inputs are FASTA, FASTQ or GenBank/EMBL, plain or gzip/BGZF/zstd compressed, or 
 
 ## Memory
 
-`mmkt count` reads its input as it counts, a batch at a time, within a memory budget: `--mem GB` (`-M` in `mmkt compat count`). Without it, the budget is three quarters of the memory left, at least 1 GB and at most 12 GB. "The memory left" is the free memory, or what a batch job may still use if that is less (under LSF, the job's `-M`). The budget covers the input batches, the buffers and the counts so far. When the counts would pass their share, they are written as sorted runs to a temporary file in `--tmp DIR` (`-P` in `mmkt compat count`; default `$TMPDIR`), which is deleted as soon as it is opened. At the end the runs are merged into the finished table. That table is held in memory outside the budget: 6 bytes per distinct k-mer for k up to 23, 10 bytes above, and one more with `-p` for a finer lookup index. If it cannot fit in the memory left, mmkt stops with a message giving the memory it needs, rather than being killed part of the way through. Profiles (`-p`) are also written a batch at a time, so the input is never held whole.
+`mmkt count` reads its input as it counts, a batch at a time, within a memory budget: `--mem GB` (`-M` in `mmkt compat count`). Without it, the budget is three quarters of the memory left, at least 1 GB and at most 12 GB. "The memory left" is the free memory, or what a batch job may still use if that is less (under LSF, the job's `-M`). The budget covers the input batches, the buffers and the counts so far. When the counts would pass their share, they are written as sorted runs to a temporary file in `--tmp DIR` (`-P` in `mmkt compat count`; default `$TMPDIR`), which is deleted as soon as it is opened. At the end the runs are merged a window of k-mers at a time, and the table is written as they are merged, so a count takes about its budget however big its table. With `-p` the finished table is held in memory for the profiles, outside the budget: 7 bytes per distinct k-mer for k up to 23 and 11 above (with a finer lookup index for profiling). If it cannot fit in the memory left, mmkt stops with a message giving the memory it needs, rather than being killed part of the way through. Profiles are written a batch at a time, so the input is never held whole.
 
-These are runs on 26.8 Gb of PacBio HiFi reads (gzipped FASTA; 888 million distinct 31-mers), with 7 threads on one AMD EPYC 7713 node. All of them gave the same histogram, and the mmkt runs the same table:
+These are runs on 26.8 Gb of PacBio HiFi reads (gzipped FASTA; 888 million distinct 31-mers), with 7 threads on one Intel Xeon Gold 6242 node. All of them gave the same histogram, and the mmkt runs the same table:
 
 | Run | Wall-clock (s) | Peak memory (GiB) |
 |---|---:|---:|
-| `mmkt count -k 31 -t --mem 12` (the default there) | 160 | 11.7 |
-| `mmkt count -k 31 -t --mem 4` | 267 | 9.4 |
-| `FastK -k31 -t1` | 375 | 8.9 |
-| `mmkt count -k 31 -t -p --mem 12` | 536 | 15.6 |
-| `FastK -k31 -t1 -p` | 532 | 8.9 |
+| `mmkt count -k 31 -t --mem 12` (the default there) | 186 | 11.7 |
+| `mmkt count -k 31 -t --mem 4` | 331 | 5.1 |
+| `mmkt count -k 31 -t --mem 2` | 394 | 3.4 |
+| `FastK -k31 -t1` | 407 | 8.9 |
+| `mmkt count -k 31 -t -p --mem 12` | 754 | 15.5 |
+| `FastK -k31 -t1 -p` | 581 | 8.9 |
 
-At `--mem 4` the peak is the finished table: 888 million k-mers at 10 bytes each, plus its index. With `-p` it is the table, its finer index and the batch of reads being profiled. Before the budget (version 505d02b), the same count peaked at 24 GiB.
+The table is no longer held: before it was written as it was merged, the `--mem 4` count peaked at 9.4 GiB, and before the budget (version 505d02b) a count took 24 GiB. At small budgets the peak still passes `--mem` by about a gigabyte, for memory the budget does not count yet (reading the input, per-bucket bookkeeping). With `-p` the peak is the table, its finer index and the batch of reads being profiled. Profiling looks k-mers up at random in the table, which suits a large CPU cache: on this node it is slower than FastK's, but on an AMD EPYC 7713 node (256 MB of cache) the count with `-p` took 536 s against FastK's 532 s.
 
 ## Quick start
 

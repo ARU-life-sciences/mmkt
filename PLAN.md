@@ -339,6 +339,44 @@ See bottom of this file and `~/hub/projects/mmkt.md`.
     equal to FastK by Profex, -A and -z. Profile bytes can differ from
     FastK's where it splits a zero run (13+39 vs 52): README corrected.
 
+- 2026-12-04 (evening): the table written as it is merged.
+  - `Counter::count_files_to` (and `mmkt count` without -p): the spill
+    merge goes bucket by bucket in windows of about --mem/8, each window's
+    k-mers encoded in FastK's layout and written while the next merges
+    (`fastk::ktab::KtabStream`), so the finished table is never held. The
+    entry size depends on the index width FastK picks from the table's
+    size, known only at the end: it is guessed from the least the table
+    can hold (exact without spills) and the entries rewritten if wrong
+    (tests force both ways). Several parts: all entries go to part 1, the
+    later parts are copied out at the end.
+  - Found on the way: with a cutoff (-t N > 1) and several parts, FastK
+    splits the parts by every k-mer, not the ones kept (its split comes
+    from the sort before the cutoff); both writers now do that (sample2k
+    -T3 parts now byte-identical at -t2/-t5). FastK's split can still
+    differ (sample2k -T7, chr1 k31 -t3 -T3): it is taken from its first
+    sort partition's weighted k-mers, which mmkt does not have; help text
+    corrected (byte for byte at -T1). Streamed tables vs FastK (chr1,
+    sample2k; k21/31; -t1..5; T1/T3; --mem 0.05): stub, entries and
+    Tabex -A the same. (A `Tabex LIST` check printed only errors on both
+    sides; -A is the listing.)
+  - The merge's windows are encoded in bulk (as write_ktab) and written
+    while the next merges. 3.1 Gb subset (457M distinct), node-14-13,
+    same .hist and table: --mem 2 61.5 s 4.78 GiB -> 58.2 s 2.50 GiB;
+    --mem 4 54.2 s 4.72 -> 50.3 s 4.49; --mem 12 (no spill) 54.0 s 10.08
+    -> 45.0 s 10.09 (no gather).
+  - Full HiFi set, T7, node-11-5-3 (Xeon Gold 6242), one node for all:
+    --mem 12 186 s 11.7 GiB, --mem 4 331 s 5.1, --mem 2 394 s 3.4, FastK
+    407 s 8.9; -p --mem 12 754 s 15.5 (lookup 307 s; 157 s on the EPYC
+    node) vs FastK -p 581 s 8.9. Same .hist/table as before; profiles' md5
+    as before.
+  - Still over budget at small --mem by 0.5 (subset) to 1.1-1.4 GiB (full
+    set): reached while counting (switch to hash tables, first spill), not
+    in the merge; the input batches, reader buffers and per-bucket
+    bookkeeping are not all counted. Next: find and count them.
+  - -p lookups are random reads into the table: slow where the cache is
+    small (Xeon 6242: 22 MB L3). Sorting the queries and walking the table
+    in order (as FastK) would make them cache-independent.
+
 ## Deliberate differences from FastK
 
 From the review in notes/fastk_review.md (FK-nn / M-n there); results are
@@ -399,4 +437,5 @@ otherwise identical. Regression tests: tests/regress.rs.
   uncompressed read after the NUL, whose k-mers are counted again (FK-47);
   mmkt compresses each read once.
 - Still to do from the review: magic/version/checksum in native formats
-  (M-7, the memory preflight, done 2026-12-04).
+  (M-7, the memory preflight, done 2026-12-04; a native format is optional
+  now that tables default to one part and writes are atomic).
