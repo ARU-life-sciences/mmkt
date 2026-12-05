@@ -11,7 +11,7 @@ mmkt is based on [FastK](https://github.com/thegenemyers/FASTK) and gives the sa
 - **Same text.** `mmkt hist`, `mmkt table` and `mmkt prof` print exactly what Histex, Tabex and Profex print.
 - **Same command lines.** `mmkt compat` runs FastK command lines unchanged.
 
-This was checked by comparing files and printed text with FastK's on real chromosomes and a genome, at k from 5 to 32 and at several thread counts. Differential fuzzing against FastK was a second check: bench/compare*.sh, bench/fuzz and notes/fuzz_report.md.
+This was checked by comparing files and printed text with FastK's on real chromosomes and a genome, at k from 5 to 64 (above 32 on a 5 Mb chromosome slice, HiFi reads and eight chromosomes) and at several thread counts. Differential fuzzing against FastK was a second check: bench/compare*.sh, bench/fuzz and notes/fuzz_report.md.
 
 It is faster. The table gives wall-clock seconds on an AMD EPYC 7713 node, at k = 23:
 
