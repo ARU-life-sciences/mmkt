@@ -76,18 +76,19 @@ Inputs are FASTA, FASTQ or GenBank/EMBL, plain or gzip/BGZF/zstd compressed, or 
 
 `mmkt count` reads its input as it counts, a batch at a time, within a memory budget: `--mem GB` (`-M` in `mmkt compat count`). Without it, the budget is three quarters of the memory left, at least 1 GB and at most 12 GB. "The memory left" is the free memory, or what a batch job may still use if that is less (under LSF, the job's `-M`). The budget covers the input batches, the buffers and the counts so far. When the counts would pass their share, they are written as sorted runs to a temporary file in `--tmp DIR` (`-P` in `mmkt compat count`; default `$TMPDIR`), which is deleted as soon as it is opened. At the end the runs are merged a window of k-mers at a time, and the table is written as they are merged, so a count takes about its budget however big its table. With `-p` the input is then read again, a batch at a time, and profiled against the table on disk, so the profiles take about the budget too. Without a table, or with a cutoff, a table of every k-mer is written to `--tmp` for this, as big as such a table, and deleted at the end. Only input that fits in one batch, or comes from stdin, is profiled against counts held in memory; if those cannot fit in the memory left, mmkt stops with a message giving the memory it needs, rather than being killed part of the way through. Profiles are written a batch at a time, so the input is never held whole.
 
-These are runs on 26.8 Gb of PacBio HiFi reads (gzipped FASTA; 888 million distinct 31-mers), with 7 threads on one Intel Xeon Gold 6242 node. All of them gave the same histogram, and the mmkt runs the same table:
+These are runs of version 4f01e0c on 26.8 Gb of PacBio HiFi reads (gzipped FASTA; 888 million distinct 31-mers), with 7 threads on one Intel Xeon Gold 6242 node. All of them gave the same histogram, the mmkt runs the same table, and the two mmkt runs with `-p` the same profiles:
 
 | Run | Wall-clock (s) | Peak memory (GiB) |
 |---|---:|---:|
-| `mmkt count -k 31 -t --mem 12` (the default there) | 186 | 11.7 |
-| `mmkt count -k 31 -t --mem 4` | 331 | 5.1 |
-| `mmkt count -k 31 -t --mem 2` | 394 | 3.4 |
-| `FastK -k31 -t1` | 407 | 8.9 |
-| `mmkt count -k 31 -t -p --mem 12` | 754 | 15.5 |
-| `FastK -k31 -t1 -p` | 581 | 8.9 |
+| `mmkt count -k 31 -t --mem 12` (the default there) | 244 | 12.0 |
+| `mmkt count -k 31 -t --mem 4` | 368 | 4.0 |
+| `mmkt count -k 31 -t --mem 2` | 403 | 2.0 |
+| `FastK -k31 -t1` | 426 | 8.9 |
+| `mmkt count -k 31 -t -p --parts 7 --mem 12` | 760 | 12.0 |
+| `mmkt count -k 31 -t -p --parts 7 --mem 4` | 920 | 4.0 |
+| `FastK -k31 -t1 -p` | 723 | 8.9 |
 
-The table is no longer held: before it was written as it was merged, the `--mem 4` count peaked at 9.4 GiB, and before the budget (version 505d02b) a count took 24 GiB. The `--mem 2` and `--mem 4` rows predate version 05043f2, which keeps the count within `--mem`, the program and the reader's buffers included: on the full read set it now peaks at 2.03 GiB with `--mem 2` and 4.11 GiB with `--mem 4`, at about the same speed. With `-p` the peak is the table, its finer index and the batch of reads being profiled. Profiling looks k-mers up at random in the table, which suits a large CPU cache: on this node it is slower than FastK's, but on an AMD EPYC 7713 node (256 MB of cache) the count with `-p` took 536 s against FastK's 532 s.
+The count keeps within `--mem`, the program and the reader's buffers included (version 05043f2). Before the table was written as it was merged, the `--mem 4` count peaked at 9.4 GiB, and before the budget (version 505d02b) a count took 24 GiB. Before `-p` profiled against the table on disk (version 4f01e0c), `-p --mem 12` peaked at 15.5 GiB. Profiling looks k-mers up at random in the table, which suits a large CPU cache: here 312 of the 760 s went on lookups, while on an AMD EPYC 7713 node (256 MB of cache) the count with `-p` took 584 s against FastK's 569 s. Times on these shared nodes vary from run to run: an earlier run on another node of the same model gave 186 s for `--mem 12` (then not spilling), 407 s for FastK and 581 s for FastK with `-p`.
 
 ## Quick start
 

@@ -412,6 +412,23 @@ See bottom of this file and `~/hub/projects/mmkt.md`.
   - Not verified: the full set at --mem 1; no mallinfo2 (musl, glibc <
     2.33); spills to slow disks; RESERVE's effect on -p.
 
+- 2026-12-05: count -p against the table on disk (4f01e0c).
+  - count -p writes the table as it merges, then profiles the input
+    against Table::open of it (the -p:TABLE path); with no table or a
+    cutoff, a temp table of every k-mer in --tmp (deleted on drop).
+    Input in one batch, stdin, MMKT_STREAM=0 keep the held counts.
+  - Full set, k31 -t T7: EPYC node-13-24 762.6 s 15.55 GiB -> 584.3 s
+    11.74 (FastK -p 568.6 s); Xeon node-11-4-2 714 -> 646 s.
+  - One-node run of 4f01e0c for the README (node-11-2-4, Xeon Gold
+    6242): --mem 12 244 s 12.0 GiB (spills once; hashadd and scatter
+    26-40% slower than on node-11-5-3, so mostly the node), --mem 4 368 s
+    4.0, --mem 2 403 s 2.0, FastK 426 s 8.9; -p --parts 7 --mem 12 760 s
+    12.0 (lookup 312 s), -p --mem 4 920 s 4.0 (lookup 364 s), FastK -p
+    723 s 8.9 (581 s on node-11-5-3). Same hist, table and profiles at
+    both --mem.
+  - Left: -p lookups on Intel (random reads, ~300 s of 760); -p small
+    inputs on EPYC ~3% slower (96.6 -> 99.4 s subset).
+
 ## Deliberate differences from FastK
 
 From the review in notes/fastk_review.md (FK-nn / M-n there); results are
