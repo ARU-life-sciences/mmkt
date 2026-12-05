@@ -25,7 +25,7 @@ Profex.
 
 K-mers, as in FastK: only a, c, g and t (either case) are bases, and a k-mer that touches any
 other character is skipped; a k-mer and its reverse complement are one k-mer, written in the
-lexicographically smaller (canonical) form; counts stop at 32767; k is 5 to 32.
+lexicographically smaller (canonical) form; counts stop at 32767; k is 5 to 64.
 
 Files are named by a prefix: PREFIX.hist, PREFIX.ktab, PREFIX.prof, each with hidden part files
 (.PREFIX.ktab.1, ...) next to it. Commands that read them take PREFIX or the stub's name.
@@ -423,8 +423,9 @@ name). Scripts written for FastK work with 'mmkt compat <command>' in place of t
   Fastmerge  ->  mmkt compat merge     [-ht] [-T<int(4)>] [-#<int(1)>] [-P<dir>] [-S<N>of<D>]
                                        <target> <source>[.hist|.ktab] ...
 
-As FastK, 'compat count' writes one table and profile part per thread (-T), k defaults to 40
-(mmkt's k is at most 32, so give -k), and -P is where temporary files go (counts past -M, and the table -p needs). Not supported: the -1 output, and Dazzler inputs. SAM, BAM and CRAM are read;
+As FastK, 'compat count' writes one table and profile part per thread (-T), k defaults to 40,
+and -P is where temporary files go (counts past -M, and the table -p needs). Not supported:
+the -1 output, and Dazzler inputs. SAM, BAM and CRAM are read;
 a CRAM's reference is found as FastK (htslib) finds it: by its @SQ UR tags, or in REF_PATH.
 
 Where FastK has a bug, mmkt gives the correct result instead (e.g. FastK's Fastmerge with two or
