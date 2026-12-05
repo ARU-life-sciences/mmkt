@@ -360,6 +360,11 @@ impl Sequences {
     pub(crate) fn arena(&self) -> &[u8] {
         &self.bases
     }
+
+    /// Bytes the set holds (its capacity).
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.bases.capacity() + self.ends.capacity() * std::mem::size_of::<usize>()
+    }
 }
 
 /// Appends a record's sequence as FastK reads it: every byte of the

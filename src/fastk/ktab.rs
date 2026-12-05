@@ -1275,6 +1275,11 @@ impl KtabStream {
         self.enc
     }
 
+    /// Bytes of memory it holds until it is finished.
+    pub(crate) fn bytes(&self) -> usize {
+        self.fine.len() * std::mem::size_of::<u64>()
+    }
+
     /// Writes `chunks` (entries from [`Encoder::encode`] or
     /// [`Encoder::put`], each with its prefix runs), in order, after the
     /// entries so far, on this thread (a count writes one window of buckets

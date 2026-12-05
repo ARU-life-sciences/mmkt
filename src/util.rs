@@ -65,8 +65,33 @@ impl<T: Copy> Buf<T> {
             // SAFETY: advice only, on memory this buffer owns.
             unsafe { libc::madvise(p, bytes, libc::MADV_HUGEPAGE) };
         }
+        MAPPED.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
         Buf { ptr: std::ptr::NonNull::new(p as *mut T).expect("mmap"), len: n, mapped: bytes }
     }
+}
+
+/// Bytes mapped by live [`Buf`]s (resident or not), for `MMKT_RSS`.
+static MAPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Where the memory is, for `MMKT_RSS`: resident anonymous and file
+/// memory, the heap's bytes in use and free (glibc's `mallinfo2`, all
+/// arenas; `mm`: its chunks in mappings of their own), and the [`Buf`]s'
+/// mappings, in GiB.
+pub(crate) fn mem_parts() -> String {
+    let g = |b: f64| b / (1u64 << 30) as f64;
+    let st = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let kb = |f: &str| st.lines().find(|l| l.starts_with(f)).and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok()).unwrap_or(0.0) * 1024.0;
+    let (used, free, mm) = heap_stats().unwrap_or((0, 0, 0));
+    let (used, free, mm) = (used as f64, free as f64, mm as f64);
+    format!(
+        "anon {:.3} file {:.3} heap-used {:.3} heap-free {:.3} heap-mm {:.3} bufs {:.3}",
+        g(kb("RssAnon:")),
+        g(kb("RssFile:")),
+        g(used),
+        g(free),
+        g(mm),
+        g(MAPPED.load(std::sync::atomic::Ordering::Relaxed) as f64)
+    )
 }
 
 impl<T: Copy> Buf<T> {
@@ -98,6 +123,7 @@ impl<T: Copy> Buf<T> {
 impl<T: Copy> Drop for Buf<T> {
     fn drop(&mut self) {
         if self.mapped > 0 {
+            MAPPED.fetch_sub(self.mapped, std::sync::atomic::Ordering::Relaxed);
             // SAFETY: unmaps exactly the mapping made in `zeroed`.
             unsafe { libc::munmap(self.ptr.as_ptr() as *mut libc::c_void, self.mapped) };
         }
@@ -166,6 +192,37 @@ pub(crate) fn trim_heap() {
     unsafe {
         libc::malloc_trim(0);
     }
+}
+
+/// Bytes the heap has handed out and not had back (glibc's `mallinfo2`:
+/// every arena's chunks in use, and chunks in mappings of their own), where
+/// the allocator says.
+pub(crate) fn heap_in_use() -> Option<usize> {
+    heap_stats().map(|(used, _, mm)| used + mm)
+}
+
+/// glibc's `mallinfo2`: the heap's bytes in use and free in its arenas, and
+/// in chunks mapped on their own. Looked up when run, not linked, as glibc
+/// has it only since 2.33 (2021): a build against an older one still links.
+fn heap_stats() -> Option<(usize, usize, usize)> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        type F = unsafe extern "C" fn() -> libc::mallinfo2;
+        static FN: std::sync::OnceLock<Option<F>> = std::sync::OnceLock::new();
+        let f = FN.get_or_init(|| {
+            // SAFETY: a symbol lookup; if found, it is glibc's mallinfo2,
+            // of this signature
+            let p = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"mallinfo2".as_ptr()) };
+            (!p.is_null()).then(|| unsafe { std::mem::transmute::<*mut libc::c_void, F>(p) })
+        });
+        // SAFETY: mallinfo2 only reads the allocator's statistics
+        f.map(|f| {
+            let m = unsafe { f() };
+            (m.uordblks, m.fordblks, m.hblkhd)
+        })
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    None
 }
 
 /// Bytes of memory this process may still use, if anything says: the least

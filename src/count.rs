@@ -1323,6 +1323,226 @@ impl<W: Word> Hash<W> {
             Hash::Packed(h) => h.into_sorted(bits),
         }
     }
+
+    /// The slots as `u64`s, where a slot is 8 bytes (packed ones, and wide
+    /// ones of `u32` words); `None` for wide ones of `u64` words.
+    fn slots_u64(&mut self) -> Option<&mut [u64]> {
+        match self {
+            Hash::Packed(h) => Some(&mut h.slots[..]),
+            Hash::Wide(h) if std::mem::size_of::<Slot<W>>() == 8 && !h.slots.is_empty() => {
+                // SAFETY: 8-byte slots of plain integers, in a mapping of
+                // their own (so aligned for u64), viewed as as many u64s
+                Some(unsafe { std::slice::from_raw_parts_mut(h.slots.as_mut_ptr() as *mut u64, h.slots.len()) })
+            }
+            Hash::Wide(_) => None,
+        }
+    }
+
+    /// Sorts the k-mers for a drain, then [`Hash::sorted`] gives them: in
+    /// the table's own slots where a slot holds one as a `u64`, moved to the
+    /// front in order (a wide slot's key and count swapped to `key << 32 |
+    /// count`, so that the value orders it); else in `d`'s buffers, the
+    /// table emptied (its memory kept if `keep`, for a spill). In-place
+    /// slots are no table until [`Hash::clear_sorted`] (or dropped).
+    fn sort_out(&mut self, bits: u32, keep: bool, d: &mut Drain<W>) {
+        d.carry.clear();
+        let lo = match self {
+            Hash::Packed(h) => {
+                d.carry.extend(h.big.drain());
+                d.carry.sort_unstable();
+                h.cb
+            }
+            Hash::Wide(_) => 32,
+        };
+        let wide = matches!(self, Hash::Wide(_));
+        let tmp = &mut d.tmp;
+        match self.slots_u64() {
+            Some(s) => {
+                let mut n = 0;
+                for r in 0..s.len() {
+                    let v = s[r];
+                    if v != 0 {
+                        // an empty slot is 0, and so is every one past n
+                        s[r] = 0;
+                        s[n] = if wide { v.rotate_left(32) } else { v };
+                        n += 1;
+                    }
+                }
+                // keys below 2^bits, shifted past the counts' bits
+                sort_in_place(&mut s[..n], tmp, (bits + lo).min(64));
+                (d.slots, d.lo) = (Some(n), lo);
+            }
+            None => {
+                if let Hash::Wide(h) = self {
+                    h.sorted_into(bits, keep, d);
+                }
+                d.slots = None;
+            }
+        }
+    }
+
+    /// The k-mers in order and their counts, after [`Hash::sort_out`] with
+    /// `d`.
+    fn sorted<'a>(&'a mut self, d: &'a Drain<W>) -> Sorted<'a, W> {
+        match (d.slots, self.slots_u64()) {
+            (Some(n), Some(s)) => Sorted::Slots { s: &s[..n], lo: d.lo, carry: &d.carry, j: 0 },
+            _ => Sorted::Pairs { ks: &d.ks, cs: &d.cs },
+        }
+    }
+
+    /// Empties a table after [`Hash::sort_out`] with `d`, keeping its
+    /// memory.
+    fn clear_sorted(&mut self, d: &Drain<W>) {
+        if let (Some(n), Some(s)) = (d.slots, self.slots_u64()) {
+            s[..n].fill(0);
+        }
+        match self {
+            Hash::Wide(h) => h.len = 0,
+            Hash::Packed(h) => h.len = 0,
+        }
+    }
+}
+
+/// A bucket's k-mers in order with their counts (saturating at u32::MAX,
+/// as the tables' own), as `u64`s: from a table's slots sorted in place
+/// ([`Hash::sort_out`]), or from sorted vectors.
+#[derive(Clone)]
+enum Sorted<'a, W> {
+    /// Slots `key << lo | count`, and the counts carried past a slot's
+    /// bits, (k-mer, more) in order; `j`: the next carry.
+    Slots { s: &'a [u64], lo: u32, carry: &'a [(u64, u64)], j: usize },
+    Pairs { ks: &'a [W], cs: &'a [u32] },
+}
+
+impl<W: Word> Iterator for Sorted<'_, W> {
+    type Item = (u64, u64);
+    #[inline]
+    fn next(&mut self) -> Option<(u64, u64)> {
+        match self {
+            Sorted::Slots { s, lo, carry, j } => {
+                let (&v, rest) = s.split_first()?;
+                *s = rest;
+                let (x, mut c) = (v >> *lo, v & ((1u64 << *lo) - 1));
+                if let Some(&(y, more)) = carry.get(*j)
+                    && y == x
+                {
+                    c = (c + more).min(u32::MAX as u64);
+                    *j += 1;
+                }
+                Some((x, c))
+            }
+            Sorted::Pairs { ks, cs } => {
+                let ((&x, rk), (&c, rc)) = (ks.split_first()?, cs.split_first()?);
+                (*ks, *cs) = (rk, rc);
+                Some((x.to_u64(), c as u64))
+            }
+        }
+    }
+}
+
+/// Keys up to which [`sort_in_place`] sorts a group with scratch.
+const IN_PLACE_SMALL: usize = 1 << 14;
+
+/// Sorts `v` (below 2^`bits`) with no more memory beside it than `tmp`
+/// grows to for [`IN_PLACE_SMALL`] keys: a bigger group is first split in
+/// place by its top 8 bits (an American flag sort pass), and its parts
+/// sorted the same way.
+fn sort_in_place(v: &mut [u64], tmp: &mut Vec<u64>, bits: u32) {
+    let n = v.len();
+    if n <= IN_PLACE_SMALL {
+        if tmp.len() < n {
+            tmp.resize(n, 0);
+        }
+        msd_sort(v, &mut tmp[..n], bits);
+        return;
+    }
+    if bits == 0 {
+        return; // all equal
+    }
+    let d = bits.min(8);
+    let shift = bits - d;
+    let mask = (1u64 << d) - 1;
+    let digit = |x: u64| ((x >> shift) & mask) as usize;
+    let mut cnt = [0usize; 256];
+    for &x in v.iter() {
+        cnt[digit(x)] += 1;
+    }
+    if cnt[digit(v[0])] == n {
+        return sort_in_place(v, tmp, shift);
+    }
+    let mut start = [0usize; 257];
+    for g in 0..256 {
+        start[g + 1] = start[g] + cnt[g];
+    }
+    // each group's next unplaced slot; a key taken from it is swapped
+    // along to its own group's until one of this group's turns up
+    let mut next = [0usize; 256];
+    next.copy_from_slice(&start[..256]);
+    for g in 0..256 {
+        while next[g] < start[g + 1] {
+            let mut x = v[next[g]];
+            let mut e = digit(x);
+            while e != g {
+                std::mem::swap(&mut x, &mut v[next[e]]);
+                next[e] += 1;
+                e = digit(x);
+            }
+            v[next[g]] = x;
+            next[g] += 1;
+        }
+    }
+    for g in 0..256 {
+        if start[g + 1] - start[g] > 1 {
+            sort_in_place(&mut v[start[g]..start[g + 1]], tmp, shift);
+        }
+    }
+}
+
+/// A thread's buffers for tables' k-mers in order (in a spill, and in the
+/// final merge), used for bucket after bucket. A table's k-mers are sorted
+/// in its own slots where a slot holds one as a `u64` ([`Hash::sort_out`]):
+/// buckets differ in size 30-fold (low-complexity k-mers), and a thread's
+/// buffers sized for the biggest it has had took 0.3 GB beside a 4 GB
+/// budget's tables in a spill. Buffers allocated afresh for each bucket
+/// would land in heap pages the last [`trim_heap`](crate::util::trim_heap)
+/// gave back, which the allocator then keeps resident.
+#[derive(Default)]
+struct Drain<W> {
+    /// The k-mers and their counts, for tables whose slots cannot hold
+    /// them sorted.
+    ks: Vec<W>,
+    cs: Vec<u32>,
+    /// For the sort's passes.
+    spare: Pairs<W>,
+    /// Bytes encoded (a spilled run), a piece at a time.
+    out: Vec<u8>,
+    /// For [`sort_in_place`]'s small groups.
+    tmp: Vec<u64>,
+    /// After [`Hash::sort_out`]: the k-mers are the table's first `slots`
+    /// slots (`Some`), each `key << lo | count`, with the counts carried
+    /// past a slot's bits in `carry` (sorted); else in `ks` and `cs`.
+    slots: Option<usize>,
+    lo: u32,
+    carry: Vec<(u64, u64)>,
+}
+
+impl<W: Word> Drain<W> {
+    /// Sorts `ks` (below 2^`bits`) with `cs`.
+    fn sort(&mut self, bits: u32) {
+        let a = (std::mem::take(&mut self.ks), std::mem::take(&mut self.cs));
+        let ((ks, cs), spare) = sort_pairs_with(a, std::mem::take(&mut self.spare), bits);
+        (self.ks, self.cs, self.spare) = (ks, cs, spare);
+    }
+
+    /// One per thread of the current pool.
+    fn per_thread() -> Vec<Mutex<Drain<W>>> {
+        (0..rayon::current_num_threads().max(1)).map(|_| Mutex::new(Drain::default())).collect()
+    }
+
+    /// This thread's, of [`Drain::per_thread`]'s.
+    fn mine(all: &[Mutex<Drain<W>>]) -> std::sync::MutexGuard<'_, Drain<W>> {
+        all[rayon::current_thread_index().unwrap_or(0) % all.len()].lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 impl<W: Copy> Default for Acc<W> {
@@ -1342,6 +1562,14 @@ impl<W: Word> Acc<W> {
         match &self.hash {
             Some(h) => h.bytes(),
             None => self.ks.capacity() * std::mem::size_of::<W>() + self.cs.capacity() * 4,
+        }
+    }
+
+    /// Bytes of [`Acc::bytes`] on the heap (a table's slots are not).
+    fn heap_bytes(&self) -> usize {
+        match &self.hash {
+            Some(h) => h.bytes() - h.slots().0 * h.slots().1,
+            None => self.bytes(),
         }
     }
 
@@ -1537,8 +1765,17 @@ impl<W: Word> HashAcc<W> {
 
     /// The k-mers and counts, unsorted.
     fn entries(&self) -> (Vec<W>, Vec<u32>) {
-        let mut ks = Vec::with_capacity(self.len);
-        let mut cs = Vec::with_capacity(self.len);
+        let (mut ks, mut cs) = (Vec::new(), Vec::new());
+        self.entries_into(&mut ks, &mut cs);
+        (ks, cs)
+    }
+
+    /// [`HashAcc::entries`] into `ks` and `cs` (emptied first).
+    fn entries_into(&self, ks: &mut Vec<W>, cs: &mut Vec<u32>) {
+        ks.clear();
+        cs.clear();
+        ks.reserve(self.len);
+        cs.reserve(self.len);
         for s in self.slots.iter() {
             let (key, count) = (s.key, s.count);
             if count > 0 {
@@ -1546,7 +1783,6 @@ impl<W: Word> HashAcc<W> {
                 cs.push(count);
             }
         }
-        (ks, cs)
     }
 
     /// The k-mers in order (sorted by their low `bits` bits) and counts.
@@ -1562,6 +1798,19 @@ impl<W: Word> HashAcc<W> {
         self.slots.fill(Slot::default());
         self.len = 0;
         sort_pairs(ks, cs, bits)
+    }
+
+    /// As [`HashAcc::into_sorted`] (`keep`: [`HashAcc::drain_sorted`]),
+    /// into `d`'s buffers.
+    fn sorted_into(&mut self, bits: u32, keep: bool, d: &mut Drain<W>) {
+        self.entries_into(&mut d.ks, &mut d.cs);
+        if keep {
+            self.slots.fill(Slot::default());
+        } else {
+            self.slots = Buf::zeroed(0);
+        }
+        self.len = 0;
+        d.sort(bits);
     }
 }
 
@@ -1706,9 +1955,18 @@ impl PackedAcc {
 /// Sorts keys (below 2^`bits`) with their counts alongside, by LSD radix
 /// passes of at most 13 bits (a bucket's keys fit in cache).
 fn sort_pairs<W: Word>(ks: Vec<W>, cs: Vec<u32>, bits: u32) -> (Vec<W>, Vec<u32>) {
+    sort_pairs_with((ks, cs), (Vec::new(), Vec::new()), bits).0
+}
+
+/// Keys and their counts, side by side.
+type Pairs<W> = (Vec<W>, Vec<u32>);
+
+/// [`sort_pairs`] with `spare` vectors for the passes (their memory used
+/// again); returns the sorted pairs and the vectors left spare.
+fn sort_pairs_with<W: Word>((ks, cs): Pairs<W>, mut spare: Pairs<W>, bits: u32) -> (Pairs<W>, Pairs<W>) {
     let n = ks.len();
     if n < 2 || bits == 0 {
-        return (ks, cs);
+        return ((ks, cs), spare);
     }
     let passes = bits.div_ceil(13);
     let d = bits.div_ceil(passes);
@@ -1722,7 +1980,10 @@ fn sort_pairs<W: Word>(ks: Vec<W>, cs: Vec<u32>, bits: u32) -> (Vec<W>, Vec<u32>
         }
     }
     let mut a = (ks, cs);
-    let mut b = (vec![W::default(); n], vec![0u32; n]);
+    // every element is written by a pass before it is read
+    spare.0.resize(n, W::default());
+    spare.1.resize(n, 0);
+    let mut b = spare;
     for (p, h) in hist.iter().enumerate() {
         if h.contains(&n) {
             continue; // every key has this digit
@@ -1746,7 +2007,7 @@ fn sort_pairs<W: Word>(ks: Vec<W>, cs: Vec<u32>, bits: u32) -> (Vec<W>, Vec<u32>
         }
         std::mem::swap(&mut a, &mut b);
     }
-    a
+    (a, b)
 }
 
 /// A bucket's lookup-slot ends from its sorted keys, as [`Runs`] makes
@@ -1787,6 +2048,10 @@ impl Input<'_> {
     }
 }
 
+/// Memory a count takes that no part of [`Budget`] is for: the program,
+/// the threads' stacks, small allocations.
+const RESERVE: usize = 32 << 20;
+
 /// How a count divides its memory ([`Counter::memory`]): the input batches
 /// read while counting, the fill being counted, and the counts so far,
 /// which are spilled to disk when they would pass what the others leave.
@@ -1809,8 +2074,10 @@ struct Budget {
 }
 
 impl Budget {
-    /// The budget of `memory` bytes for `word`-byte words.
+    /// The budget of `memory` bytes for `word`-byte words, less
+    /// [`RESERVE`].
     fn new(memory: usize, word: usize) -> Budget {
+        let memory = memory.saturating_sub(RESERVE).max(memory / 2);
         Budget {
             total: memory,
             round: ((memory / (word + 2)) as u64).max(1 << 10),
@@ -1880,18 +2147,24 @@ fn count_streamed<W: Storable, const N: usize, P: AsRef<Path>>(
     let bbits = bucket_bits((target as u64).saturating_mul(4), threads, 2 * k as u32, W::BITS);
     let mut filler: Option<Filler<W>> = None;
     let mut ph = Phases::new();
-    // one batch counted while the next is read
-    let mut held = target + then;
+    // The input held beside the counts: the batch being counted (the
+    // reader waits for it), and the rest of the heap the counts do not
+    // take: mostly the reader's buffers in flight (about 0.1 GB on 7
+    // threads), the most seen at a batch's start or end.
+    let mut other = 0usize;
     let mut tally = crate::seqs::Tally::default();
     let mut sink = |batch: Sequences, cut: bool| -> anyhow::Result<Sequences> {
         tally.note(&batch, cut, k - 1);
         pool.install(|| {
             let lay = Layout::with_bbits(k, threads, &batch, bbits);
             ph.mark("pass1");
-            let f = filler.get_or_insert_with(|| Filler::new(&lay, budget, held, temp, mode.hash));
-            f.held = held;
-            held = 2 * then;
-            f.add::<N>(&lay, batch.arena(), &mut ph)
+            let f = filler.get_or_insert_with(|| Filler::new(&lay, budget, 0, temp, mode.hash));
+            let input = batch.heap_bytes();
+            other = other.max(f.unbudgeted(input));
+            f.held = input + other;
+            f.add::<N>(&lay, batch.arena(), &mut ph)?;
+            other = other.max(f.unbudgeted(input));
+            Ok::<(), Error>(())
         })?;
         Ok(batch)
     };
@@ -1903,7 +2176,9 @@ fn count_streamed<W: Storable, const N: usize, P: AsRef<Path>>(
         Some(mut f) => {
             let lay = Layout::with_bbits(k, threads, &last, bbits);
             ph.mark("pass1");
-            f.held = then;
+            // the reader is done, its buffers freed
+            let input = last.heap_bytes();
+            f.held = input + f.unbudgeted(input);
             f.add::<N>(&lay, last.arena(), &mut ph)?;
             drop_later(last);
             f.held = 0;
@@ -2174,6 +2449,31 @@ impl<W: Storable> Filler<W> {
         }
     }
 
+    /// Ends a phase (`ph.mark`); with `MMKT_RSS`, also prints what the
+    /// budget counts: the counts, the fill buffers and the input held, and
+    /// the counts' cap (GiB).
+    fn mark(&self, ph: &mut Phases, what: &str) {
+        ph.mark(what);
+        if std::env::var_os("MMKT_RSS").is_some() && std::env::var_os("MMKT_TIMING").is_some() {
+            let g = |b: usize| b as f64 / (1u64 << 30) as f64;
+            let counts: usize = self.acc.iter().map(|a| a.bytes()).sum();
+            let fill = self.buf.len() * std::mem::size_of::<W>() + self.rcs.len() * 4;
+            let cap = self.counts_cap();
+            eprintln!("  @budget {what} counts {:.3} fill {:.3} held {:.3} cap {:.3}", g(counts), g(fill), g(self.held), if cap == usize::MAX { -1.0 } else { g(cap) });
+        }
+    }
+
+    /// Heap in use beside the counts' and `input` bytes of input: the
+    /// reader's buffers in flight, and the rest the budget does not count
+    /// (from the allocator's statistics; else an estimate of the reader's,
+    /// about 16 MB a thread).
+    fn unbudgeted(&self, input: usize) -> usize {
+        match crate::util::heap_in_use() {
+            Some(h) => h.saturating_sub(input + self.acc.iter().map(|a| a.heap_bytes()).sum::<usize>()),
+            None => rayon::current_num_threads() * (16 << 20),
+        }
+    }
+
     /// Bytes the counts so far may take beside the fill buffers and input.
     fn counts_cap(&self) -> usize {
         let fill = self.buf.len() * std::mem::size_of::<W>() + self.rcs.len() * 4;
@@ -2208,21 +2508,37 @@ impl<W: Storable> Filler<W> {
         let shift = self.shift;
         let s = self.spill.as_ref().expect("made above");
         // each bucket written as soon as it is encoded, where it reserves
+        let drains = Drain::<W>::per_thread();
         let segs = self
             .acc
             .par_iter_mut()
             .with_max_len(1)
-            .map_init(Vec::new, |out, a| {
-                let (ks, cs) = a.drain_sorted(shift);
-                out.clear();
-                spill::encode(&ks, &cs, out);
-                s.write(out, ks.len() as u64)
+            .map(|a| {
+                let mut g = Drain::mine(&drains);
+                let d = &mut *g;
+                let mut out = std::mem::take(&mut d.out);
+                let seg = match &mut a.hash {
+                    Some(h) => {
+                        h.sort_out(shift, true, d);
+                        let seg = s.write_pairs(h.sorted(d), &mut out);
+                        h.clear_sorted(d);
+                        seg
+                    }
+                    None => {
+                        // the sorted vectors are the counts' own memory
+                        let (ks, cs) = a.drain_sorted(shift);
+                        s.write_pairs(Sorted::Pairs { ks: &ks, cs: &cs }, &mut out)
+                    }
+                };
+                d.out = out;
+                seg
             })
             .collect::<Result<Vec<_>>>()?;
+        drop(drains);
         self.spill.as_mut().expect("made above").add_run(segs);
         #[cfg(test)]
         SPILLED.with(|c| c.set(c.get() + 1));
-        ph.mark("spill");
+        self.mark(ph, "spill");
         Ok(())
     }
 
@@ -2240,7 +2556,7 @@ impl<W: Storable> Filler<W> {
             drop_later(std::mem::replace(&mut self.rcs, Buf::zeroed(if self.hashing { 0 } else { n })));
         }
         self.starts = lay.scatter_fill::<W, N>(arena, cr, &mut self.buf);
-        ph.mark("scatter");
+        self.mark(ph, "scatter");
     }
 
     /// Counts the scattered fill into the accumulators. After any fill but
@@ -2256,7 +2572,7 @@ impl<W: Storable> Filler<W> {
         }
         let before: Vec<usize> = if self.hashing { self.acc.iter().map(|a| a.len()).collect() } else { Vec::new() };
         let (hits, merged) = lay.add_fill(&mut self.buf, &mut self.rcs, &self.starts, &mut self.acc, &self.scratch);
-        ph.mark(if self.hashing { "hashadd" } else { "sortmerge" });
+        self.mark(ph, if self.hashing { "hashadd" } else { "sortmerge" });
         if self.hashing {
             let st = &self.starts;
             for (b, (r, a)) in self.rates.iter_mut().zip(&self.acc).enumerate() {
@@ -2271,11 +2587,11 @@ impl<W: Storable> Filler<W> {
         }
         if self.done >= 1 && !self.hashing && self.hash.is_none() && hits * 4 >= merged {
             self.begin_hashing(ph)?;
-            ph.mark("tohash");
+            self.mark(ph, "tohash");
         }
         // sorted merges, the switch to tables and spills free many vectors
         crate::util::trim_heap();
-        ph.mark("trim");
+        self.mark(ph, "trim");
         self.done += 1;
         Ok(())
     }
@@ -2342,7 +2658,7 @@ impl<W: Storable> Filler<W> {
                 h.grow_to(t);
             }
         });
-        ph.mark("grow");
+        self.mark(ph, "grow");
         Ok(())
     }
 
@@ -2394,10 +2710,25 @@ impl<W: Storable> Filler<W> {
             drop(std::mem::replace(&mut self.buf, Buf::zeroed(0)));
         }
         let bits = self.shift;
-        self.acc.par_iter_mut().enumerate().for_each(|(b, a)| {
-            let n = slots.map_or_else(|| table_slots(2 * a.len()), |s| s[b]);
-            a.switch_to_hash(n, bits);
-        });
+        // a round of buckets at a time, the heap trimmed after each: the
+        // allocator keeps the sorted vectors freed resident until then, and
+        // all of them beside the new tables passed the budget (by 0.6 GB at
+        // --mem 4)
+        let round = (self.budget.total / 64).max(16 << 20);
+        let mut b0 = 0;
+        while b0 < self.nb {
+            let (mut b1, mut bytes) = (b0, 0);
+            while b1 < self.nb && (b1 == b0 || bytes + self.acc[b1].bytes() <= round) {
+                bytes += self.acc[b1].bytes();
+                b1 += 1;
+            }
+            self.acc[b0..b1].par_iter_mut().enumerate().for_each(|(j, a)| {
+                let n = slots.map_or_else(|| table_slots(2 * a.len()), |s| s[b0 + j]);
+                a.switch_to_hash(n, bits);
+            });
+            crate::util::trim_heap();
+            b0 = b1;
+        }
         self.hashing = true;
         #[cfg(test)]
         SWITCHED_AT.with(|c| c.set(self.done + 1));
@@ -2459,12 +2790,12 @@ impl<W: Storable> Filler<W> {
     /// and, given `table` (prefix and options), the table on disk, instead
     /// of [`Counts`]: each bucket's runs are merged with what is still in
     /// memory, a window of buckets at a time, then encoded and written in
-    /// order, so only a window's k-mers are held (about a quarter of the
-    /// budget, the room the fill buffers leave).
+    /// order, so only a window's k-mers are held. The windows take what the
+    /// budget leaves beside the tables not yet merged (the fill buffers' and
+    /// the input's room at first), more as the tables are merged.
     fn merge_out(self, k: usize, table: Option<(&Path, &TableOptions)>, ph: &mut Phases) -> Result<Histogram> {
         let Filler { nb, shift, buf, rcs, acc, spill, budget, .. } = self;
-        drop_later(buf);
-        drop_later(rcs);
+        drop((buf, rcs));
         let spill = spill.as_ref();
         // per bucket, its biggest source (it has at least that many
         // distinct k-mers) and all its sources' k-mers (at most that many)
@@ -2483,24 +2814,40 @@ impl<W: Storable> Filler<W> {
         let enc = out.as_ref().map(|o| o.encoder());
         let eb = enc.map_or(0, |e| e.entry_bytes()) as f64;
         let threads = rayon::current_num_threads().max(1);
-        // per thread: its histogram, and room for a bucket's merged k-mers
-        type Scratch = (Vec<u64>, Vec<u64>, Vec<u16>);
-        let scratch: Vec<Mutex<Scratch>> = (0..threads).map(|_| Mutex::new((vec![0u64; MAX_COUNT as usize + 1], Vec::new(), Vec::new()))).collect();
-        // a window is written while the next is merged: each about an
-        // eighth of the budget
-        let window = (budget.total / 8).max(32 << 20) as f64;
+        let scratch: Vec<Mutex<MergeScratch<W>>> = (0..threads).map(|_| Mutex::new(MergeScratch::default())).collect();
+        // Memory beside the windows: the tables not yet merged (each sorted
+        // in its own slots), the table stream's counts, and each thread's
+        // buffers: a piece of each run, a group of merged k-mers, its
+        // histogram, the sort's scratch (wide tables of u64 words, rare,
+        // are sorted in buffers as big as they are).
+        let abytes: Vec<usize> = acc.iter().map(|a| a.bytes()).collect();
+        let mut left: usize = abytes.iter().sum();
+        let nruns = spill.map_or(0, |s| s.segments(0).count());
+        let mut per_thread = nruns * (spill::PIECE + 64) + MERGE_GROUP * 10 + (MAX_COUNT as usize + 1) * 8 + IN_PLACE_SMALL * 8;
+        if Hash::<W>::slot_bytes(shift) != 8 {
+            per_thread += acc.iter().map(|a| a.len()).max().unwrap_or(0) * 2 * (std::mem::size_of::<W>() + 4);
+        }
+        let fixed = out.as_ref().map_or(0, |o| o.bytes()) + threads * per_thread;
         // distinct k-mers per source k-mer: in the buckets merged so far,
-        // or in the bounds before any are
-        let (mut found, mut seen) = (0f64, 0f64);
+        // or in the bounds before any are; and the bytes a bucket's chunk
+        // took per source k-mer, its entries and their prefix runs (the
+        // lower bounds are well below: the first window at --mem 1 came to
+        // 9 times the estimate, 0.4 GB over)
+        let (mut found, mut seen, mut took) = (0f64, 0f64, 0f64);
         let first = least.iter().sum::<usize>() as f64 / room.iter().sum::<usize>().max(1) as f64;
         let mut clipped = 0u64;
         let mut accs = acc.into_iter();
         let (mut b0, mut written) = (0, Vec::new());
         while b0 < nb || !written.is_empty() {
             let ratio = if seen > 0.0 { found / seen } else { first };
+            let per = if seen > 0.0 { took / seen } else { 0.0 };
+            // a window is written while the next is merged: each half of
+            // what the budget leaves, at most an eighth of it
+            let window = (budget.total.saturating_sub(left + fixed) / 2).min(budget.total / 8) as f64;
             let (mut b1, mut bytes) = (b0, 0f64);
-            while b1 < nb && (b1 - b0 < 4 * threads || bytes < window) {
-                bytes += room[b1] as f64 * ratio * eb;
+            // before any are merged, a window of one bucket per thread
+            while b1 < nb && (b1 - b0 < threads || (seen > 0.0 && bytes < window)) {
+                bytes += room[b1] as f64 * per;
                 b1 += 1;
             }
             let win: Vec<Acc<W>> = accs.by_ref().take(b1 - b0).collect();
@@ -2512,44 +2859,69 @@ impl<W: Storable> Filler<W> {
                     if let Some(o) = o.as_mut() {
                         o.append(&last)?;
                     }
-                    drop_later(last);
+                    // freed now, before the heap is trimmed below
+                    drop(last);
                     Ok(())
                 },
                 || -> Vec<Result<(Chunk, usize, u64)>> {
                     win.into_par_iter()
                         .enumerate()
                         .with_max_len(1)
-                        .map(|(j, a)| {
+                        .map(|(j, mut a)| {
                             let b = b0 + j;
-                            let (aks, acs) = a.into_sorted(shift);
-                            let runs = match spill {
-                                Some(s) => read_runs(s, b)?,
+                            let mut guard = sc[rayon::current_thread_index().unwrap_or(0) % threads].lock().unwrap_or_else(|e| e.into_inner());
+                            let MergeScratch { hist: h, ks, cs, drain, runs } = &mut *guard;
+                            // a table's k-mers sorted in its own slots,
+                            // sorted vectors as they are
+                            let mem = match &mut a.hash {
+                                Some(t) => {
+                                    t.sort_out(shift, false, drain);
+                                    t.sorted(drain)
+                                }
+                                None => Sorted::Pairs { ks: &a.ks, cs: &a.cs },
+                            };
+                            // the runs read a piece at a time, into the
+                            // thread's buffers
+                            let mut readers: Vec<spill::RunReader> = match spill {
+                                Some(s) => s.segments(b).map(|g| spill::RunReader::new(s, g, runs.pop().unwrap_or_default())).collect(),
                                 None => Vec::new(),
                             };
                             let base = (b as u64) << shift;
                             let (mut u, mut cl) = (0usize, 0u64);
-                            let mut guard = sc[rayon::current_thread_index().unwrap_or(0) % threads].lock().unwrap_or_else(|e| e.into_inner());
-                            let (h, ks, cs) = &mut *guard;
+                            let (mut bytes, mut pr) = (Vec::new(), Vec::new());
+                            bytes.reserve((rm[b] as f64 * ratio * eb * 1.05) as usize);
                             ks.clear();
                             cs.clear();
-                            ks.reserve((rm[b] as f64 * ratio * 1.05) as usize);
-                            cs.reserve((rm[b] as f64 * ratio * 1.05) as usize);
-                            spill::merge_with(&aks, &acs, &runs, |m, c| {
+                            spill::merge_streams(mem, &mut readers, |m, c| {
                                 let (v, x) = u16::tally(c as usize);
                                 h[v as usize] += 1;
                                 cl += x;
                                 u += 1;
-                                if enc.is_some() {
+                                if let Some(e) = &enc {
+                                    // encoded a group at a time, in bulk
                                     ks.push(base | m);
                                     cs.push(v);
+                                    if ks.len() == MERGE_GROUP {
+                                        e.encode(ks, cs, &mut bytes, &mut pr);
+                                        ks.clear();
+                                        cs.clear();
+                                    }
                                 }
                             });
-                            drop((aks, acs, runs));
-                            let (mut bytes, mut pr) = (Vec::new(), Vec::new());
                             if let Some(e) = &enc {
                                 e.encode(ks, cs, &mut bytes, &mut pr);
                             }
-                            Ok(((bytes, pr), u, cl))
+                            let mut err = None;
+                            for r in readers {
+                                let (buf, e) = r.finish();
+                                runs.push(buf);
+                                err = err.or(e);
+                            }
+                            drop(a);
+                            match err {
+                                Some(e) => Err(e),
+                                None => Ok(((bytes, pr), u, cl)),
+                            }
                         })
                         .collect()
                 },
@@ -2558,24 +2930,56 @@ impl<W: Storable> Filler<W> {
             for (j, m) in merged.into_iter().enumerate() {
                 let (chunk, u, cl) = m?;
                 found += u as f64;
+                took += (chunk.0.capacity() + chunk.1.capacity() * std::mem::size_of::<crate::fastk::ktab::Run>()) as f64;
                 seen += room[b0 + j] as f64;
                 clipped += cl;
+                left -= abytes[b0 + j];
                 written.push(chunk);
             }
+            if std::env::var_os("MMKT_RSS").is_some() {
+                // a window's chunks as estimated and as they came, GiB
+                let g = |b: f64| b / (1u64 << 30) as f64;
+                let got: usize = written.iter().map(|(b, r)| b.capacity() + r.capacity() * std::mem::size_of::<crate::fastk::ktab::Run>()).sum();
+                eprintln!("  @window {b0}..{b1} est {:.3} got {:.3} tables {:.3} {}", g(bytes), g(got as f64), g(left as f64), crate::util::mem_parts());
+            }
+            // the window written and the sorted counts merged went back to
+            // the heap, which keeps them resident (as later windows land in
+            // pages it gave back) unless trimmed
+            crate::util::trim_heap();
             b0 = b1;
         }
         ph.mark("merge");
+        let mut unique = vec![0u64; MAX_COUNT as usize + 1];
+        for m in scratch {
+            let h = m.into_inner().unwrap_or_else(|e| e.into_inner()).hist;
+            unique.iter_mut().zip(h).for_each(|(a, b)| *a += b);
+        }
+        crate::util::trim_heap();
         if let Some(o) = out {
             o.finish()?;
             ph.mark("w:table");
         }
-        let mut unique = vec![0u64; MAX_COUNT as usize + 1];
-        for m in scratch {
-            let (h, ..) = m.into_inner().unwrap_or_else(|e| e.into_inner());
-            unique.iter_mut().zip(h).for_each(|(a, b)| *a += b);
-        }
-        crate::util::trim_heap();
         Ok(Histogram::from_unique(k, &unique, clipped))
+    }
+}
+
+/// Merged k-mers [`Filler::merge_out`] encodes at a time.
+const MERGE_GROUP: usize = 1 << 16;
+
+/// A thread's buffers in [`Filler::merge_out`], used for bucket after
+/// bucket: its histogram, a bucket's table in order ([`Drain`]), a buffer
+/// per spilled run, and a group of merged k-mers.
+struct MergeScratch<W> {
+    hist: Vec<u64>,
+    drain: Drain<W>,
+    runs: Vec<Vec<u8>>,
+    ks: Vec<u64>,
+    cs: Vec<u16>,
+}
+
+impl<W: Word> Default for MergeScratch<W> {
+    fn default() -> Self {
+        MergeScratch { hist: vec![0u64; MAX_COUNT as usize + 1], drain: Drain::default(), runs: Vec::new(), ks: Vec::new(), cs: Vec::new() }
     }
 }
 
@@ -3027,6 +3431,62 @@ mod tests {
             let got: Vec<(u64, u32)> = sk.into_iter().zip(sc).collect();
             assert!(got == want, "n={n} bits={bits}");
         }
+    }
+
+    #[test]
+    fn sorts_in_place() {
+        let mut seed = 11u64;
+        let mut tmp = Vec::new();
+        for (n, bits) in [(0usize, 50u32), (1, 50), (IN_PLACE_SMALL + 1, 64), (100_000, 40), (70_000, 9), (50_000, 3), (40_000, 0)] {
+            let mut v: Vec<u64> = (0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    seed & 1u64.checked_shl(bits).map_or(u64::MAX, |m| m - 1)
+                })
+                .collect();
+            let mut want = v.clone();
+            want.sort_unstable();
+            sort_in_place(&mut v, &mut tmp, bits);
+            assert!(v == want, "n={n} bits={bits}");
+        }
+        assert!(tmp.len() <= IN_PLACE_SMALL);
+    }
+
+    #[test]
+    fn tables_sort_out_in_place() {
+        // packed tables (with carries), wide ones of u32 words (sorted in
+        // their slots) and of u64 words (in buffers): emptied for a spill
+        // and filled again, then given up for the final merge
+        fn check<W: Word>(mut h: Hash<W>, bits: u32, carry: bool) {
+            let mut seed = 3u64;
+            let mut d = Drain::<W>::default();
+            for keep in [true, false] {
+                let mut want: BTreeMap<u64, u64> = BTreeMap::new();
+                let mut xs = Vec::new();
+                for i in 0..200_000u64 {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    let x = (if i % 4 == 0 { (seed >> 40) % 7 } else { (seed >> 20) % 60_000 }) & ((1u64 << bits) - 1);
+                    xs.push(W::from_u64(x));
+                    *want.entry(x).or_insert(0) += 1;
+                }
+                h.add_all(&xs);
+                if carry {
+                    h.add(W::from_u64(5), 300_000);
+                    *want.entry(5).or_insert(0) += 300_000;
+                }
+                h.sort_out(bits, keep, &mut d);
+                let got: Vec<(u64, u64)> = h.sorted(&d).collect();
+                assert!(got == want.into_iter().collect::<Vec<_>>(), "bits {bits} keep {keep}");
+                if keep {
+                    h.clear_sorted(&d);
+                    assert_eq!(h.len(), 0);
+                }
+            }
+        }
+        check::<u64>(Hash::Packed(PackedAcc::with_slots(1 << 10, 8)), 56, true);
+        check::<u64>(Hash::Packed(PackedAcc::with_slots(1 << 10, 30)), 34, true);
+        check::<u32>(Hash::Wide(HashAcc::with_slots(1 << 10)), 20, false);
+        check::<u64>(Hash::Wide(HashAcc::with_slots(1 << 10)), 60, false);
     }
 
     #[test]

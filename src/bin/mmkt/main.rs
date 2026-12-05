@@ -100,7 +100,8 @@ struct CountArgs {
     /// FastK's -M. It holds the input being read, the k-mers being sorted and the counts so far;
     /// data with more k-mers than fit are counted a part at a time as they are read, and counts
     /// that would pass it are spilled to a temporary file (--tmp) and merged back at the end. The
-    /// table is written as they are merged, never held, so the count takes about this much
+    /// table is written as they are merged, never held, so the count, the program's own 32 MB and
+    /// the reader's buffers included, takes about this much
     /// however big the table. With -p the finished table is held in memory for the profiles: 7
     /// bytes per distinct k-mer for k <= 23 and 11 above; if it cannot fit in the memory left,
     /// the count stops with a message giving the memory it needs. Under LSF, the memory free is

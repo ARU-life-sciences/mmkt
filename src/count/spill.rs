@@ -22,7 +22,8 @@ use crate::{Error, Result};
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Seg {
     off: u64,
-    bytes: u64,
+    /// Bytes encoded.
+    pub(super) bytes: u64,
     /// Distinct k-mers.
     pub(super) n: u64,
 }
@@ -56,12 +57,33 @@ impl Spill {
         Err(Error::Invalid(format!("cannot make a spill file in {}: too many there already", dir.display())))
     }
 
-    /// Writes `data`, encoding `n` k-mers, at the end of the file (from any
-    /// thread); returns where, for [`Spill::add_run`].
-    pub(super) fn write(&self, data: &[u8], n: u64) -> Result<Seg> {
-        let off = self.end.fetch_add(data.len() as u64, Ordering::Relaxed);
-        self.file.write_all_at(data, off).map_err(|e| spill_error(&self.path, e))?;
-        Ok(Seg { off, bytes: data.len() as u64, n })
+    /// Writes a bucket's sorted distinct k-mers and their counts, `pairs`,
+    /// at the end of the file (from any thread), each as the gap from the
+    /// last and the count, LEB128, through `buf` a piece at a time (so a big
+    /// bucket takes no more memory); returns where, for [`Spill::add_run`].
+    pub(super) fn write_pairs(&self, pairs: impl Iterator<Item = (u64, u64)> + Clone, buf: &mut Vec<u8>) -> Result<Seg> {
+        let (mut bytes, mut n, mut last) = (0u64, 0u64, 0u64);
+        for (x, c) in pairs.clone() {
+            bytes += (varint_len(x - last) + varint_len(c)) as u64;
+            n += 1;
+            last = x;
+        }
+        let off = self.end.fetch_add(bytes, Ordering::Relaxed);
+        let (mut at, mut last) = (off, 0u64);
+        buf.clear();
+        for (x, c) in pairs {
+            put(buf, x - last);
+            put(buf, c);
+            last = x;
+            if buf.len() >= PIECE {
+                self.file.write_all_at(buf, at).map_err(|e| spill_error(&self.path, e))?;
+                at += buf.len() as u64;
+                buf.clear();
+            }
+        }
+        self.file.write_all_at(buf, at).map_err(|e| spill_error(&self.path, e))?;
+        debug_assert_eq!(at + buf.len() as u64, off + bytes);
+        Ok(Seg { off, bytes, n })
     }
 
     /// Adds a run: bucket `b` of it is `segs[b]`.
@@ -90,6 +112,16 @@ fn spill_error(path: &Path, e: std::io::Error) -> Error {
     ))
 }
 
+/// Bytes a run is written and read in at a time ([`Spill::write_pairs`],
+/// [`RunReader`]).
+pub(super) const PIECE: usize = 1 << 16;
+
+/// Bytes of `v` as a LEB128 varint.
+#[inline]
+fn varint_len(v: u64) -> usize {
+    (64 - (v | 1).leading_zeros() as usize).div_ceil(7)
+}
+
 #[inline]
 fn put(out: &mut Vec<u8>, mut v: u64) {
     while v >= 0x80 {
@@ -99,8 +131,10 @@ fn put(out: &mut Vec<u8>, mut v: u64) {
     out.push(v as u8);
 }
 
-/// Appends sorted distinct k-mers `ks` and their counts `cs` to `out`.
-pub(super) fn encode<W: Word>(ks: &[W], cs: &[u32], out: &mut Vec<u8>) {
+/// Appends sorted distinct k-mers `ks` and their counts `cs` to `out`, as
+/// [`Spill::write_pairs`] writes them.
+#[cfg(test)]
+fn encode<W: Word>(ks: &[W], cs: &[u32], out: &mut Vec<u8>) {
     let mut last = 0u64;
     for (&x, &c) in ks.iter().zip(cs) {
         let x = x.to_u64();
@@ -146,6 +180,122 @@ impl Iterator for Decoder<'_> {
         }
         self.last += self.get();
         Some((self.last, self.get()))
+    }
+}
+
+/// A bucket of a run, read [`PIECE`] bytes at a time as it is decoded, so
+/// that merging a big bucket's runs takes no more memory than a small one's.
+pub(super) struct RunReader<'a> {
+    spill: &'a Spill,
+    /// file offset of the next bytes to read, and the end of the bucket
+    off: u64,
+    end: u64,
+    buf: Vec<u8>,
+    /// next byte of `buf` to decode
+    i: usize,
+    last: u64,
+    /// the first read error, which ends the run early
+    err: Option<Error>,
+}
+
+impl<'a> RunReader<'a> {
+    /// Bucket `seg` of a run, read into `buf` (its memory used again).
+    pub(super) fn new(spill: &'a Spill, seg: Seg, mut buf: Vec<u8>) -> RunReader<'a> {
+        buf.clear();
+        RunReader { spill, off: seg.off, end: seg.off + seg.bytes, buf, i: 0, last: 0, err: None }
+    }
+
+    /// The buffer, for the next reader; the read error, if any.
+    pub(super) fn finish(self) -> (Vec<u8>, Option<Error>) {
+        (self.buf, self.err)
+    }
+
+    /// Keeps at least one whole pair (at most 20 bytes) ahead of `i`,
+    /// unless the bucket ends sooner.
+    #[inline]
+    fn fill(&mut self) {
+        if self.buf.len() - self.i >= 20 || self.off == self.end || self.err.is_some() {
+            return;
+        }
+        self.buf.drain(..self.i);
+        self.i = 0;
+        let have = self.buf.len();
+        let n = (self.end - self.off).min(PIECE as u64) as usize;
+        self.buf.resize(have + n, 0);
+        match self.spill.file.read_exact_at(&mut self.buf[have..], self.off) {
+            Ok(()) => self.off += n as u64,
+            Err(e) => {
+                // ends the run here, not part-way through a pair
+                (self.buf, self.i) = (Vec::new(), 0);
+                self.err = Some(spill_error(&self.spill.path, e));
+            }
+        }
+    }
+
+    #[inline]
+    fn get(&mut self) -> u64 {
+        let (mut v, mut sh) = (0u64, 0u32);
+        loop {
+            let byte = self.buf[self.i];
+            self.i += 1;
+            v |= ((byte & 0x7f) as u64) << sh;
+            if byte < 0x80 {
+                return v;
+            }
+            sh += 7;
+        }
+    }
+}
+
+impl Iterator for RunReader<'_> {
+    type Item = (u64, u64);
+    #[inline]
+    fn next(&mut self) -> Option<(u64, u64)> {
+        self.fill();
+        if self.i >= self.buf.len() {
+            return None;
+        }
+        self.last += self.get();
+        Some((self.last, self.get()))
+    }
+}
+
+/// Merges as [`merge_with`] does, from sorted (k-mer, count) pairs in
+/// memory, `mem`, and runs read as they are merged.
+pub(super) fn merge_streams(mem: impl Iterator<Item = (u64, u64)>, runs: &mut [RunReader], mut emit: impl FnMut(u64, u64)) {
+    use std::cmp::Reverse;
+    if runs.is_empty() {
+        for (x, c) in mem {
+            emit(x, c);
+        }
+        return;
+    }
+    // source `src` is the k-mers in memory; entries are (k-mer, source, count)
+    let src = runs.len();
+    let mut mem = mem;
+    let mut heap = std::collections::BinaryHeap::with_capacity(src + 1);
+    let mut advance = |i: usize, heap: &mut std::collections::BinaryHeap<Reverse<(u64, usize, u64)>>| {
+        let x = if i == src { mem.next() } else { runs[i].next() };
+        if let Some((x, n)) = x {
+            heap.push(Reverse((x, i, n)));
+        }
+    };
+    for i in 0..=src {
+        advance(i, &mut heap);
+    }
+    while let Some(Reverse((m, i, n))) = heap.pop() {
+        let mut c = n;
+        // a source's next k-mer is bigger, so never this one again
+        advance(i, &mut heap);
+        while let Some(&Reverse((x, i, n))) = heap.peek() {
+            if x != m {
+                break;
+            }
+            heap.pop();
+            c += n;
+            advance(i, &mut heap);
+        }
+        emit(m, c);
     }
 }
 
@@ -277,11 +427,16 @@ mod tests {
                     .rev()
                     .map(|b| {
                         sc.spawn(move || {
-                            let ks: Vec<u64> = (0..b as u64 * 10).map(|i| i * 7 + r).collect();
+                            // bucket 0 big enough to be written and read in pieces
+                            let n = if b == 0 { 50_000 } else { b as u64 * 10 };
+                            let ks: Vec<u64> = (0..n).map(|i| i * 7 + r).collect();
                             let cs: Vec<u32> = ks.iter().map(|&k| k as u32 + 1).collect();
-                            let mut out = Vec::new();
-                            encode(&ks, &cs, &mut out);
-                            s.write(&out, ks.len() as u64).unwrap()
+                            let mut want = Vec::new();
+                            encode(&ks, &cs, &mut want);
+                            let mut buf = Vec::new();
+                            let seg = s.write_pairs(ks.iter().zip(&cs).map(|(&k, &c)| (k, c as u64)), &mut buf).unwrap();
+                            assert_eq!((seg.bytes, seg.n), (want.len() as u64, n));
+                            seg
                         })
                     })
                     .collect();
@@ -299,6 +454,30 @@ mod tests {
             assert_eq!(got.len(), 30);
             assert_eq!(got[1], (7 + r as u64, 8 + r as u64));
         }
+        // a bucket's runs read a piece at a time, as a whole, and merged
+        // with k-mers in memory either way
+        let mem: (Vec<u64>, Vec<u32>) = ((0..1000u64).map(|i| i * 50).collect(), (0..1000u32).collect());
+        let (mut whole, mut bufs) = (Vec::new(), Vec::new());
+        for seg in s.segments(0) {
+            s.read(seg, &mut buf).unwrap();
+            let all: Vec<(u64, u64)> = Decoder::new(&buf).collect();
+            let (got, e) = {
+                let mut r = RunReader::new(&s, seg, Vec::new());
+                let got: Vec<(u64, u64)> = r.by_ref().collect();
+                (got, r.finish().1)
+            };
+            assert!(e.is_none());
+            assert_eq!((got.len(), &got), (50_000, &all));
+            whole.push(buf.clone());
+            bufs.push(Vec::new());
+        }
+        let mut want = Vec::new();
+        merge_with(&mem.0, &mem.1, &whole, |m, c| want.push((m, c)));
+        let mut readers: Vec<RunReader> = s.segments(0).zip(bufs).map(|(g, b)| RunReader::new(&s, g, b)).collect();
+        let mut got = Vec::new();
+        merge_streams(mem.0.iter().zip(&mem.1).map(|(&k, &c)| (k, c as u64)), &mut readers, |m, c| got.push((m, c)));
+        assert_eq!(got, want);
+        assert!(got.len() > 100_000);
         // the file has no name left in the directory
         let left = std::fs::read_dir(&dir).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with(".mmkt-spill")).count();
         assert_eq!(left, 0);

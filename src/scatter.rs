@@ -57,6 +57,7 @@ impl Phases {
                 let st = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
                 let kb = |f: &str| st.lines().find(|l| l.starts_with(f)).and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok()).unwrap_or(0.0);
                 eprintln!("  @rss {what} {:.2} {:.2}", kb("VmRSS:") / 1048576.0, kb("VmHWM:") / 1048576.0);
+                eprintln!("  @mem {what} {}", crate::util::mem_parts());
             }
             self.0 = Some(std::time::Instant::now());
         }
