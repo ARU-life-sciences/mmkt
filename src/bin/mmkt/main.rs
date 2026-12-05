@@ -994,27 +994,20 @@ pub(crate) fn count(
     // counted as it is read, never held whole; profiles read it again
     let parts = parts.unwrap_or(threads);
     let table = table.map(|min_count| TableOptions { min_count, parts, threads });
-    let (h, t2) = if profile {
-        let counts = counter.count_files_profiled(inputs, out, &ProfileOptions { parts, threads })?;
-        let t2 = Instant::now();
-        counts.write_hist(out)?;
-        if let Some(t) = &table {
-            counts.write_table(out, t)?;
-        }
-        (counts.histogram().clone(), Some(t2))
+    let h = if profile {
+        // the table written as it is merged, and the input profiled
+        // against it: the counts are never held while profiling
+        counter.count_files_profiled_to(inputs, out, table.as_ref(), &ProfileOptions { parts, threads })?
     } else {
         // the table written as it is merged, never held
-        (counter.count_files_to(inputs, out, table.as_ref())?, None)
+        counter.count_files_to(inputs, out, table.as_ref())?
     };
     let t3 = Instant::now();
     if verbose {
         let mut e = std::io::stderr().lock();
         let hoco = if io.hoco { "hoco-" } else { "" };
         writeln!(e, "mmkt: {} distinct {k}-{hoco}mers, {} instances", h.distinct(), h.instances())?;
-        let done = match t2 {
-            Some(t2) => format!("read, count and profile {:.2}s, write {:.2}s", (t2 - t0).as_secs_f64(), (t3 - t2).as_secs_f64()),
-            None => "read, count and write".into(),
-        };
+        let done = if profile { "read, count, profile and write" } else { "read, count and write" };
         writeln!(
             e,
             "mmkt: {done}, total {:.2}s on {threads} threads, peak memory {} (--mem {:.1})",

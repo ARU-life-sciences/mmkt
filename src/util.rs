@@ -95,6 +95,20 @@ impl<T: Copy> Buf<T> {
     }
 }
 
+impl<T: Copy> Buf<T> {
+    /// This buffer's mapping as `n` `U`s (plain integers too), its contents
+    /// kept, if it is big enough; else it is unmapped. Pages already
+    /// written are not faulted in again.
+    pub(crate) fn reuse<U: Copy>(self, n: usize) -> Option<Buf<U>> {
+        if self.mapped == 0 || n * std::mem::size_of::<U>() > self.mapped {
+            return None;
+        }
+        let b = Buf { ptr: self.ptr.cast(), len: n, mapped: self.mapped };
+        std::mem::forget(self);
+        Some(b)
+    }
+}
+
 impl<T: Copy> Drop for Buf<T> {
     fn drop(&mut self) {
         if self.mapped > 0 {

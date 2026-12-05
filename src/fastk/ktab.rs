@@ -1390,6 +1390,77 @@ impl KtabStream {
     }
 }
 
+/// Writes the entries of `src` (a table of every k-mer) seen at least
+/// `min_count` times as the table `<prefix>.ktab` in `parts` parts, the
+/// table a count with that cutoff writes, byte for byte (its parts split
+/// by every k-mer of `src`, as FastK's are). `kept`: how many entries are
+/// kept, if known (it sets the entry size; a wrong guess costs a rewrite).
+pub(crate) fn write_kept(src: &FastkTable, prefix: &Path, min_count: u16, parts: usize, kept: u64) -> Result<u64> {
+    let mut out = KtabStream::create(prefix, src.k(), min_count, parts, kept)?;
+    let enc = out.encoder();
+    const BLOCK: u64 = 1 << 20;
+    let blocks: Vec<u64> = (0..src.len().div_ceil(BLOCK)).collect();
+    // a few blocks decoded and encoded in parallel, then written in order
+    for group in blocks.chunks(4 * rayon::current_num_threads().max(1)) {
+        let chunks: Vec<Chunk> = group
+            .par_iter()
+            .map(|&b| {
+                let (from, to) = (b * BLOCK, ((b + 1) * BLOCK).min(src.len()));
+                let mut s = Stream::new(src, from, to);
+                let (mut ks, mut cs) = (Vec::with_capacity((to - from) as usize), Vec::with_capacity((to - from) as usize));
+                while s.live() {
+                    let (x, c) = s.head();
+                    ks.push(x);
+                    cs.push(c);
+                    s.advance();
+                }
+                let (mut bytes, mut runs) = (Vec::new(), Vec::new());
+                enc.encode(&ks, &cs, &mut bytes, &mut runs);
+                (bytes, runs)
+            })
+            .collect();
+        out.append(&chunks)?;
+    }
+    out.finish()
+}
+
+/// The name of a one-part table in a temporary directory, whose files are
+/// removed when it is dropped (if the run fails too).
+pub(crate) struct TempTable {
+    prefix: PathBuf,
+}
+
+impl TempTable {
+    /// A name in `dir` no other table there has: its stub is made empty,
+    /// to claim it.
+    pub(crate) fn new(dir: &Path) -> Result<TempTable> {
+        let pid = std::process::id();
+        for i in 0..1000 {
+            let prefix = dir.join(format!("mmkt-prof.{pid}.{i}"));
+            let (stub, _) = ktab_paths(&prefix, 1);
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&stub) {
+                Ok(_) => return Ok(TempTable { prefix }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(Error::io(&stub, e)),
+            }
+        }
+        Err(Error::Invalid(format!("cannot make a table in {}: too many there already", dir.display())))
+    }
+
+    pub(crate) fn prefix(&self) -> &Path {
+        &self.prefix
+    }
+}
+
+impl Drop for TempTable {
+    fn drop(&mut self) {
+        let (stub, hidden) = ktab_paths(&self.prefix, 1);
+        for p in hidden.iter().chain([&stub]) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 /// A part's header: `k`, then its `n` entries.
 fn part_header(k: usize, n: u64) -> [u8; PART_HEADER] {
     let mut head = [0u8; PART_HEADER];

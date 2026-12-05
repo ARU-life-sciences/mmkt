@@ -367,6 +367,94 @@ impl Counter {
         Ok(counts)
     }
 
+    /// Counts the k-mers of sequence files and writes their histogram
+    /// (`<prefix>.hist`), their table if `table` is given (`<prefix>.ktab`;
+    /// `table.threads` is the counter's) and every sequence's profile
+    /// against the counts (`<prefix>.prof`, `opts.parts` parts; FastK's
+    /// `-p`). Returns the histogram. The files are those of
+    /// [`count_files_profiled`](Counter::count_files_profiled) followed by
+    /// [`Counts::write_hist`] and [`Counts::write_table`], but the counts
+    /// are not held while the input is profiled: once it is bigger than
+    /// the [`memory`](Counter::memory) budget's first batch, the counts are
+    /// written as a table as they are merged (as
+    /// [`count_files_to`](Counter::count_files_to) writes them), and the
+    /// files are read again, a batch at a time, and profiled against that
+    /// table on disk. So the count and the profiles each take about the
+    /// budget, rather than the profiles taking it on top of the counts.
+    /// The profiles need every k-mer's count, so without a table, or with
+    /// a cutoff (`min_count` above 1), the table of every k-mer is written
+    /// to the [`temp_dir`](Counter::temp_dir) and removed at the end (the
+    /// table with the cutoff is copied from it).
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let dir = std::env::temp_dir().join(format!("mmkt-doc-{}-cfprofto", std::process::id()));
+    /// # std::fs::create_dir_all(&dir)?;
+    /// use mmkt::{Counter, ProfileOptions, Profiles, Table, TableOptions};
+    /// std::fs::write(dir.join("r.fa"), ">a\nACGTACGTAC\n>b\nCGTACG\n")?;
+    /// let solid = TableOptions { min_count: 3, ..Default::default() };
+    /// let h = Counter::new(5)?.threads(2).count_files_profiled_to(&[dir.join("r.fa")], dir.join("r"), Some(&solid), &ProfileOptions::default())?;
+    /// assert_eq!(h.distinct(), 2);
+    /// assert_eq!(Profiles::open(dir.join("r"))?.get(1)?, [5, 5]);
+    /// assert_eq!(Table::open(dir.join("r"))?.len(), 2);
+    /// # std::fs::remove_dir_all(&dir)?;
+    /// # Ok(()) }
+    /// ```
+    pub fn count_files_profiled_to<P: AsRef<Path>>(&self, paths: &[P], prefix: impl AsRef<Path>, table: Option<&TableOptions>, opts: &ProfileOptions) -> Result<Histogram> {
+        let prefix = prefix.as_ref();
+        let table = table.map(|t| TableOptions { threads: self.threads, ..t.clone() });
+        let held = |counts: Counts| -> Result<Histogram> {
+            if let Some(t) = &table {
+                counts.write_table(prefix, t)?;
+            }
+            counts.write_hist(prefix)?;
+            Ok(counts.hist)
+        };
+        // stdin cannot be read twice; MMKT_PROFILE_HELD (for comparisons)
+        // profiles against the counts held in memory, as before 2026-12
+        let (_, mode) = choose(self.k);
+        let whole = mode.rescan || std::env::var_os("MMKT_STREAM").is_some_and(|v| v == "0");
+        if whole || paths.iter().any(|p| p.as_ref() == Path::new("-")) || std::env::var_os("MMKT_PROFILE_HELD").is_some() {
+            return held(self.count_files_profiled(paths, prefix, opts)?);
+        }
+        let pool = self.pool()?;
+        let read = self.read_options();
+        // the table profiled against: the one asked for if it has every
+        // k-mer, else one of the temporary directory's
+        let temp = match &table {
+            Some(t) if t.min_count <= 1 => None,
+            _ => Some(crate::fastk::ktab::TempTable::new(&self.temp())?),
+        };
+        let every = TableOptions { min_count: 1, parts: 1, threads: self.threads };
+        let (tp, topts) = match (&temp, &table) {
+            (Some(t), _) => (t.prefix(), &every),
+            (None, Some(t)) => (prefix, t),
+            (None, None) => unreachable!("a table, or a temporary one"),
+        };
+        let (ended, tally) = self.streamed(paths, &read, &pool, Ending::Disk(Some((tp, topts))))?;
+        let batch = crate::profile::profile_batch(self.memory);
+        match ended {
+            // the input fit in one batch: counted, and profiled, in memory
+            Ended::Counts(mut counts) => {
+                pool.install(|| counts.index_finely());
+                crate::profile::write_profiles_files(&counts, paths, &read, prefix, opts.parts, Some(tally), batch, &pool)?;
+                held(counts)
+            }
+            Ended::Disk(h) => {
+                let t = crate::Table::open(tp)?;
+                crate::profile::write_profiles_files(&t, paths, &read, prefix, opts.parts, Some(tally), batch, &pool)?;
+                if let (Some(want), Some(_)) = (&table, &temp) {
+                    let kept = h.iter().filter(|&(f, _)| f >= want.min_count as u32).map(|(_, n)| n as u64).sum();
+                    pool.install(|| crate::fastk::ktab::write_kept(t.as_fastk(), prefix, want.min_count, want.parts, kept))?;
+                }
+                drop(t);
+                drop(temp);
+                h.write(prefix)?;
+                Ok(h)
+            }
+        }
+    }
+
     /// Counts sequences held in memory (on the current pool).
     fn in_memory(&self, seqs: Input) -> Result<Counts> {
         let (words32, mode) = choose(self.k);
