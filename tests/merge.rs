@@ -78,7 +78,7 @@ fn check_table(t: &Table, all: &Counts) {
 
 #[test]
 fn merge_equals_counting_together() {
-    for k in [12, 21, 32] {
+    for k in [12, 21, 32, 33, 40, 64] {
         let d = dir(&format!("k{k}"));
         let (src, all) = sources(&d, k, 3);
         let src = open(&src);

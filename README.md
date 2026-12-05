@@ -11,7 +11,7 @@ mmkt is based on [FastK](https://github.com/thegenemyers/FASTK) and gives the sa
 - **Same text.** `mmkt hist`, `mmkt table` and `mmkt prof` print exactly what Histex, Tabex and Profex print.
 - **Same command lines.** `mmkt compat` runs FastK command lines unchanged.
 
-This was checked by comparing files and printed text with FastK's on real chromosomes and a genome, at k from 5 to 32 and at several thread counts. Differential fuzzing against FastK was a second check: bench/compare*.sh, bench/fuzz and notes/fuzz_report.md.
+This was checked by comparing files and printed text with FastK's on real chromosomes and a genome, at k from 5 to 64 (above 32 on a 5 Mb chromosome slice, HiFi reads and eight chromosomes) and at several thread counts. Differential fuzzing against FastK was a second check: bench/compare*.sh, bench/fuzz and notes/fuzz_report.md.
 
 It is faster. The table gives wall-clock seconds on an AMD EPYC 7713 node, at k = 23:
 
@@ -28,8 +28,7 @@ Where FastK has a bug, mmkt gives the correct result. For example, FastK drops t
 
 Not supported yet:
 - Dazzler (`.db`/`.dam`) inputs;
-- the `-1` (1-code) output of Histex, Tabex and Profex;
-- k above 32.
+- the `-1` (1-code) output of Histex, Tabex and Profex.
 
 ## Commands
 
@@ -66,7 +65,7 @@ As in FastK:
 - only `a`, `c`, `g` and `t` (either case) are bases, and a k-mer that touches any other character is skipped;
 - a k-mer and its reverse complement are one k-mer, written in the lexicographically smaller (canonical) form;
 - counts stop at 32,767;
-- k is 5 to 32.
+- k is 5 to 64.
 
 FastK's `-c` and `-bc` are `--hoco` and `--skip N` on `mmkt count` and `mmkt profile` (and `-c`, `-bc<int>` with `mmkt compat count`). `--hoco` homopolymer-compresses every sequence before it is counted or profiled, so that each run of one letter counts as one letter. `--skip N` ignores the first N bases of every sequence, such as bar codes. As in FastK, runs are of identical characters (case-sensitive: `AaAa` is not a run, and `NNNN` becomes `N`), with both options the bases skipped are those of the compressed sequence, and profiles are of the changed sequences.
 

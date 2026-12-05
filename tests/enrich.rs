@@ -123,7 +123,7 @@ fn hand_computed() {
 /// E(A, B) = -E(B, A) exactly.
 #[test]
 fn pair_matches_naive_reference() {
-    for k in [7, 13, 21, 32] {
+    for k in [7, 13, 21, 32, 40, 64] {
         let d = dir(&format!("pair{k}"));
         let mut seed = 77 + k as u64;
         let shared: Vec<String> = (0..20).map(|_| dna(400, &mut seed)).collect();

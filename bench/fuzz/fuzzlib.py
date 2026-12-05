@@ -7,6 +7,7 @@ Nothing here writes outside the work and repro directories given to it.
 import gzip
 import os
 import random
+import re
 import shutil
 import subprocess
 
@@ -50,6 +51,16 @@ def run(cmd, cwd, timeout=300, env=None, stdin=None):
         return Result(p.returncode, p.stdout, p.stderr, cmd)
     except subprocess.TimeoutExpired as e:
         return Result("TIMEOUT", e.stdout or b"", e.stderr or b"", cmd)
+
+
+# Error messages start with the program's name: FastK's tools give their
+# own, `mmkt compat` gives `mmkt`.
+PROG = re.compile(rb"(?m)^(\s*)(?:mmkt|FastK|Histex|Tabex|Profex|Logex|Fastmerge):")
+
+
+def unprog(err):
+    """`err` with each line's leading program name replaced by `PROG:`."""
+    return PROG.sub(rb"\1PROG:", err)
 
 
 def fk(tool):
@@ -132,6 +143,16 @@ class SeqGen:
         while len(out) < n:
             out += self.segment(n - len(out))
         return bytes(out[:n])
+
+
+def random_k(rng):
+    """A k from 5 to 64: as often above 32 (128-bit codes) as below, and
+    often at the edges between mmkt's code and word types (23/24, 32/33,
+    38/39) and at the ends."""
+    r = rng.random()
+    if r < 0.25:
+        return rng.choice([5, 23, 24, 31, 32, 33, 38, 39, 40, 63, 64])
+    return rng.randint(5, 32) if r < 0.625 else rng.randint(33, 64)
 
 
 def gen_records(rng, k, gen, scenario=None, max_total=400_000):

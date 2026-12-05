@@ -82,7 +82,7 @@ fn naive_windows(recs: &[(String, Vec<u8>)], tabs: &[&Table], o: &WindowOptions)
 fn windows_match_naive_profiles() {
     let d = dir("windows");
     let mut seed = 0x517c_c1b7_2722_0a95_u64;
-    for k in [7, 13, 21, 32] {
+    for k in [7, 13, 21, 32, 36, 40, 64] {
         // sequences sharing pieces so counts vary: a long one (profiled in
         // pieces at the smallest batch), short ones, one shorter than k
         let common = dna(5000, &mut seed);
@@ -137,7 +137,7 @@ fn windows_refuse_bad_input() {
     assert!(windows_seqs(recs, &[a], &WindowOptions { window: 0, ..o }, &mut Vec::new()).is_err());
 }
 
-fn naive_sets(sets: &[Vec<Vec<u8>>], k: usize, lo: u16, hi: u16) -> Vec<HashMap<u64, u16>> {
+fn naive_sets(sets: &[Vec<Vec<u8>>], k: usize, lo: u16, hi: u16) -> Vec<HashMap<u128, u16>> {
     sets.iter()
         .map(|s| {
             let c = Counter::new(k).unwrap().count_seqs(s.iter().map(|x| x.as_slice())).unwrap();
@@ -150,7 +150,7 @@ fn naive_sets(sets: &[Vec<Vec<u8>>], k: usize, lo: u16, hi: u16) -> Vec<HashMap<
 fn shared_matches_naive_sets() {
     let d = dir("shared");
     let mut seed = 77u64;
-    for (k, n) in [(9, 2), (15, 3), (21, 4), (25, 7), (31, 20)] {
+    for (k, n) in [(9, 2), (15, 3), (21, 4), (25, 7), (31, 20), (40, 3), (64, 5)] {
         // everyone shares `core` (k-mers in all n tables: the pattern map
         // when n > 16), neighbours share a piece, one table is empty
         let core = dna(3000, &mut seed);
@@ -173,7 +173,7 @@ fn shared_matches_naive_sets() {
             let opts = SharedOptions { min_count: lo, max_count: hi, threads: 3 };
             let s = shared(&named, &opts).unwrap();
             let want = naive_sets(&sets, k, lo.max(1), if hi == 0 { u16::MAX } else { hi });
-            let mut union: Vec<u64> = want.iter().flat_map(|m| m.keys().copied()).collect();
+            let mut union: Vec<u128> = want.iter().flat_map(|m| m.keys().copied()).collect();
             union.sort_unstable();
             union.dedup();
             assert_eq!(s.union(), union.len() as u64, "k{k} n{n} {lo}-{hi}");

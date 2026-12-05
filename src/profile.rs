@@ -25,9 +25,10 @@ use rayon::prelude::*;
 use crate::error::IoContext;
 use crate::fastk::ktab::EntryReader;
 use crate::fastk::{begin_output, fastk_path, remove_stale_parts, split_name, write_atomic, FastkTable};
-use crate::count::{low_mask, Layout};
-use crate::kmer::for_each_canonical;
-use crate::radix::Word;
+use crate::count::{word_bits, word_size, Layout, WordSize};
+use crate::fastk::ktab::TAIL;
+use crate::kmer::{for_each_canonical, with_code, Code};
+use crate::radix::{low, Word};
 use crate::scatter::{env_bits, Phases};
 use crate::util::{Buf, SyncPtr};
 use crate::{Error, Result, Sequences};
@@ -63,7 +64,7 @@ pub trait KmerCounts: Sealed + Sync {
 
     /// Count of a canonical k-mer given as its 2-bit code
     /// ([`Kmer::bits`](crate::Kmer::bits)); 0 if absent.
-    fn count_bits(&self, canonical: u64) -> u16;
+    fn count_bits(&self, canonical: u128) -> u16;
 
     /// Number of distinct k-mers held.
     fn len(&self) -> usize;
@@ -73,9 +74,9 @@ pub trait KmerCounts: Sealed + Sync {
         self.len() == 0
     }
 
-    /// Counts of many canonical k-mers at once (implementations overlap
-    /// the memory accesses).
-    fn count_many(&self, kmers: &[u64], out: &mut [u16]) {
+    /// Counts of many canonical k-mers at once, given as their 2-bit codes
+    /// (implementations overlap the memory accesses).
+    fn count_many(&self, kmers: &[u128], out: &mut [u16]) {
         for (o, &x) in out.iter_mut().zip(kmers) {
             *o = self.count_bits(x);
         }
@@ -120,13 +121,22 @@ pub trait KmerCounts: Sealed + Sync {
 /// nameable outside the crate, which seals `KmerCounts`: only
 /// [`Counts`](crate::Counts) and [`Table`](crate::Table) implement it.
 pub trait Sealed {
+    /// [`KmerCounts::count_many`] for k <= 32, with the codes as `u64`s
+    /// (the profile engine's codes there).
+    fn count_many64(&self, kmers: &[u64], out: &mut [u16]);
+
     /// The sorted k-mers with codes in `lo..=last` and their counts,
-    /// borrowed where they are stored together, else decoded into `buf`.
-    fn segment<'a>(&'a self, lo: u64, last: u64, buf: &'a mut SegmentBuf) -> (&'a [u64], &'a [u16]);
+    /// borrowed where they are stored together, else decoded into `buf`;
+    /// for k <= 32.
+    fn segment64<'a>(&'a self, lo: u64, last: u64, buf: &'a mut SegmentBuf<u64>) -> (&'a [u64], &'a [u16]);
+
+    /// [`Sealed::segment64`] for k > 32. (One method per code type keeps
+    /// [`KmerCounts`] usable as a trait object.)
+    fn segment128<'a>(&'a self, lo: u128, last: u128, buf: &'a mut SegmentBuf<u128>) -> (&'a [u128], &'a [u16]);
 
     /// The FastK table these counts are, if they are one: the profile
     /// engine then reads it from its files ([`TableLookup`]) rather than
-    /// through [`segment`](Sealed::segment).
+    /// through [`segment64`](Sealed::segment64).
     fn fastk(&self) -> Option<&FastkTable> {
         None
     }
@@ -140,14 +150,14 @@ pub trait Sealed {
     }
 }
 
-/// Scratch space for [`Sealed::segment`].
+/// Scratch space for [`Sealed::segment64`] and [`Sealed::segment128`].
 #[derive(Default, Debug)]
-pub struct SegmentBuf {
-    pub(crate) kmers: Vec<u64>,
+pub struct SegmentBuf<C> {
+    pub(crate) kmers: Vec<C>,
     pub(crate) counts: Vec<u16>,
 }
 
-impl SegmentBuf {
+impl<C> SegmentBuf<C> {
     pub(crate) fn clear(&mut self) {
         self.kmers.clear();
         self.counts.clear();
@@ -155,28 +165,33 @@ impl SegmentBuf {
 }
 
 /// Fills `out` (`seq.len() - k + 1` values) with the profile of `seq`.
-fn profile_slice<C: KmerCounts + ?Sized>(counts: &C, seq: &[u8], out: &mut [u16]) {
+fn profile_slice<K: KmerCounts + ?Sized>(counts: &K, seq: &[u8], out: &mut [u16]) {
+    with_code!(counts.k(), C => profile_slice_as::<K, C>(counts, seq, out))
+}
+
+/// [`profile_slice`] with k-mer codes of type `C`.
+fn profile_slice_as<K: KmerCounts + ?Sized, C: Code>(counts: &K, seq: &[u8], out: &mut [u16]) {
     const B: usize = 64;
     let k = counts.k();
     debug_assert_eq!(out.len() + k - 1, seq.len());
     out.fill(0);
     let mut pos = [0usize; B];
-    let mut xs = [0u64; B];
+    let mut xs = [C::default(); B];
     let mut cs = [0u16; B];
     let mut n = 0;
-    for_each_canonical(seq, k, |p, x| {
+    for_each_canonical::<C>(seq, k, |p, x| {
         pos[n] = p;
         xs[n] = x;
         n += 1;
         if n == B {
-            counts.count_many(&xs, &mut cs);
+            C::count_many(counts, &xs, &mut cs);
             for i in 0..B {
                 out[pos[i]] = cs[i];
             }
             n = 0;
         }
     });
-    counts.count_many(&xs[..n], &mut cs[..n]);
+    C::count_many(counts, &xs[..n], &mut cs[..n]);
     for i in 0..n {
         out[pos[i]] = cs[i];
     }
@@ -195,10 +210,11 @@ fn profile_slice<C: KmerCounts + ?Sized>(counts: &C, seq: &[u8], out: &mut [u16]
 ///    answers from the buckets in turn, so the profile is written
 ///    sequentially.
 ///
-/// Memory: 2 bytes per input base for the profile, plus 4 (k <= 23) or 8
-/// bytes per k-mer for the queries; rounds over ranges of buckets bound the
-/// latter. Runs on the current rayon pool (the caller installs its own).
-pub(crate) fn profile_arena<C: KmerCounts + ?Sized>(counts: &C, seqs: &Sequences) -> Buf<u16> {
+/// Memory: 2 bytes per input base for the profile, plus 4 (k <= 23), 8
+/// (k <= 38) or 16 bytes per k-mer for the queries; rounds over ranges of
+/// buckets bound the latter. Runs on the current rayon pool (the caller
+/// installs its own).
+pub(crate) fn profile_arena<K: KmerCounts + ?Sized>(counts: &K, seqs: &Sequences) -> Buf<u16> {
     profile_arena_with(counts, seqs, TableReading::from_env(), &mut Spare::default())
 }
 
@@ -229,17 +245,16 @@ impl Spare {
 
 /// [`profile_arena`] with the way a table is read given, and the memory
 /// of the last batch to reuse.
-fn profile_arena_with<C: KmerCounts + ?Sized>(counts: &C, seqs: &Sequences, how: TableReading, spare: &mut Spare) -> Buf<u16> {
-    // u32 query words as the counter chooses them (k <= 23): half the
-    // memory of u64 words (MMKT_WORDS=64) and as fast (2026-12, one round
-    // of 2^14 buckets).
-    let need = (2 * counts.k() as u32).saturating_sub(32);
-    let words32 = match std::env::var("MMKT_WORDS").ok().as_deref() {
-        Some("64") => false,
-        Some("32") => need <= 16,
-        _ => need <= crate::count::U32_MAX_NEED,
-    };
-    if words32 { profile_engine::<C, u32, 16>(counts, seqs, how, spare) } else { profile_engine::<C, u64, 8>(counts, seqs, how, spare) }
+fn profile_arena_with<K: KmerCounts + ?Sized>(counts: &K, seqs: &Sequences, how: TableReading, spare: &mut Spare) -> Buf<u16> {
+    // query words as the counter chooses them: u32 ones (k <= 23) take half
+    // the memory of u64 words (MMKT_WORDS=64) and are as fast (2026-12, one
+    // round of 2^14 buckets)
+    match word_size(counts.k()) {
+        WordSize::W32 => profile_engine::<K, u64, u32, 16>(counts, seqs, how, spare),
+        WordSize::W64 if counts.k() <= 32 => profile_engine::<K, u64, u64, 8>(counts, seqs, how, spare),
+        WordSize::W64 => profile_engine::<K, u128, u64, 8>(counts, seqs, how, spare),
+        WordSize::W128 => profile_engine::<K, u128, u128, 4>(counts, seqs, how, spare),
+    }
 }
 
 /// How the profile engine reads a FastK table ([`TableLookup`]). The
@@ -275,7 +290,9 @@ impl TableReading {
 /// Bytes of k-mer queries a profile round holds (fewer rounds are no faster).
 const PROFILE_MEMORY: usize = 4 << 30;
 
-fn profile_engine<C: KmerCounts + ?Sized, W: Word, const N: usize>(counts: &C, seqs: &Sequences, how: TableReading, spare: &mut Spare) -> Buf<u16> {
+/// The profile engine with k-mer codes of type `C`, queries stored as `W`
+/// words (`N` to a cache line).
+fn profile_engine<K: KmerCounts + ?Sized, C: Code, W: Word, const N: usize>(counts: &K, seqs: &Sequences, how: TableReading, spare: &mut Spare) -> Buf<u16> {
     let mut ph = Phases::new();
     let k = counts.k();
     let arena = seqs.arena();
@@ -285,7 +302,7 @@ fn profile_engine<C: KmerCounts + ?Sized, W: Word, const N: usize>(counts: &C, s
         prof.par_chunks_mut(1 << 20).for_each(|c| c.fill(0));
     }
     let threads = rayon::current_num_threads();
-    let lay = Layout::new(k, threads, seqs, W::BITS, counts.len() as u64);
+    let lay = Layout::new::<C>(k, threads, seqs, word_bits::<C, W>(), counts.len() as u64);
     ph.mark("pass1");
     let biggest = lay.tot.iter().copied().max().unwrap_or(0);
     if biggest == 0 {
@@ -301,20 +318,20 @@ fn profile_engine<C: KmerCounts + ?Sized, W: Word, const N: usize>(counts: &C, s
     // answers are u16s in the queries' memory: bucket j's start at u16
     // index ratio * starts[j]
     let ratio = std::mem::size_of::<W>() / 2;
-    let (shift, smask) = (lay.shift, low_mask(lay.shift));
+    let (shift, smask) = (lay.shift, low::<C>(lay.shift));
     let pp = SyncPtr(prof.as_mut_ptr());
     // a FastK table is read from its files, not decoded segment by segment
-    let table = counts.fastk().filter(|_| !how.mmap).and_then(|t| TableLookup::new(t, shift, how));
+    let table = counts.fastk().filter(|_| !how.mmap).and_then(|t| TableLookup::new::<C>(t, shift, how));
 
     for &(b0, b1, _) in &rounds {
         let nr = b1 - b0;
         let (starts, off) = lay.offsets(b0, b1);
-        lay.scatter_off::<W, N>(arena, b0, b1, &mut queries, off.clone(), starts[nr]);
+        lay.scatter_off::<C, W, N>(arena, b0, b1, &mut queries, off.clone(), starts[nr]);
         ph.mark("scatter");
 
         let qp = SyncPtr(queries.as_mut_ptr());
         (b0..b1).into_par_iter().with_max_len(16).for_each_init(
-            || (SegmentBuf::default(), Answerer::default(), LookupBuf::default()),
+            || (SegmentBuf::<C>::default(), Answerer::default(), LookupBuf::<C>::default()),
             |(buf, ans, lb), b| {
                 let j = b - b0;
                 let len = starts[j + 1] - starts[j];
@@ -322,7 +339,7 @@ fn profile_engine<C: KmerCounts + ?Sized, W: Word, const N: usize>(counts: &C, s
                     return;
                 }
                 let qp = qp;
-                let lo = (b as u64) << shift;
+                let lo = C::from_u64(b as u64) << shift;
                 // SAFETY: bucket j's queries are its own range of the
                 // buffer, touched by no other task.
                 let q = unsafe { qp.0.add(starts[j]) };
@@ -330,7 +347,7 @@ fn profile_engine<C: KmerCounts + ?Sized, W: Word, const N: usize>(counts: &C, s
                     Some(tl) => unsafe { tl.answer(q, len, lo, shift, lb, buf, ans) },
                     None if let Some(c) = counts.in_memory() => unsafe { c.answer_in_place(q, len, lo) },
                     None => {
-                        let (sk, sc) = counts.segment(lo, lo | smask, buf);
+                        let (sk, sc) = C::segment(counts, lo, lo | smask, buf);
                         unsafe { ans.answer_in_place(q, len, lo, shift, sk, sc) };
                     }
                 }
@@ -352,8 +369,8 @@ fn profile_engine<C: KmerCounts + ?Sized, W: Word, const N: usize>(counts: &C, s
                 *c += (ratio - 1) * starts[j];
             }
             for &(s, e) in &lay.segs[r.clone()] {
-                for_each_canonical(&arena[s..e], k, |p, x| {
-                    let j = ((x >> shift) as usize).wrapping_sub(b0);
+                for_each_canonical::<C>(&arena[s..e], k, |p, x| {
+                    let j = (x >> shift).index().wrapping_sub(b0);
                     if j < nr {
                         // SAFETY: cur[j] stays within bucket j's answers (as
                         // in the scatter), and s + p is in the arena; each
@@ -375,14 +392,14 @@ fn profile_engine<C: KmerCounts + ?Sized, W: Word, const N: usize>(counts: &C, s
 
 /// Per-thread scratch of [`TableLookup`].
 #[derive(Default)]
-struct LookupBuf {
-    /// a bucket's raw entries (as many as it has, plus 8 bytes)
+struct LookupBuf<C> {
+    /// a bucket's raw entries (as many as it has, plus [`TAIL`] bytes)
     raw: Vec<u8>,
     /// per index prefix of the bucket: queries, then where they go
     cnt: Vec<u32>,
     /// the queries (bits below the bucket) grouped by index prefix, and
     /// their places in the bucket
-    xs: Vec<u64>,
+    xs: Vec<C>,
     ix: Vec<u32>,
     /// entry ranges to read
     runs: Vec<(u64, u64)>,
@@ -422,9 +439,11 @@ struct TableLookup<'a> {
 }
 
 impl<'a> TableLookup<'a> {
-    fn new(t: &'a FastkTable, shift: u32, how: TableReading) -> Option<TableLookup<'a>> {
+    /// For lookups of codes of type `C` (as [`TableLookup::answer`] is
+    /// given).
+    fn new<C: Code>(t: &'a FastkTable, shift: u32, how: TableReading) -> Option<TableLookup<'a>> {
         let rd = EntryReader::new(t)?;
-        let g = t.prefix_shift().filter(|&g| g <= shift);
+        let g = t.prefix_shift::<C>().filter(|&g| g <= shift);
         let times = std::env::var_os("MMKT_TIMING").map(|_| Default::default());
         Some(TableLookup { rd, g, how, times })
     }
@@ -453,17 +472,17 @@ impl<'a> TableLookup<'a> {
     /// # Safety
     /// `q` must be valid for reads of `len` words.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn plan<W: Word>(&self, g: u32, q: *const W, len: usize, lo: u64, shift: u32, (i, j): (u64, u64), lb: &mut LookupBuf) -> bool {
+    unsafe fn plan<C: Code, W: Word>(&self, g: u32, q: *const W, len: usize, lo: C, shift: u32, (i, j): (u64, u64), lb: &mut LookupBuf<C>) -> bool {
         let t = self.rd.table();
         let eb = t.entry_bytes();
-        let p0 = (lo >> g) as usize;
+        let p0 = (lo >> g).index();
         let np = 1usize << (shift - g);
-        let pm = low_mask(shift - g);
+        let pm = low::<u64>(shift - g);
         let cnt = &mut lb.cnt;
         cnt.clear();
         cnt.resize(np + 1, 0);
         for qi in 0..len {
-            let r = ((unsafe { q.add(qi).read() }.to_u64() >> g) & pm) as usize;
+            let r = (unsafe { q.add(qi).read() }.digit(g) & pm) as usize;
             cnt[r + 1] += 1;
         }
         let runs = &mut lb.runs;
@@ -498,17 +517,14 @@ impl<'a> TableLookup<'a> {
     /// # Safety
     /// As [`Answerer::answer_in_place`].
     #[allow(clippy::too_many_arguments)]
-    unsafe fn answer<W: Word>(&self, q: *mut W, len: usize, lo: u64, shift: u32, lb: &mut LookupBuf, seg: &mut SegmentBuf, ans: &mut Answerer) {
+    unsafe fn answer<C: Code, W: Word>(&self, q: *mut W, len: usize, lo: C, shift: u32, lb: &mut LookupBuf<C>, seg: &mut SegmentBuf<C>, ans: &mut Answerer) {
         use std::sync::atomic::Ordering::Relaxed;
         let t = self.rd.table();
         let k = t.k();
-        let last = lo | low_mask(shift);
+        let last = lo | low::<C>(shift);
         let (i, j) = match self.g {
-            Some(g) => (t.prefix_entries((lo >> g) as usize).0, t.prefix_entries((last >> g) as usize).1),
-            None => {
-                let top = if k == 32 { u64::MAX } else { (1u64 << (2 * k)) - 1 };
-                (t.lower_bound(lo), if last >= top { t.len() } else { t.lower_bound(last + 1) })
-            }
+            Some(g) => (t.prefix_entries((lo >> g).index()).0, t.prefix_entries((last >> g).index()).1),
+            None => (t.lower_bound(lo), if last >= C::mask(k) { t.len() } else { t.lower_bound(last + C::from_u64(1)) }),
         };
         let n = (j - i) as usize;
         let out = q as *mut u16;
@@ -517,13 +533,13 @@ impl<'a> TableLookup<'a> {
             return;
         }
         let eb = t.entry_bytes();
-        if lb.raw.len() < n * eb + 8 {
-            lb.raw.resize(n * eb + 8, 0);
+        if lb.raw.len() < n * eb + TAIL {
+            lb.raw.resize(n * eb + TAIL, 0);
         }
         let Some(g) = self.g else {
             self.rd.read(i, j, &mut lb.raw[..n * eb]);
             seg.clear();
-            t.decode_raw(i, &lb.raw[..n * eb + 8], &mut seg.kmers, &mut seg.counts);
+            t.decode_raw(i, &lb.raw[..n * eb + TAIL], &mut seg.kmers, &mut seg.counts);
             unsafe { ans.answer_in_place(q, len, lo, shift, &seg.kmers, &seg.counts) };
             return;
         };
@@ -535,7 +551,7 @@ impl<'a> TableLookup<'a> {
                 *at = now;
             }
         };
-        let (p0, np, pm) = ((lo >> g) as usize, 1usize << (shift - g), low_mask(shift - g));
+        let (p0, np, pm) = ((lo >> g).index(), 1usize << (shift - g), low::<u64>(shift - g));
         // SAFETY: as for this function
         let whole = unsafe { self.plan(g, q, len, lo, shift, (i, j), lb) };
         tick(0);
@@ -561,15 +577,15 @@ impl<'a> TableLookup<'a> {
         }
         let (xs, ix) = (&mut lb.xs, &mut lb.ix);
         if xs.len() < len {
-            xs.resize(len, 0);
+            xs.resize(len, C::default());
             ix.resize(len, 0);
         }
         for qi in 0..len {
-            let x = unsafe { q.add(qi).read() }.to_u64();
-            let r = ((x >> g) & pm) as usize;
+            let w = unsafe { q.add(qi).read() };
+            let r = (w.digit(g) & pm) as usize;
             let d = cnt[r] as usize;
             cnt[r] += 1;
-            xs[d] = x;
+            xs[d] = C::of_word(w);
             ix[d] = qi as u32;
         }
         tick(2);
@@ -581,15 +597,15 @@ impl<'a> TableLookup<'a> {
             let e = e as usize;
             if e > s {
                 let (a, b) = t.prefix_entries(p0 + r);
-                let raw = &raw[(a - i) as usize * eb..(b - i) as usize * eb + 8];
+                let raw = &raw[(a - i) as usize * eb..(b - i) as usize * eb + TAIL];
                 let (xs, ix) = (&xs[s..e], &ix[s..e]);
                 // SAFETY: every ix < len
                 unsafe {
                     match self.how.lanes {
-                        8 => search_group::<8>(t, raw, lo, xs, ix, out),
-                        4 => search_group::<4>(t, raw, lo, xs, ix, out),
-                        2 => search_group::<2>(t, raw, lo, xs, ix, out),
-                        _ => search_group::<1>(t, raw, lo, xs, ix, out),
+                        8 => search_group::<C, 8>(t, raw, lo, xs, ix, out),
+                        4 => search_group::<C, 4>(t, raw, lo, xs, ix, out),
+                        2 => search_group::<C, 2>(t, raw, lo, xs, ix, out),
+                        _ => search_group::<C, 1>(t, raw, lo, xs, ix, out),
                     }
                 }
             }
@@ -605,11 +621,11 @@ impl<'a> TableLookup<'a> {
 /// # Safety
 /// `out` must be valid for writes at every `ix[d]`.
 #[inline]
-unsafe fn search_group<const L: usize>(t: &FastkTable, raw: &[u8], lo: u64, xs: &[u64], ix: &[u32], out: *mut u16) {
+unsafe fn search_group<C: Code, const L: usize>(t: &FastkTable, raw: &[u8], lo: C, xs: &[C], ix: &[u32], out: *mut u16) {
     let (xc, ic) = (xs.chunks_exact(L), ix.chunks_exact(L));
     let (xr, ir) = (xc.remainder(), ic.remainder());
     for (x, i) in xc.zip(ic) {
-        let v = t.search_raw_many::<L>(raw, std::array::from_fn(|l| lo | x[l]));
+        let v = t.search_raw_many::<C, L>(raw, std::array::from_fn(|l| lo | x[l]));
         for l in 0..L {
             unsafe { out.add(i[l] as usize).write(v[l]) };
         }
@@ -637,7 +653,7 @@ impl Answerer {
     /// # Safety
     /// `q` must be valid for reads and writes of `len` words, and not
     /// accessed by anyone else meanwhile.
-    unsafe fn answer_in_place<W: Word>(&mut self, q: *mut W, len: usize, lo: u64, shift: u32, sk: &[u64], sc: &[u16]) {
+    unsafe fn answer_in_place<C: Code, W: Word>(&mut self, q: *mut W, len: usize, lo: C, shift: u32, sk: &[C], sc: &[u16]) {
         // answer i (bytes 2i..2i+2) only overlaps queries <= i, already read
         let out = q as *mut u16;
         if sk.is_empty() {
@@ -647,21 +663,21 @@ impl Answerer {
         let n = sk.len();
         let ib = (65 - (n as u64).leading_zeros()).min(20).min(shift);
         let isht = shift - ib;
-        let imask = low_mask(ib);
+        let imask = low::<u64>(ib);
         // ends[s]..ends[s + 1]: slot s's entries
         let ends = &mut self.ends;
         ends.clear();
         ends.resize((1 << ib) + 1, 0);
         for &x in sk {
-            ends[((x >> isht) & imask) as usize + 1] += 1;
+            ends[(x.digit(isht) & imask) as usize + 1] += 1;
         }
         for s in 0..1usize << ib {
             ends[s + 1] += ends[s];
         }
         let last = n - 1;
         for qi in 0..len {
-            let x = lo | unsafe { q.add(qi).read() }.to_u64();
-            let s = ((x >> isht) & imask) as usize;
+            let x = lo | C::of_word(unsafe { q.add(qi).read() });
+            let s = (x.digit(isht) & imask) as usize;
             // SAFETY: s < 2^ib, so s + 1 < ends.len(); indices into sk/sc
             // are clamped to `last`.
             let (a, b) = unsafe { (*ends.get_unchecked(s) as usize, *ends.get_unchecked(s + 1) as usize) };
@@ -863,11 +879,11 @@ impl Default for ProfileOptions {
 
 /// Writes the profiles of every sequence of `seqs` against `counts` in
 /// FastK's layout (see [`ProfileOptions`]); returns the stub's path.
-pub(crate) fn write_profiles<C: KmerCounts + ?Sized>(counts: &C, seqs: &Sequences, prefix: &Path, opts: &ProfileOptions) -> Result<PathBuf> {
+pub(crate) fn write_profiles<K: KmerCounts + ?Sized>(counts: &K, seqs: &Sequences, prefix: &Path, opts: &ProfileOptions) -> Result<PathBuf> {
     crate::util::with_threads(opts.threads, || write_profiles_here(counts, seqs, prefix, opts.parts))?
 }
 
-fn write_profiles_here<C: KmerCounts + ?Sized>(counts: &C, seqs: &Sequences, prefix: &Path, parts: usize) -> Result<PathBuf> {
+fn write_profiles_here<K: KmerCounts + ?Sized>(counts: &K, seqs: &Sequences, prefix: &Path, parts: usize) -> Result<PathBuf> {
     let k = counts.k();
     let mut w = PartWriter::new(prefix, k, parts, seqs.len() as u64, seqs.total_bases() as u64)?;
     let mut ph = Phases::new();
@@ -1035,8 +1051,8 @@ impl PartWriter {
 /// between batches has its profile put back together before it is encoded.
 /// On `pool`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn write_profiles_files<C: KmerCounts + ?Sized, P: AsRef<Path>>(
-    counts: &C,
+pub(crate) fn write_profiles_files<K: KmerCounts + ?Sized, P: AsRef<Path>>(
+    counts: &K,
     paths: &[P],
     read: &crate::ReadOptions,
     prefix: &Path,
@@ -1426,7 +1442,7 @@ mod tests {
         for (hoco, skip) in [(false, 0), (true, 0), (true, 5)] {
             let read = crate::ReadOptions { threads: 3, hoco, skip, ..Default::default() };
             let seqs = Sequences::read_files_with(&[&path], &read).unwrap();
-            for k in [5usize, 21] {
+            for k in [5usize, 21, 40] {
                 let counts = crate::Counter::new(k).unwrap().threads(3).count(&seqs).unwrap();
                 // and against the counts' table on disk
                 let tp = d.join(format!("t{k}"));
@@ -1531,7 +1547,7 @@ mod tests {
         };
         // an N about every 300 bases
         let mut dna = |n: usize| -> Vec<u8> { (0..n).map(|_| *b"ACGT".get((rnd() % 301 / 75) as usize).unwrap_or(&b'N')).collect() };
-        let dir = std::env::temp_dir().join(format!("mmkt-test-{}-table-reading", std::process::id()));
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/tmp").join(format!("mmkt-test-{}-table-reading", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let modes = [
             TableReading { mmap: true, part: 0.25, runs: 8, lanes: 4 },
@@ -1541,10 +1557,23 @@ mod tests {
             TableReading { mmap: false, part: 0.25, runs: 2, lanes: 2 },
             TableReading { mmap: false, part: 0.25, runs: 8, lanes: 4 },
         ];
-        // (k, bases of data, threads, min count, parts)
-        for (k, n, threads, min_count, parts) in
-            [(5, 3000, 2, 1, 1), (13, 60_000, 2, 1, 3), (13, 120_000, 12, 1, 2), (21, 350_000, 3, 1, 4), (31, 350_000, 2, 2, 1)]
-        {
+        // (k, bases of data, threads, min count, parts): k on both sides of
+        // each change of code and word type (32/33, 38/39), and tables of
+        // one and two index bytes
+        for (k, n, threads, min_count, parts) in [
+            (5, 3000, 2, 1, 1),
+            (13, 60_000, 2, 1, 3),
+            (13, 120_000, 12, 1, 2),
+            (21, 350_000, 3, 1, 4),
+            (31, 350_000, 2, 2, 1),
+            (32, 60_000, 3, 1, 2),
+            (33, 120_000, 3, 1, 2),
+            (38, 60_000, 2, 1, 1),
+            (39, 120_000, 12, 1, 3),
+            (40, 350_000, 3, 2, 4),
+            (48, 60_000, 2, 1, 2),
+            (64, 350_000, 3, 1, 1),
+        ] {
             // the data twice over in parts, so counts vary
             let data: Vec<Vec<u8>> = (0..20).map(|_| dna(n / 20)).collect();
             let mut all = data.clone();
@@ -1564,6 +1593,17 @@ mod tests {
                     p.iter().map(|&c| if c >= min_count { c } else { 0 }).collect()
                 })
                 .unwrap();
+                // and the counts' own profile against one looked up k-mer
+                // by k-mer
+                let mut naive = vec![0u16; seqs.arena().len()];
+                for i in 0..seqs.len() {
+                    let at = seqs.start(i);
+                    for_each_canonical::<u128>(seqs.get(i), k, |p, x| {
+                        let c = counts.get(crate::Kmer::from_bits(x, k)).unwrap_or(0);
+                        naive[at + p] = if c >= min_count { c } else { 0 };
+                    });
+                }
+                assert!(want == naive[..want.len()] && naive[want.len()..].iter().all(|&c| c == 0), "k {k}: profile against naive");
                 for how in modes {
                     let got = crate::util::with_threads(threads, || profile_arena_with(&table, &seqs, how, &mut Spare::default()).to_vec()).unwrap();
                     assert!(got == want, "k {k}, {} queries, {threads} threads, {how:?}", seqs.len());

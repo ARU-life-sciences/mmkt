@@ -24,7 +24,7 @@ fi
 : > tables.tsv
 : > ones.tsv
 for c in $chrs; do
-  [ -s tab/chr$c.ktab ] || "$mmkt" count -k 13 --table 1 -T "${LSB_DJOB_NUMPROC:-8}" -o tab/chr$c fa/chr$c.fa
+  [ -s tab/chr$c.ktab ] || "$mmkt" count -k 13 --table=1 -T "${LSB_DJOB_NUMPROC:-8}" -o tab/chr$c fa/chr$c.fa
   printf 'chr%s\ttab/chr%s\n' $c $c >> tables.tsv
   printf 'chr%s\t1\n' $c >> ones.tsv
 done

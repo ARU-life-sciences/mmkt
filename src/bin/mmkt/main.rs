@@ -71,7 +71,7 @@ enum Cmd {
 
 #[derive(Args)]
 struct CountArgs {
-    /// K-mer length, 5 to 32
+    /// K-mer length, 5 to 64
     #[arg(short, value_parser = parse_k)]
     k: usize,
     /// Also write PREFIX.ktab, the table of k-mers and their counts

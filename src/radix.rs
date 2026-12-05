@@ -1,5 +1,5 @@
-//! In-cache MSD radix sort for the k-mers of one bucket, stored as `u32`
-//! or `u64` words (see [`Word`]).
+//! In-cache MSD radix sort for the k-mers of one bucket, stored as `u32`,
+//! `u64` or `u128` words (see [`Word`]).
 //!
 //! This is the counter's internal sort, public only so that benchmarks
 //! (`examples/sortbench.rs`) can time it; it is not needed to use mmkt.
@@ -18,14 +18,42 @@
 //! which insertion sort finishes. K-mer buckets are nearly uniform and
 //! nearly unique, so this costs a few passes per key.
 
-/// A word that holds a k-mer, or the part of it below its bucket bits.
-pub trait Word: Copy + Default + Ord + Send + Sync + std::fmt::Debug + 'static {
+/// A word that holds a k-mer, or the part of it below its bucket bits:
+/// `u32`, `u64` or `u128` (k-mers of 33 to 64 bases take 66 to 128 bits).
+pub trait Word:
+    Copy
+    + Default
+    + Ord
+    + std::hash::Hash
+    + Send
+    + Sync
+    + std::fmt::Debug
+    + std::ops::Shl<u32, Output = Self>
+    + std::ops::Shr<u32, Output = Self>
+    + std::ops::BitAnd<Output = Self>
+    + std::ops::BitOr<Output = Self>
+    + std::ops::BitXor<Output = Self>
+    + std::ops::Not<Output = Self>
+    + std::ops::Add<Output = Self>
+    + std::ops::Sub<Output = Self>
+    + 'static
+{
     /// Bits in the word.
     const BITS: u32;
     /// The low bits of `x` (callers pass values that fit).
     fn from_u64(x: u64) -> Self;
-    /// The value, zero-extended.
+    /// The low 64 bits of the value, zero-extended.
     fn to_u64(self) -> u64;
+    /// The low bits of `x` (callers pass values that fit).
+    fn from_u128(x: u128) -> Self;
+    /// The value, zero-extended.
+    fn to_u128(self) -> u128;
+    /// The value shifted down by `shift` bits, as its low 64 bits: a radix
+    /// digit before masking. `shift` is below 64, or below 128 for `u128`.
+    fn digit(self, shift: u32) -> u64;
+    /// 64 bits that depend on every bit of the value, for hash tables (the
+    /// value itself where it fits).
+    fn hash64(self) -> u64;
 }
 
 impl Word for u32 {
@@ -36,6 +64,22 @@ impl Word for u32 {
     }
     #[inline(always)]
     fn to_u64(self) -> u64 {
+        self as u64
+    }
+    #[inline(always)]
+    fn from_u128(x: u128) -> u32 {
+        x as u32
+    }
+    #[inline(always)]
+    fn to_u128(self) -> u128 {
+        self as u128
+    }
+    #[inline(always)]
+    fn digit(self, shift: u32) -> u64 {
+        (self as u64) >> shift
+    }
+    #[inline(always)]
+    fn hash64(self) -> u64 {
         self as u64
     }
 }
@@ -50,6 +94,58 @@ impl Word for u64 {
     fn to_u64(self) -> u64 {
         self
     }
+    #[inline(always)]
+    fn from_u128(x: u128) -> u64 {
+        x as u64
+    }
+    #[inline(always)]
+    fn to_u128(self) -> u128 {
+        self as u128
+    }
+    #[inline(always)]
+    fn digit(self, shift: u32) -> u64 {
+        self >> shift
+    }
+    #[inline(always)]
+    fn hash64(self) -> u64 {
+        self
+    }
+}
+
+impl Word for u128 {
+    const BITS: u32 = 128;
+    #[inline(always)]
+    fn from_u64(x: u64) -> u128 {
+        x as u128
+    }
+    #[inline(always)]
+    fn to_u64(self) -> u64 {
+        self as u64
+    }
+    #[inline(always)]
+    fn from_u128(x: u128) -> u128 {
+        x
+    }
+    #[inline(always)]
+    fn to_u128(self) -> u128 {
+        self
+    }
+    #[inline(always)]
+    fn digit(self, shift: u32) -> u64 {
+        (self >> shift) as u64
+    }
+    #[inline(always)]
+    fn hash64(self) -> u64 {
+        // the high half folded in by a multiply, so that k-mers differing
+        // only there still spread over a table
+        (self as u64) ^ ((self >> 64) as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+    }
+}
+
+/// A word with its low `bits` bits set (every bit for `bits` >= its width).
+#[inline(always)]
+pub(crate) fn low<W: Word>(bits: u32) -> W {
+    if bits >= W::BITS { !W::default() } else { !(!W::default() << bits) }
 }
 
 /// Sorts `data` in place by its low `bits` bits; `tmp` (at least as long)
@@ -72,10 +168,10 @@ pub fn msd_sort<W: Word>(data: &mut [W], tmp: &mut [W], bits: u32) {
 
     let mut cnt = [0usize; 257];
     for &x in data.iter() {
-        cnt[((x.to_u64() >> shift) & dmask) as usize + 1] += 1;
+        cnt[(x.digit(shift) & dmask) as usize + 1] += 1;
     }
     // All keys in one group: go straight to the next digit.
-    let g = ((data[0].to_u64() >> shift) & dmask) as usize;
+    let g = (data[0].digit(shift) & dmask) as usize;
     if cnt[g + 1] == n {
         msd_sort(data, tmp, shift);
         return;
@@ -91,7 +187,7 @@ pub fn msd_sort<W: Word>(data: &mut [W], tmp: &mut [W], bits: u32) {
     unsafe {
         let tp = tmp.as_mut_ptr();
         for &x in data.iter() {
-            let p = pos.get_unchecked_mut(((x.to_u64() >> shift) & dmask) as usize);
+            let p = pos.get_unchecked_mut((x.digit(shift) & dmask) as usize);
             *tp.add(*p) = x;
             *p += 1;
         }
@@ -139,7 +235,7 @@ pub fn leaf_sort<W: Word>(src: &[W], dst: &mut [W], bits: u32) {
     pos.fill(0);
     for &x in src {
         // SAFETY: the digit is < radix.
-        unsafe { *pos.get_unchecked_mut(((x.to_u64() >> shift) & dmask) as usize) += 1 };
+        unsafe { *pos.get_unchecked_mut((x.digit(shift) & dmask) as usize) += 1 };
     }
     // exclusive prefix sums, the running total in a register, and the
     // fullest slot
@@ -155,7 +251,7 @@ pub fn leaf_sort<W: Word>(src: &[W], dst: &mut [W], bits: u32) {
     unsafe {
         let dp = dst.as_mut_ptr();
         for &x in src {
-            let p = pos.get_unchecked_mut(((x.to_u64() >> shift) & dmask) as usize);
+            let p = pos.get_unchecked_mut((x.digit(shift) & dmask) as usize);
             *dp.add(*p as usize) = x;
             *p += 1;
         }
@@ -197,7 +293,7 @@ pub fn split_into<W: Word>(src: &[W], dst: &mut [W], bits: u32, d: u32) -> Vec<u
     let dmask = (radix - 1) as u64;
     let mut cnt = vec![0usize; radix + 1];
     for &x in src {
-        cnt[((x.to_u64() >> shift) & dmask) as usize + 1] += 1;
+        cnt[(x.digit(shift) & dmask) as usize + 1] += 1;
     }
     for i in 1..=radix {
         cnt[i] += cnt[i - 1];
@@ -207,7 +303,7 @@ pub fn split_into<W: Word>(src: &[W], dst: &mut [W], bits: u32, d: u32) -> Vec<u
     unsafe {
         let dp = dst.as_mut_ptr();
         for &x in src {
-            let p = pos.get_unchecked_mut(((x.to_u64() >> shift) & dmask) as usize);
+            let p = pos.get_unchecked_mut((x.digit(shift) & dmask) as usize);
             *dp.add(*p) = x;
             *p += 1;
         }
@@ -295,6 +391,44 @@ mod tests {
             msd_sort(&mut v, &mut out, bits);
             assert_eq!(v, w, "msd n={n} bits={bits}");
         }
+    }
+
+    #[test]
+    fn sorts_u128_words() {
+        // keys of up to 128 bits whose digits lie above, across and below
+        // bit 64 (k-mers of 33 to 64 bases below their bucket bits)
+        let mut seed = 13;
+        for &(n, bits) in &[(0usize, 70u32), (30, 128), (700, 66), (8192, 118), (70000, 100), (5000, 124), (3000, 65), (2000, 9)] {
+            let mask = if bits == 128 { u128::MAX } else { (1u128 << bits) - 1 };
+            let mut v: Vec<u128> = (0..n).map(|_| (((lcg(&mut seed) as u128) << 75) ^ ((lcg(&mut seed) as u128) << 30) ^ lcg(&mut seed) as u128) & mask).collect();
+            for i in (0..v.len()).step_by(5) {
+                v[i] = v[i / 2];
+            }
+            // some keys equal in their high 64 bits, differing below
+            for i in (1..v.len()).step_by(7) {
+                v[i] = (v[i - 1] & !0xFFFF_FFFFu128) | (lcg(&mut seed) as u128 & 0xFFFF_FFFF & mask);
+            }
+            let mut w = v.clone();
+            w.sort_unstable();
+            let mut out = vec![0u128; n];
+            if n <= LEAF_MAX {
+                leaf_sort(&v, &mut out, bits);
+                assert_eq!(out, w, "leaf n={n} bits={bits}");
+            }
+            msd_sort(&mut v, &mut out, bits);
+            assert_eq!(v, w, "msd n={n} bits={bits}");
+        }
+    }
+
+    #[test]
+    fn u128_word_digits() {
+        let x: u128 = (0xABCDu128 << 100) | (0x1234u128 << 60) | 0x77;
+        assert_eq!(x.digit(100) & 0xFFFF, 0xABCD);
+        assert_eq!(x.digit(60) & 0xFFFF, 0x1234);
+        assert_eq!(x.digit(0) & 0xFF, 0x77);
+        assert_eq!(<u128 as Word>::from_u64(5).to_u128(), 5);
+        assert_ne!(x.hash64(), (x ^ (1u128 << 90)).hash64());
+        assert_eq!(7u64.hash64(), 7);
     }
 
     #[test]

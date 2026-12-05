@@ -2,7 +2,7 @@
 """Differential fuzzing of mmkt (run as FastK/Histex/Tabex/Profex) against
 FastK on random FASTA/FASTQ inputs.
 
-Every case: random k (5..32), -T (1..8), -t[N], -p or -p:TABLE; random
+Every case: random k (5..64), -T (1..8), -t[N], -p or -p:TABLE; random
 inputs (plain or gz FASTA/FASTQ, 1-3 files) that FastK reads correctly.
 Checks .hist bytes; .ktab stub bytes, part bytes at -T1, the entries at
 -T>1; and Histex/Tabex/Profex text with random options, ranges and
@@ -25,7 +25,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from fuzzlib import ROOT, Failures, SeqGen, fk, gen_records, mk, naive_counts, naive_profiles_A, run, write_inputs  # noqa: E402
+from fuzzlib import ROOT, Failures, SeqGen, fk, gen_records, mk, naive_counts, naive_profiles_A, random_k, run, unprog, write_inputs  # noqa: E402
 
 NOTHING = b"\nNothing found in range given !\n"
 
@@ -112,8 +112,8 @@ def same_text(ref, got, args, tool, is_mmkt=True):
         a, b = exp_out, got.out
         i = next((j for j in range(min(len(a), len(b))) if a[j] != b[j]), min(len(a), len(b)))
         return f"stdout differs at byte {i}: FastK {a[max(0, i - 60):i + 80]!r} vs mmkt {b[max(0, i - 60):i + 80]!r} (lens {len(a)}/{len(b)})"
-    if ref.rc != 0 and ref.err != got.err:
-        if not (b"Cannot open" in ref.err and got.err.startswith(ref.err.rstrip(b"\n"))):
+    if ref.rc != 0 and unprog(ref.err) != unprog(got.err):
+        if not (b"Cannot open" in ref.err and unprog(got.err).startswith(unprog(ref.err).rstrip(b"\n"))):
             return f"stderr differs: FastK {ref.err[:300]!r} vs mmkt {got.err[:300]!r}"
     return None
 
@@ -163,7 +163,7 @@ def one_case(seed, i, work, fails, stats):
     shutil.rmtree(case, ignore_errors=True)
     for sub in ("tmp", "fkd", "mkd"):
         os.makedirs(os.path.join(case, sub))
-    k = rng.randint(5, 32)
+    k = random_k(rng)
     T = rng.choice([1, 1, 1, 2, 3, 4, 5, 6, 7, 8])
     fmt = rng.choice(["fa", "fa", "fq"])
     gz = rng.random() < 0.3

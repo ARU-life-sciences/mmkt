@@ -175,10 +175,12 @@ memory (Allocating histogram)` (then segfaults, its own bug); mmkt aborts with R
 allocation of 800000016 bytes failed` (SIGABRT, exit 134). `repro/logex_huge_hist_range/run.sh` shows
 all three under a 4 GB `ulimit -v`.
 
-Counts never exceed 32767 (Logex caps them, Logex.c:1143), so every bin above 32767 is zero. mmkt could
-keep bins only up to min(H, 32767) and write the zero tail when it writes the .hist (same bytes,
-bounded memory), allocate with `try_reserve_exact` and fail with FastK's message, and refuse an H
-beyond i32::MAX as FastK effectively does. The CLI fuzzer now skips Logex ranges above 10^6
+Table entries never exceed 32767 (Logex caps them, Logex.c:1143), but the histogram takes the
+expression's value unclipped, so a sum (`|+`, `&+`) of two counts can land in any bin up to 65534.
+mmkt could keep bins only up to the largest value an expression can give and write the zero tail
+when it writes the .hist (same bytes, bounded memory; done, see the k <= 64 results below),
+allocate with `try_reserve_exact` and fail with FastK's message, and refuse an H beyond i32::MAX as
+FastK effectively does. The CLI fuzzer now skips Logex ranges above 10^6
 (`known:huge-hist-range(skipped)`).
 
 ## Bad error messages and accepted invalid input
@@ -277,6 +279,51 @@ Memory, for information (max RSS, `stress.sh`): mmkt uses more than FastK on sma
 3.1 GB vs 2.6 GB) and less on 50 Mb of random sequence (576 MB vs 868 MB). mmkt was faster in every
 like-for-like stress run (e.g. 3M reads at k31: 7.8 s at -T8 vs FastK's 16.8 s).
 
+## k up to 64 (2026-12-05)
+
+The fuzzers now draw k from 5 to 64: half the cases above 32, and a quarter at the k where the code
+or word type changes (5, 23/24, 31/32/33, 38/39/40, 63/64). `snapshot.sh` writes wrappers that run
+`mmkt compat` (the binary no longer answers to FastK's names), and error texts are compared without
+their leading program name. One run of each on the long-k build, seed = base + array index:
+
+| harness | cases | compared | result |
+|---------|-------|----------|--------|
+| `fuzz_count.py`, 16 x 500 | 7,990 (and 10 where FastK itself failed, skipped) | .hist 5,933; .ktab 4,749; Histex 17,799, Tabex 23,745, Profex 17,752 text comparisons | no mmkt difference; FastK bugs FK-35 (207 Profex comparisons, 148 of them at k > 32) and FK-37 (18 Tabex addresses) |
+| `fuzz_naive.py`, 16 x 250 | 4,000 (1,901 relative) | .hist, Tabex -A, Profex -A against the naive model | clean |
+| `fuzz_logex.py`, 16 x 400 | 6,400; 19,277 runs, 12,748 successful runs compared byte for byte | .hist, .ktab, parts, Tabex -A | 8 .hist differences, all with `-hL:H` and H above 32767: an mmkt bug, below; otherwise only L1, E4 and FastK bugs 5 and 7 (FK-39, FK-41) |
+| `fuzz_cli.py`, 8 x 1,500 (debug build) | 11,825 runs | no signal, panic or hang | clean |
+| `examples/fuzz_parsers.rs`, 8 x 30,000 (overflow checks on) | 240,000 | no panic, hang or crash | one panic, below |
+
+Alongside, `bench/validate/long_k.sh` compared files and text with FastK's at fixed k (one job,
+Xeon Gold 6226R): counts at k 5, 21, 23, 24, 31, 32, 33, 34, 38, 39, 40, 47, 48, 56, 63 and 64 on a
+5 Mb chromosome slice and at k 33, 39, 40 and 64 on 2,000 HiFi reads (-T1 and -T3, -t1 and -t3,
+FastK's command line and `mmkt count` in memory and spilled at `--mem` 0.02 and 0.05: .hist, stub,
+entries and the -T1 part, 240 settings); profiles at k 33, 38, 39, 40 and 64 (self and against chr1's
+table, Profex -A, -z, -A -z and the report, native `mmkt profile` and `count -p --mem`); Logex
+(25 expressions x 5 histogram options x -T1/-T3), Fastmerge (12 settings) and -c/-bc (5 modes x 5
+inputs) at k 33, 40 and 64; and `windows_shared.sh` at k 40 (28 shared pairs, 4 window settings on a
+chromosome). All the same.
+
+Two mmkt bugs, both fixed with a regression test:
+
+- **Logex histograms above 32767** (wrong result; not k-related, older than the long-k change). Logex
+  clips the counts it writes to a table but bins the expression's value as it is, so `A |+ B` over
+  two high counts falls in its own bin up to 65534. mmkt's workers kept bins only to 32768 and put such
+  sums there (`Logex -T3 -H2:40000 'o=(A) |+ B'` at k 5: FastK has the sum 34048 in bin 34048, mmkt in
+  bin 32768). Workers now keep bins up to the largest count an expression can give.
+  `regress.rs::logex_sums_past_32767_are_binned`; the 8 fuzz cases now match.
+- **`Table::prefix_range("")` at k 64** (debug panic): the empty prefix shifted a code left by all 128
+  bits. `long_k.rs` now asks for the empty prefix at k 32 to 64.
+
+FK-35 (`-p` drops the profiles of reads after the last read with a k-mer, in a later merge panel)
+is hit far more often at large k because more of the fuzzer's reads are shorter than k: in case
+s6011_c3 (k 63), 2,000 of 2,001 reads are shorter than k and FastK writes 1,024 profiles; mmkt writes
+2,001, which match the naive model. FastK itself failed in 10 count cases (skipped); the 6 replayed
+(seeds 6003, 6012, 6013) were all at k 6 with `-p` or `-p:TABLE`, ending in a segfault or glibc's
+`double free or corruption` / `free(): invalid next size`: heap corruption in the profile code,
+probably FK-36's overflow (k 6 gives high counts and large jumps between neighbours). No FastK bug
+specific to k above 32 was found.
+
 ## Harnesses and how to run them
 
 All live in `bench/fuzz/` (Rust harness: `examples/fuzz_parsers.rs`). Each Python fuzzer is
@@ -285,7 +332,7 @@ keeps its directory. Failing cases are logged to `<repro>/<fuzzer>_s<seed>_failu
 first few of each kind copied there (default `repro/auto`). `FUZZ_STRICT=1` turns off the filters for
 the known bugs above. `FUZZ_TRACE=1` makes `fuzz_cli.py` log each command and the largest child
 RSS so far to stderr (how H2 was found). `MMKT_SHIM_DIR` picks the mmkt build (a directory of FastK/Histex/Tabex/Profex/
-Logex symlinks; default `bench/bin`), `FASTK_DIR` the FastK build.
+Logex/Fastmerge wrappers that run `mmkt compat`; default `bench/bin`), `FASTK_DIR` the FastK build.
 
 1. Build and freeze binaries: `cargo build --release && cargo build && bench/fuzz/snapshot.sh`
    (copies to `bench/fuzz/snap` and `bench/fuzz/dsnap`, so rebuilding does not disturb running jobs).

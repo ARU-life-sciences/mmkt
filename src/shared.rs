@@ -77,6 +77,7 @@ use std::sync::Mutex;
 use rayon::prelude::*;
 
 use crate::fastk::FastkTable;
+use crate::kmer::with_code;
 use crate::union::{chunk_bounds, merge_union};
 use crate::{Error, Result, Table};
 
@@ -346,7 +347,7 @@ fn shared_here(tables: &[Table], opts: &SharedOptions) -> Result<Shared> {
         }
     }
     let fx: Vec<&FastkTable> = tables.iter().map(|t| t.as_fastk()).collect();
-    let bounds = chunk_bounds(&fx);
+    let bounds = with_code!(k, C => chunk_bounds::<C>(&fx));
     let threads = rayon::current_num_threads();
     let accs: Vec<Mutex<Acc>> = (0..threads + 1).map(|_| Mutex::new(Acc::new(n))).collect();
     let (lo, hi) = (opts.min_count.max(1), if opts.max_count == 0 { u16::MAX } else { opts.max_count });
@@ -357,7 +358,7 @@ fn shared_here(tables: &[Table], opts: &SharedOptions) -> Result<Shared> {
         let t = rayon::current_thread_index().map_or(threads, |t| t.min(threads));
         let mut acc = accs[t].lock().unwrap();
         let mut keep = Vec::with_capacity(n);
-        merge_union(&fx, from, to, |_, counts, hit| {
+        let mut add = |counts: &[u16], hit: &[usize]| {
             if all {
                 acc.add(hit);
             } else {
@@ -365,7 +366,8 @@ fn shared_here(tables: &[Table], opts: &SharedOptions) -> Result<Shared> {
                 keep.extend(hit.iter().copied().filter(|&i| (lo..=hi).contains(&counts[i])));
                 acc.add(&keep);
             }
-        });
+        };
+        with_code!(k, C => merge_union::<C>(&fx, from, to, |_, counts, hit| add(counts, hit)));
     });
     let mut total = Acc::new(n);
     for a in accs {

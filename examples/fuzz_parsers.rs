@@ -91,7 +91,7 @@ fn make_bases(dir: &Path, r: &mut Rng) -> Bases {
     let gdir = dir.join("gdir");
     let _ = std::fs::remove_dir_all(&gdir);
     std::fs::create_dir_all(&gdir).unwrap();
-    for (j, &k) in [5usize, 9, 12, 16, 21, 31, 32].iter().enumerate() {
+    for (j, &k) in [5usize, 9, 12, 16, 21, 31, 32, 33, 39, 40, 64].iter().enumerate() {
         let mut seqs = Sequences::new();
         let shared = random_dna(r, 400);
         for _ in 0..r.range(3, 40) {
@@ -362,9 +362,9 @@ fn exercise_table(r: &mut Rng, prefix: &Path, dir: &Path) {
             let _ = t.entry(r.below(n + 2) as usize);
         }
     }
-    let mask = if k >= 32 { u64::MAX } else { (1u64 << (2 * k)) - 1 };
+    let mask = if k >= 64 { u128::MAX } else { (1u128 << (2 * k)) - 1 };
     for _ in 0..50 {
-        let x = r.next() & mask;
+        let x = (((r.next() as u128) << 64) | r.next() as u128) & mask;
         let _ = t.count_bits(x);
         let _ = t.lower_bound(Kmer::from_bits(x, k));
         let _ = t.get(Kmer::from_bits(x, k));

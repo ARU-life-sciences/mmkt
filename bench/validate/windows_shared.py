@@ -4,6 +4,7 @@ import math
 import sys
 
 d = sys.argv[1]
+k = int(sys.argv[2]) if len(sys.argv) > 2 else 21
 ok = True
 
 # shared
@@ -35,7 +36,7 @@ npos = None
 for l in open(f"{d}/fa/c1.fa"):
     pass
 L = sum(len(l.strip()) for l in open(f"{d}/fa/c1.fa") if not l.startswith(">"))
-npos = L - 21 + 1
+npos = L - k + 1
 
 
 def make_windows(minlen, window, step):  # ploidyspec's, without its min_tail filter

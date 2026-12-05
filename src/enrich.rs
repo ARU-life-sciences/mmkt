@@ -90,7 +90,7 @@ use rayon::prelude::*;
 use crate::fastk::FastkTable;
 use crate::union::{chunk_bounds, merge_union};
 use crate::hist::MAX_COUNT;
-use crate::kmer::{revcomp, DECODE};
+use crate::kmer::{push_bases, with_code, Code};
 use crate::{Error, Result, Table};
 
 /// Filters and constants of an enrichment run. The default keeps every
@@ -341,23 +341,30 @@ fn check_tables(tables: &[&Table]) -> Result<usize> {
     Ok(k)
 }
 
-fn push_kmer(buf: &mut Vec<u8>, x: u64, k: usize) {
-    for i in (0..k).rev() {
-        buf.push(DECODE[((x >> (2 * i)) & 3) as usize]);
-    }
+fn push_kmer(buf: &mut Vec<u8>, x: u128, k: usize) {
+    push_bases(buf, x, k);
 }
 
 /// Calls `f(kmer, counts, out, stats)` for every k-mer of the union of the
-/// tables, in order (counts per table, 0 where absent), in parallel over
-/// ranges of k-mers; writes what `f` appends to `out` in k-mer order.
-/// Errors if a table holds a k-mer that is not canonical.
+/// tables (its code as a `u128`), in order (counts per table, 0 where
+/// absent), in parallel over ranges of k-mers; writes what `f` appends to
+/// `out` in k-mer order. Errors if a table holds a k-mer that is not
+/// canonical.
 fn union_scan<F>(srcs: &[Source], k: usize, pool: &rayon::ThreadPool, out: &mut impl Write, f: F) -> Result<EnrichStats>
 where
-    F: Fn(u64, &[u16], &mut Vec<u8>, &mut EnrichStats) + Sync,
+    F: Fn(u128, &[u16], &mut Vec<u8>, &mut EnrichStats) + Sync,
+{
+    with_code!(k, C => union_scan_as::<C, F>(srcs, k, pool, out, f))
+}
+
+/// [`union_scan`], the tables decoded as `C` codes.
+fn union_scan_as<C: Code, F>(srcs: &[Source], k: usize, pool: &rayon::ThreadPool, out: &mut impl Write, f: F) -> Result<EnrichStats>
+where
+    F: Fn(u128, &[u16], &mut Vec<u8>, &mut EnrichStats) + Sync,
 {
     let fx: Vec<&FastkTable> = srcs.iter().map(|s| s.table.as_fastk()).collect();
     let n = fx.len();
-    let bounds = pool.install(|| chunk_bounds(&fx));
+    let bounds = pool.install(|| chunk_bounds::<C>(&fx));
 
     let mut stats = EnrichStats::default();
     let batch = 4 * pool.current_num_threads();
@@ -370,17 +377,17 @@ where
                 let mut buf = Vec::new();
                 let mut st = EnrichStats::default();
                 let mut bad = None;
-                merge_union(&fx, from, to, |x, c, _| {
+                merge_union::<C>(&fx, from, to, |x, c, _| {
                     st.union += 1;
-                    if revcomp(x, k) < x {
+                    if x.revcomp(k) < x {
                         bad.get_or_insert(x);
                     }
-                    f(x, c, &mut buf, &mut st);
+                    f(x.to_u128(), c, &mut buf, &mut st);
                 });
                 if let Some(x) = bad {
                     let i = (0..n).find(|&i| fx[i].get(x).is_some()).unwrap_or(0);
                     let mut s = Vec::new();
-                    push_kmer(&mut s, x, k);
+                    push_bases(&mut s, x, k);
                     return Err(Error::Invalid(format!(
                         "Table {} holds {}, which is not canonical: only canonical tables (as FastK writes) can be compared",
                         srcs[i].name,

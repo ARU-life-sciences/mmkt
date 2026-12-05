@@ -466,6 +466,10 @@ Details and run counts in notes/fuzz_report.md; repros in bench/fuzz/repro/fastk
 mmkt agrees with a naive model.
 - **FK-35 (wrong result)** `FastK -p` can drop the profile of a final empty read (129 profiles for
   130 records; depends on the block layout). 886 of ~105,000 Profex comparisons in the fuzzer.
+  More generally (notes/fastk_repros.md), every read after the last read with a k-mer that falls
+  in a later merge panel loses its profile. Reads shorter than k are common at large k, so it
+  shows most there: 148 of the 207 cases in the k 5-64 fuzz run (2026-12-05) were at k > 32
+  (2,000 of 2,001 reads shorter than k 63: 1,024 profiles).
 - **FK-36 (wrong result)** `FastK -p:TABLE` sometimes gives the last k-mer of a read count 0
   (`-k6 -p:ref` on `caactctat`: `63 5 13 0`, the last should be 10).
 - **FK-37 (wrong result)** Tabex address lookups near the end of a table return the wrong k-mer

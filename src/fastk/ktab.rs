@@ -14,9 +14,23 @@ use rayon::prelude::*;
 
 use super::{begin_output, ktab_paths, remove_stale_parts, split_name, u64s_le, write_atomic_parts};
 use crate::error::IoContext;
+use crate::kmer::{with_code, Code};
+use crate::radix::Word;
 use crate::{Error, Result};
 
 pub(crate) const PART_HEADER: usize = 12;
+
+/// Readable bytes a buffer of raw entries has past its last entry, so that
+/// a decoder loads any entry with one load of a whole code (16 bytes for
+/// k > 32).
+pub(crate) const TAIL: usize = 16;
+
+/// `x >> s`, or 0 when `s` is the whole width (an entry with no bytes of
+/// k-mer beside its index prefix).
+#[inline(always)]
+fn shr_or_zero<C: Code>(x: C, s: u32) -> C {
+    if s >= C::BITS { C::default() } else { x >> s }
+}
 
 /// Bytes in the 2-bit encoding of a k-mer.
 #[inline]
@@ -36,8 +50,9 @@ pub(crate) fn index_bytes(n: u64, k: usize) -> usize {
 }
 
 /// A FastK k-mer table on disk, memory-mapped, with k-mers as 2-bit codes
-/// ([`Kmer::bits`](crate::Kmer::bits)). See the [module docs](super) for
-/// the layout and an example.
+/// ([`Kmer::bits`](crate::Kmer::bits)) of a [`Code`] type that holds the
+/// table's k (`u64` for k <= 32, `u128` above; [`with_code!`]). See the
+/// [module docs](super) for the layout and an example.
 pub struct FastkTable {
     path: PathBuf,
     k: usize,
@@ -236,18 +251,18 @@ impl FastkTable {
     }
 
     #[inline]
-    fn suffix_at(&self, part: usize, local: u64) -> (u64, u16) {
+    fn suffix_at<C: Code>(&self, part: usize, local: u64) -> (C, u16) {
         let off = PART_HEADER + local as usize * self.ebyte;
         let e = &self.parts[part][off..off + self.ebyte];
-        let mut s = 0u64;
+        let mut s = C::default();
         for &b in &e[..self.hbyte] {
-            s = (s << 8) | b as u64;
+            s = (s << 8) | C::from_u64(b as u64);
         }
         (s, u16::from_le_bytes([e[self.hbyte], e[self.hbyte + 1]]))
     }
 
     /// Entry `i`'s suffix and count, in whatever part it is.
-    fn suffix_global(&self, i: u64) -> (u64, u16) {
+    fn suffix_global<C: Code>(&self, i: u64) -> (C, u16) {
         let part = self.starts.partition_point(|&s| s <= i) - 1;
         self.suffix_at(part, i - self.starts[part])
     }
@@ -256,14 +271,14 @@ impl FastkTable {
     /// suffix`, and its suffix and count if any. Usually all in one part,
     /// but Fastmerge `-#` cuts parts inside a prefix.
     #[inline]
-    fn search(&self, lo: u64, hi: u64, suffix: u64) -> (u64, Option<(u64, u16)>) {
+    fn search<C: Code>(&self, lo: u64, hi: u64, suffix: C) -> (u64, Option<(C, u16)>) {
         let part = self.starts.partition_point(|&s| s <= lo) - 1;
         let base = self.starts[part];
         let (mut a, mut b) = (lo, hi);
         if hi <= self.starts[part + 1] {
             while a < b {
                 let m = (a + b) / 2;
-                if self.suffix_at(part, m - base).0 < suffix {
+                if self.suffix_at::<C>(part, m - base).0 < suffix {
                     a = m + 1;
                 } else {
                     b = m;
@@ -273,7 +288,7 @@ impl FastkTable {
         } else {
             while a < b {
                 let m = (a + b) / 2;
-                if self.suffix_global(m).0 < suffix {
+                if self.suffix_global::<C>(m).0 < suffix {
                     a = m + 1;
                 } else {
                     b = m;
@@ -284,40 +299,40 @@ impl FastkTable {
     }
 
     #[inline]
-    fn assemble(&self, prefix: u64, suffix: u64) -> u64 {
-        ((prefix << (8 * self.hbyte)) | suffix) >> self.pad()
+    fn assemble<C: Code>(&self, prefix: u64, suffix: C) -> C {
+        ((C::from_u64(prefix) << (8 * self.hbyte as u32)) | suffix) >> self.pad()
     }
 
     /// The `i`th entry (0-based) as 2-bit k-mer bits and count.
-    pub fn entry(&self, i: u64) -> (u64, u16) {
+    pub(crate) fn entry<C: Code>(&self, i: u64) -> (C, u16) {
         assert!(i < self.len(), "entry {i} out of range");
         let part = self.starts.partition_point(|&s| s <= i) - 1;
         let prefix = self.index.get().partition_point(|&c| c <= i) as u64;
-        let (s, c) = self.suffix_at(part, i - self.starts[part]);
+        let (s, c) = self.suffix_at::<C>(part, i - self.starts[part]);
         (self.assemble(prefix, s), c)
     }
 
-    /// Index of the first entry `>= kmer` (bits of a canonical k-mer).
-    pub fn lower_bound(&self, kmer: u64) -> u64 {
+    /// A k-mer's index prefix and the bits of it below that, as its entry
+    /// holds them.
+    #[inline]
+    fn split<C: Code>(&self, kmer: C) -> (usize, C) {
         let left = kmer << self.pad();
-        let shift = 8 * self.hbyte;
-        let prefix = if shift >= 64 {
-            0
-        } else {
-            (left >> shift) as usize
-        };
-        let suffix = if shift == 0 {
-            0
-        } else {
-            left & (u64::MAX >> (64 - shift))
-        };
+        let shift = 8 * self.hbyte as u32;
+        let prefix = if shift >= C::BITS { 0 } else { (left >> shift).index() };
+        let suffix = if shift == 0 { C::default() } else { left & (!C::default() >> (C::BITS - shift)) };
+        (prefix, suffix)
+    }
+
+    /// Index of the first entry `>= kmer` (bits of a canonical k-mer).
+    pub(crate) fn lower_bound<C: Code>(&self, kmer: C) -> u64 {
+        let (prefix, suffix) = self.split(kmer);
         let lo = if prefix == 0 {
             0
         } else {
             self.index.get()[prefix - 1]
         };
         let hi = self.index.get()[prefix];
-        if lo == hi || suffix == 0 {
+        if lo == hi || suffix == C::default() {
             // (every entry of the prefix is >= a zero suffix: no search,
             // so no read of the parts)
             return lo;
@@ -331,7 +346,7 @@ impl FastkTable {
     }
 
     /// Appends entries `from..to` (k-mer codes, counts) to `ks` and `cs`.
-    pub(crate) fn decode_into(&self, from: u64, to: u64, ks: &mut Vec<u64>, cs: &mut Vec<u16>) {
+    pub(crate) fn decode_into<C: Code>(&self, from: u64, to: u64, ks: &mut Vec<C>, cs: &mut Vec<u16>) {
         let to = to.min(self.len());
         let mut i = from;
         let mut prefix = self.index.get().partition_point(|&c| c <= i);
@@ -339,8 +354,8 @@ impl FastkTable {
             let (part, a, b, end) = self.span(i, to);
             let map = &self.parts[part];
             // with the bytes after the range, if any, the decoder can load
-            // 8 bytes at a time up to the last entry
-            self.decode_entries(&map[a..map.len().min(b + 8)], (end - i) as usize, i, &mut prefix, ks, cs);
+            // a whole code at a time up to the last entry
+            self.decode_entries(&map[a..map.len().min(b + C::BYTES)], (end - i) as usize, i, &mut prefix, ks, cs);
             i = end;
         }
     }
@@ -359,14 +374,14 @@ impl FastkTable {
     /// Appends the `n` entries at the start of `bytes`, the first being
     /// entry `i`, to `ks` and `cs`. `*prefix` is entry `i`'s prefix or
     /// less, and is left at the last entry's. Entries are decoded in runs
-    /// of one prefix, each with one 8-byte load where `bytes` holds 8 bytes
-    /// from its start.
+    /// of one prefix, each with one load of a whole code where `bytes`
+    /// holds that many bytes from its start.
     #[inline]
-    fn decode_entries(&self, bytes: &[u8], n: usize, mut i: u64, prefix: &mut usize, ks: &mut Vec<u64>, cs: &mut Vec<u16>) {
+    fn decode_entries<C: Code>(&self, bytes: &[u8], n: usize, mut i: u64, prefix: &mut usize, ks: &mut Vec<C>, cs: &mut Vec<u16>) {
         let index = self.index.get();
         let (hb, eb, pad) = (self.hbyte, self.ebyte, self.pad());
-        let shift = 8 * hb as u32; // hb <= 7
-        let fast = if bytes.len() >= 8 { ((bytes.len() - 8) / eb + 1).min(n) } else { 0 };
+        let shift = 8 * hb as u32; // hb < C::BYTES
+        let fast = if bytes.len() >= C::BYTES { ((bytes.len() - C::BYTES) / eb + 1).min(n) } else { 0 };
         ks.reserve(n);
         cs.reserve(n);
         let mut e = 0;
@@ -375,19 +390,21 @@ impl FastkTable {
                 *prefix += 1;
             }
             let run = (e as u64 + (index[*prefix] - i)).min(n as u64) as usize;
-            let high = (*prefix as u64) << shift;
+            let high = C::from_u64(*prefix as u64) << shift;
             let f = run.min(fast).max(e);
             let mut o = e * eb;
             while o < f * eb {
-                let w = u64::from_be_bytes(bytes[o..o + 8].try_into().unwrap());
-                ks.push((high | w.checked_shr(64 - shift).unwrap_or(0)) >> pad);
+                // SAFETY: entry o / eb < fast, so C::BYTES bytes from o are
+                // in `bytes`
+                let w = unsafe { C::load_be(bytes.as_ptr().add(o)) };
+                ks.push((high | shr_or_zero(w, C::BITS - shift)) >> pad);
                 cs.push(u16::from_le_bytes([bytes[o + hb], bytes[o + hb + 1]]));
                 o += eb;
             }
             while o < run * eb {
-                let mut s = 0u64;
+                let mut s = C::default();
                 for &b in &bytes[o..o + hb] {
-                    s = (s << 8) | b as u64;
+                    s = (s << 8) | C::from_u64(b as u64);
                 }
                 ks.push((high | s) >> pad);
                 cs.push(u16::from_le_bytes([bytes[o + hb], bytes[o + hb + 1]]));
@@ -399,12 +416,13 @@ impl FastkTable {
     }
 
     /// Bits of a k-mer's code below its index prefix, if the suffix
-    /// stored per entry is 1 to 8 bytes: the k-mers whose codes agree above
-    /// these bits are entries [`prefix_entries`](Self::prefix_entries)`(code
-    /// >> bits)`, and [`search_raw`](Self::search_raw) finds one among them.
-    pub(crate) fn prefix_shift(&self) -> Option<u32> {
+    /// stored per entry is 1 byte to a whole `C`: the k-mers whose codes
+    /// agree above these bits are entries
+    /// [`prefix_entries`](Self::prefix_entries)`(code >> bits)`, and
+    /// [`search_raw`](Self::search_raw) finds one among them.
+    pub(crate) fn prefix_shift<C: Code>(&self) -> Option<u32> {
         let g = (2 * self.k).checked_sub(8 * self.ibyte)?;
-        (1..=8).contains(&self.hbyte).then_some(g as u32)
+        (1..=C::BYTES).contains(&self.hbyte).then_some(g as u32)
     }
 
     /// The entries of index prefix `p` ([`prefix_shift`](Self::prefix_shift)).
@@ -447,10 +465,10 @@ impl FastkTable {
     }
 
     /// The count of the k-mer with code `x` among `raw`, the bytes of the
-    /// entries of its index prefix (sorted), followed by at least 8 more
+    /// entries of its index prefix (sorted), followed by [`TAIL`] more
     /// readable bytes; 0 if absent. Needs [`prefix_shift`](Self::prefix_shift).
     #[inline]
-    pub(crate) fn search_raw(&self, raw: &[u8], x: u64) -> u16 {
+    pub(crate) fn search_raw<C: Code>(&self, raw: &[u8], x: C) -> u16 {
         self.search_raw_many(raw, [x])[0]
     }
 
@@ -459,18 +477,18 @@ impl FastkTable {
     /// run in lockstep and their loads overlap (a search is a chain of
     /// dependent loads).
     #[inline]
-    pub(crate) fn search_raw_many<const L: usize>(&self, raw: &[u8], xs: [u64; L]) -> [u16; L] {
+    pub(crate) fn search_raw_many<C: Code, const L: usize>(&self, raw: &[u8], xs: [C; L]) -> [u16; L] {
         let (hb, eb) = (self.hbyte, self.ebyte);
-        let n = (raw.len() - 8) / eb;
+        let n = (raw.len() - TAIL) / eb;
         if n == 0 {
             return [0; L];
         }
-        let rsh = 64 - 8 * hb as u32;
+        let rsh = C::BITS - 8 * hb as u32;
         let pad = self.pad();
-        let s = xs.map(|x| (x << pad) & (u64::MAX >> rsh));
-        // SAFETY: entry i < n starts at i * eb, and 8 bytes from there are
-        // inside `raw` (the 8 bytes past the entries).
-        let sfx = |i: usize| unsafe { u64::from_be_bytes(raw.as_ptr().add(i * eb).cast::<[u8; 8]>().read_unaligned()) >> rsh };
+        let s = xs.map(|x| (x << pad) & (!C::default() >> rsh));
+        // SAFETY: entry i < n starts at i * eb, and C::BYTES bytes from
+        // there are inside `raw` (the TAIL bytes past the entries).
+        let sfx = |i: usize| unsafe { C::load_be(raw.as_ptr().add(i * eb)) >> rsh };
         // branch-free lower bounds
         let (mut base, mut len) = ([0usize; L], n);
         while len > 1 {
@@ -490,14 +508,14 @@ impl FastkTable {
         out
     }
 
-    /// Decodes entries `from..from + n` from `raw` (their bytes, then at
-    /// least 8 more readable bytes), appending their k-mer codes and
+    /// Decodes entries `from..from + n` from `raw` (their bytes, then
+    /// [`TAIL`] more readable bytes), appending their k-mer codes and
     /// counts. Needs [`prefix_shift`](Self::prefix_shift).
-    pub(crate) fn decode_raw(&self, from: u64, raw: &[u8], ks: &mut Vec<u64>, cs: &mut Vec<u16>) {
+    pub(crate) fn decode_raw<C: Code>(&self, from: u64, raw: &[u8], ks: &mut Vec<C>, cs: &mut Vec<u16>) {
         let (hb, eb, pad) = (self.hbyte, self.ebyte, self.pad());
-        let n = (raw.len() - 8) / eb;
+        let n = (raw.len() - TAIL) / eb;
         let to = from + n as u64;
-        let rsh = 64 - 8 * hb as u32;
+        let rsh = C::BITS - 8 * hb as u32;
         let shift = 8 * hb as u32;
         ks.reserve(n);
         cs.reserve(n);
@@ -505,10 +523,10 @@ impl FastkTable {
         let mut p = self.index.get().partition_point(|&c| c <= from);
         while i < to {
             let end = self.index.get()[p].min(to);
-            let high = if shift >= 64 { 0 } else { (p as u64) << shift };
+            let high = if shift >= C::BITS { C::default() } else { C::from_u64(p as u64) << shift };
             for e in (i - from) as usize..(end - from) as usize {
                 // SAFETY: as in search_raw.
-                let s = unsafe { u64::from_be_bytes(raw.as_ptr().add(e * eb).cast::<[u8; 8]>().read_unaligned()) >> rsh };
+                let s = unsafe { C::load_be(raw.as_ptr().add(e * eb)) >> rsh };
                 ks.push((high | s) >> pad);
                 cs.push(u16::from_le_bytes([raw[e * eb + hb], raw[e * eb + hb + 1]]));
             }
@@ -543,19 +561,8 @@ impl FastkTable {
 
     /// Count of a k-mer given as its 2-bit code; 0 if it is not in the table.
     #[inline]
-    pub fn count_bits(&self, kmer: u64) -> u16 {
-        let left = kmer << self.pad();
-        let shift = 8 * self.hbyte;
-        let prefix = if shift >= 64 {
-            0
-        } else {
-            (left >> shift) as usize
-        };
-        let suffix = if shift == 0 {
-            0
-        } else {
-            left & (u64::MAX >> (64 - shift))
-        };
+    pub(crate) fn count_bits<C: Code>(&self, kmer: C) -> u16 {
+        let (prefix, suffix) = self.split(kmer);
         let lo = if prefix == 0 {
             0
         } else {
@@ -572,10 +579,10 @@ impl FastkTable {
     }
 
     /// Count of `kmer` (the 2-bit code of a canonical k-mer), if present.
-    pub fn get(&self, kmer: u64) -> Option<u16> {
+    pub(crate) fn get<C: Code>(&self, kmer: C) -> Option<u16> {
         let i = self.lower_bound(kmer);
         if i < self.len() {
-            let (x, c) = self.entry(i);
+            let (x, c) = self.entry::<C>(i);
             if x == kmer {
                 return Some(c);
             }
@@ -584,7 +591,7 @@ impl FastkTable {
     }
 
     /// Entries `from..to` in order, as `(bits, count)`.
-    pub fn range(&self, from: u64, to: u64) -> impl Iterator<Item = (u64, u16)> + '_ {
+    pub(crate) fn range<C: Code>(&self, from: u64, to: u64) -> impl Iterator<Item = (C, u16)> + '_ {
         let to = to.min(self.len());
         let from = from.min(to);
         let mut prefix = self.index.get().partition_point(|&c| c <= from) as u64;
@@ -599,7 +606,7 @@ impl FastkTable {
             while self.starts[part + 1] <= i {
                 part += 1;
             }
-            let (s, c) = self.suffix_at(part, i - self.starts[part]);
+            let (s, c) = self.suffix_at::<C>(part, i - self.starts[part]);
             (self.assemble(prefix, s), c)
         })
     }
@@ -668,9 +675,9 @@ impl<'a> EntryReader<'a> {
 /// table pages in the process (so its resident memory does not grow with
 /// the tables) and needs no `madvise` to drop them, whose TLB shootdowns
 /// stall every thread of the process.
-pub(crate) struct Stream<'a> {
+pub(crate) struct Stream<'a, C> {
     tab: &'a FastkTable,
-    ks: Vec<u64>,
+    ks: Vec<C>,
     cs: Vec<u16>,
     pos: usize,
     /// Index of the head entry.
@@ -679,7 +686,8 @@ pub(crate) struct Stream<'a> {
     block: u64,
     /// Prefix of the next entry to decode, or less.
     prefix: usize,
-    /// Read buffer: a block's bytes and 8 more (empty: read the mappings).
+    /// Read buffer: a block's bytes and [`TAIL`] more (empty: read the
+    /// mappings).
     buf: Vec<u8>,
     /// With [`Stream::own_files`], the stream's own descriptors of the
     /// parts, opened when first read (else empty: the table's are read)
@@ -700,16 +708,16 @@ fn read_at(file: &File, buf: &mut [u8], offset: u64) -> bool {
     file.read_exact_at(buf, offset).is_ok()
 }
 
-impl<'a> Stream<'a> {
+impl<'a, C: Code> Stream<'a, C> {
     const BLOCK: u64 = 1 << 14;
 
-    pub fn new(tab: &'a FastkTable, from: u64, to: u64) -> Stream<'a> {
+    pub fn new(tab: &'a FastkTable, from: u64, to: u64) -> Stream<'a, C> {
         Stream::with_block(tab, from, to, Self::BLOCK)
     }
 
     /// As `new`, decoding `block` entries at a time (smaller blocks for
     /// merges of many tables keep the buffers in cache).
-    pub fn with_block(tab: &'a FastkTable, from: u64, to: u64, block: u64) -> Stream<'a> {
+    pub fn with_block(tab: &'a FastkTable, from: u64, to: u64, block: u64) -> Stream<'a, C> {
         let mut c = Stream {
             tab,
             ks: Vec::new(),
@@ -730,7 +738,7 @@ impl<'a> Stream<'a> {
     /// threads do: a file system keeps one readahead state per open file,
     /// which streams reading other places of the same part would upset.
     /// For long-lived streams (each part is opened once, when first read).
-    pub fn own_files(mut self) -> Stream<'a> {
+    pub fn own_files(mut self) -> Stream<'a, C> {
         self.own = (0..self.tab.files.len()).map(|_| None).collect();
         self
     }
@@ -743,7 +751,7 @@ impl<'a> Stream<'a> {
         self.end = to;
         self.prefix = t.index.get().partition_point(|&c| c <= self.idx);
         // a read is at most a block, or the whole range if less
-        let need = self.block.min(to - self.idx) as usize * t.ebyte + 8;
+        let need = self.block.min(to - self.idx) as usize * t.ebyte + TAIL;
         if self.idx < to && !stream_mapped() && self.buf.len() < need {
             self.buf = vec![0u8; need];
         }
@@ -770,12 +778,12 @@ impl<'a> Stream<'a> {
                 None => &t.files[part],
             };
             if !self.buf.is_empty() && read_at(file, &mut self.buf[..b - a], a as u64) {
-                // the 8 bytes after the block's may be stale: the decoder
-                // only shifts them out
-                t.decode_entries(&self.buf[..b - a + 8], n, i, &mut self.prefix, &mut self.ks, &mut self.cs);
+                // the TAIL bytes after the block's may be stale: the
+                // decoder only shifts them out
+                t.decode_entries(&self.buf[..b - a + TAIL], n, i, &mut self.prefix, &mut self.ks, &mut self.cs);
             } else {
                 let map = &t.parts[part];
-                t.decode_entries(&map[a..map.len().min(b + 8)], n, i, &mut self.prefix, &mut self.ks, &mut self.cs);
+                t.decode_entries(&map[a..map.len().min(b + TAIL)], n, i, &mut self.prefix, &mut self.ks, &mut self.cs);
                 t.release(i, end);
             }
             i = end;
@@ -790,7 +798,7 @@ impl<'a> Stream<'a> {
 
     /// The head entry (k-mer code, count); only while `live`.
     #[inline]
-    pub fn head(&self) -> (u64, u16) {
+    pub fn head(&self) -> (C, u16) {
         (self.ks[self.pos], self.cs[self.pos])
     }
 
@@ -827,35 +835,38 @@ pub(crate) fn split_first_bytes(bins: &[u64; 256], parts: usize) -> Vec<(usize, 
 }
 
 /// A run of a sorted table: k-mers `base | keys[i]` with counts `counts[i]`.
-pub(crate) struct Piece<'a> {
-    pub base: u64,
+pub(crate) struct Piece<'a, C> {
+    pub base: C,
     pub keys: Keys<'a>,
     pub counts: &'a [u16],
 }
 
-/// A piece's k-mers (or their bits below `base`), in either word size.
+/// A piece's k-mers (or their bits below `base`), in any word size.
 #[derive(Clone, Copy)]
 pub(crate) enum Keys<'a> {
     U32(&'a [u32]),
     U64(&'a [u64]),
+    U128(&'a [u128]),
 }
 
-impl<'a> Piece<'a> {
+impl<'a, C: Code> Piece<'a, C> {
     fn len(&self) -> usize {
         self.counts.len()
     }
     #[inline]
-    fn kmer(&self, i: usize) -> u64 {
+    fn kmer(&self, i: usize) -> C {
         self.base
             | match self.keys {
-                Keys::U32(ks) => ks[i] as u64,
-                Keys::U64(ks) => ks[i],
+                Keys::U32(ks) => C::of_word(ks[i]),
+                Keys::U64(ks) => C::of_word(ks[i]),
+                Keys::U128(ks) => C::of_word(ks[i]),
             }
     }
-    fn slice(&self, a: usize, b: usize) -> Piece<'a> {
+    fn slice(&self, a: usize, b: usize) -> Piece<'a, C> {
         let keys = match self.keys {
             Keys::U32(ks) => Keys::U32(&ks[a..b]),
             Keys::U64(ks) => Keys::U64(&ks[a..b]),
+            Keys::U128(ks) => Keys::U128(&ks[a..b]),
         };
         Piece {
             base: self.base,
@@ -864,7 +875,7 @@ impl<'a> Piece<'a> {
         }
     }
     /// First index whose k-mer is `>= x`.
-    fn lower_bound(&self, x: u64) -> usize {
+    fn lower_bound(&self, x: C) -> usize {
         let (mut lo, mut hi) = (0, self.len());
         while lo < hi {
             let m = (lo + hi) / 2;
@@ -877,29 +888,21 @@ impl<'a> Piece<'a> {
 /// Appends the FastK part entries of the k-mers of `p` with count >= `keep`:
 /// the low `hbyte` bytes of the k-mer (left-aligned in `kbyte` bytes by
 /// `pad` bits) big-endian, then the count little-endian.
-fn encode_piece(p: &Piece, keep: u16, pad: u32, hbyte: usize, out: &mut Vec<u8>) {
-    fn go<W: crate::radix::Word>(
-        ks: &[W],
-        cs: &[u16],
-        base: u64,
-        keep: u16,
-        pad: u32,
-        hbyte: usize,
-        out: &mut Vec<u8>,
-    ) {
+fn encode_piece<C: Code>(p: &Piece<C>, keep: u16, pad: u32, hbyte: usize, out: &mut Vec<u8>) {
+    fn go<C: Code, W: Word>(ks: &[W], cs: &[u16], base: C, keep: u16, pad: u32, hbyte: usize, out: &mut Vec<u8>) {
         let eb = hbyte + 2;
         out.clear();
-        out.reserve(ks.len() * eb + 8);
-        let sh = 64 - 8 * hbyte as u32;
+        out.reserve(ks.len() * eb + C::BYTES);
+        let sh = C::BITS - 8 * hbyte as u32;
         // SAFETY: at most ks.len() entries of eb bytes are written, each by
-        // an 8-byte store that may run up to 8 bytes past it: within the
-        // reserved ks.len() * eb + 8.
+        // a store of a whole code that may run up to C::BYTES bytes past
+        // it: within the reserved ks.len() * eb + C::BYTES.
         unsafe {
             let p0 = out.as_mut_ptr();
             let mut p = p0;
-            for (w, &c) in ks.iter().zip(cs) {
-                let v = ((base | w.to_u64()) << pad) << sh;
-                (p as *mut [u8; 8]).write_unaligned(v.to_be_bytes());
+            for (&w, &c) in ks.iter().zip(cs) {
+                let v = ((base | C::of_word(w)) << pad) << sh;
+                v.store_be(p);
                 (p.add(hbyte) as *mut [u8; 2]).write_unaligned(c.to_le_bytes());
                 p = p.add(if c >= keep { eb } else { 0 });
             }
@@ -909,6 +912,7 @@ fn encode_piece(p: &Piece, keep: u16, pad: u32, hbyte: usize, out: &mut Vec<u8>)
     match p.keys {
         Keys::U32(ks) => go(ks, p.counts, p.base, keep, pad, hbyte, out),
         Keys::U64(ks) => go(ks, p.counts, p.base, keep, pad, hbyte, out),
+        Keys::U128(ks) => go(ks, p.counts, p.base, keep, pad, hbyte, out),
     }
 }
 
@@ -917,10 +921,10 @@ fn encode_piece(p: &Piece, keep: u16, pad: u32, hbyte: usize, out: &mut Vec<u8>)
 /// sorted pieces. Only k-mers with count `>= min_count` are written;
 /// `min_count` is recorded in the stub. Encodes and writes in parallel on
 /// the current rayon pool; the stub is written last.
-pub(crate) fn write_ktab(
+pub(crate) fn write_ktab<C: Code>(
     prefix: &Path,
     k: usize,
-    pieces: &[Piece],
+    pieces: &[Piece<C>],
     min_count: u16,
     parts: usize,
 ) -> Result<()> {
@@ -928,29 +932,29 @@ pub(crate) fn write_ktab(
     let parts = parts.max(1);
     let mut ph = crate::scatter::Phases::new();
     let kbyte = kmer_bytes(k);
-    let fb_shift = 2 * k - 8;
+    let fb_shift = 2 * k as u32 - 8;
     let keep = min_count;
 
     // Sub-pieces of at most PIECE entries, each within one first byte (so
     // within one part); then work units of consecutive sub-pieces of one
     // first byte, of about PIECE entries (one write each).
     const PIECE: usize = 1 << 18;
-    let mut subs: Vec<Piece> = Vec::new();
+    let mut subs: Vec<Piece<C>> = Vec::new();
     for p in pieces {
         let mut a = 0;
         while a < p.len() {
-            let fb = p.kmer(a) >> fb_shift;
+            let fb = (p.kmer(a) >> fb_shift).index();
             let next = if fb >= 255 {
                 p.len()
             } else {
-                p.lower_bound((fb + 1) << fb_shift)
+                p.lower_bound(C::from_u64(fb as u64 + 1) << fb_shift)
             };
             let b = next.min(a + PIECE);
             subs.push(p.slice(a, b));
             a = b;
         }
     }
-    let fbyte = |u: &Piece| (u.kmer(0) >> fb_shift) as usize;
+    let fbyte = |u: &Piece<C>| (u.kmer(0) >> fb_shift).index();
     let mut units: Vec<std::ops::Range<usize>> = Vec::new();
     let (mut u0, mut size) = (0usize, 0usize);
     for i in 0..subs.len() {
@@ -977,7 +981,7 @@ pub(crate) fn write_ktab(
     let hbyte = kbyte - ibyte;
     let ebyte = hbyte + 2;
     let pad = (8 * kbyte - 2 * k) as u32;
-    let ix_shift = 2 * k - 8 * ibyte;
+    let ix_shift = 2 * k as u32 - 8 * ibyte as u32;
 
     // Prefix index: index[x] = kept entries whose top 8 * ibyte bits are
     // <= x. Each sub-piece sets the running total at the prefixes it holds
@@ -1008,7 +1012,7 @@ pub(crate) fn write_ktab(
             let (mut c, mut cur, mut first) = (b, usize::MAX, true);
             for i in 0..u.len() {
                 if u.counts[i] >= keep {
-                    let x = (u.kmer(i) >> ix_shift) as usize;
+                    let x = (u.kmer(i) >> ix_shift).index();
                     if x != cur {
                         if cur != usize::MAX {
                             set(cur, c, first);
@@ -1177,8 +1181,8 @@ impl Encoder {
     /// Appends the entry of k-mer `x` with count `c` to `out` if `c` is
     /// kept, counting it in `runs` (prefix, kept, all), in order.
     #[inline]
-    pub(crate) fn put(&self, x: u64, c: u16, out: &mut Vec<u8>, runs: &mut Vec<Run>) {
-        let p = (x >> (2 * self.k - self.fbits)) as u32;
+    pub(crate) fn put<C: Code>(&self, x: C, c: u16, out: &mut Vec<u8>, runs: &mut Vec<Run>) {
+        let p = (x >> (2 * self.k - self.fbits)).index() as u32;
         let kept = (c >= self.keep) as u64;
         match runs.last_mut() {
             Some((q, n, a)) if *q == p => {
@@ -1188,8 +1192,11 @@ impl Encoder {
             _ => runs.push((p, kept, 1)),
         }
         if kept == 1 {
-            let v = (x << self.pad) << (64 - 8 * self.hbyte as u32);
-            out.extend_from_slice(&v.to_be_bytes()[..self.hbyte]);
+            let v = (x << self.pad) << (C::BITS - 8 * self.hbyte as u32);
+            let mut b = [0u8; 16];
+            // SAFETY: b holds 16 bytes, at least C::BYTES
+            unsafe { v.store_be(b.as_mut_ptr()) };
+            out.extend_from_slice(&b[..self.hbyte]);
             out.extend_from_slice(&c.to_le_bytes());
         }
     }
@@ -1199,7 +1206,7 @@ impl Encoder {
     /// Appends the entries of the sorted k-mers `ks` (counts `cs`) that are
     /// kept to `out`, counting them in `runs`, as [`Encoder::put`] does one
     /// at a time.
-    pub(crate) fn encode(&self, ks: &[u64], cs: &[u16], out: &mut Vec<u8>, runs: &mut Vec<Run>) {
+    pub(crate) fn encode<C: Code>(&self, ks: &[C], cs: &[u16], out: &mut Vec<u8>, runs: &mut Vec<Run>) {
         let sh = 2 * self.k - self.fbits;
         let (mut i, mut kept) = (0usize, 0usize);
         while i < ks.len() {
@@ -1209,23 +1216,23 @@ impl Encoder {
                 n += (cs[j] >= self.keep) as u64;
                 j += 1;
             }
-            runs.push((p as u32, n, (j - i) as u64));
+            runs.push((p.index() as u32, n, (j - i) as u64));
             kept += n as usize;
             i = j;
         }
         let eb = self.hbyte + 2;
-        out.reserve(kept * eb + 16);
-        let sh = 64 - 8 * self.hbyte as u32;
+        out.reserve(kept * eb + 2 * C::BYTES);
+        let sh = C::BITS - 8 * self.hbyte as u32;
         // SAFETY: each entry is written at the end of the entries kept so
-        // far, at most kept * eb bytes past the old length, by an 8-byte
-        // store and a 2-byte one at most 7 bytes on: within 16 bytes of
-        // there, inside the reserve.
+        // far, at most kept * eb bytes past the old length, by a store of a
+        // whole code and a 2-byte one less than C::BYTES bytes on: within
+        // 2 * C::BYTES bytes of there, inside the reserve.
         unsafe {
             let p0 = out.as_mut_ptr().add(out.len());
             let mut p = p0;
             for (&x, &c) in ks.iter().zip(cs) {
                 let v = (x << self.pad) << sh;
-                (p as *mut [u8; 8]).write_unaligned(v.to_be_bytes());
+                v.store_be(p);
                 (p.add(self.hbyte) as *mut [u8; 2]).write_unaligned(c.to_le_bytes());
                 p = p.add(if c >= self.keep { eb } else { 0 });
             }
@@ -1355,6 +1362,11 @@ impl KtabStream {
     /// Rewrites the entries for an index of `ibyte` bytes: each k-mer is
     /// its prefix (from the prefix counts, in order) and its entry's bits.
     fn reencode(&mut self, ibyte: usize) -> Result<()> {
+        with_code!(self.k, C => self.reencode_as::<C>(ibyte))
+    }
+
+    /// [`KtabStream::reencode`] with k-mers as `C`s.
+    fn reencode_as<C: Code>(&mut self, ibyte: usize) -> Result<()> {
         use std::os::unix::fs::FileExt;
         let (old, new) = (self.enc, Encoder::new(self.k, self.enc.keep, ibyte));
         let (oeb, kbits) = (old.entry_bytes(), 8 * kmer_bytes(self.k) as u32);
@@ -1376,10 +1388,11 @@ impl KtabStream {
                     p += 1;
                 }
                 left -= 1;
-                let mut s = [0u8; 8];
-                s[8 - old.hbyte..].copy_from_slice(&e[..old.hbyte]);
-                let low_bits = u64::from_be_bytes(s) & ((1u64 << low) - 1);
-                let x = ((((p - 1) as u64) << low) | low_bits) >> old.pad;
+                let mut s = [0u8; 16];
+                s[C::BYTES - old.hbyte..C::BYTES].copy_from_slice(&e[..old.hbyte]);
+                // SAFETY: s holds 16 bytes, at least C::BYTES
+                let low_bits = unsafe { C::load_be(s.as_ptr()) } & !(!C::default() << low);
+                let x = ((C::from_u64((p - 1) as u64) << low) | low_bits) >> old.pad;
                 new.put(x, u16::from_le_bytes([e[old.hbyte], e[old.hbyte + 1]]), &mut bytes, &mut runs);
             }
             runs.clear();
@@ -1401,6 +1414,10 @@ impl KtabStream {
 /// by every k-mer of `src`, as FastK's are). `kept`: how many entries are
 /// kept, if known (it sets the entry size; a wrong guess costs a rewrite).
 pub(crate) fn write_kept(src: &FastkTable, prefix: &Path, min_count: u16, parts: usize, kept: u64) -> Result<u64> {
+    with_code!(src.k(), C => write_kept_as::<C>(src, prefix, min_count, parts, kept))
+}
+
+fn write_kept_as<C: Code>(src: &FastkTable, prefix: &Path, min_count: u16, parts: usize, kept: u64) -> Result<u64> {
     let mut out = KtabStream::create(prefix, src.k(), min_count, parts, kept)?;
     let enc = out.encoder();
     const BLOCK: u64 = 1 << 20;
@@ -1411,7 +1428,7 @@ pub(crate) fn write_kept(src: &FastkTable, prefix: &Path, min_count: u16, parts:
             .par_iter()
             .map(|&b| {
                 let (from, to) = (b * BLOCK, ((b + 1) * BLOCK).min(src.len()));
-                let mut s = Stream::new(src, from, to);
+                let mut s = Stream::<C>::new(src, from, to);
                 let (mut ks, mut cs) = (Vec::with_capacity((to - from) as usize), Vec::with_capacity((to - from) as usize));
                 while s.live() {
                     let (x, c) = s.head();
@@ -1496,62 +1513,214 @@ fn copy_at(src: &File, sp: &Path, from: u64, len: u64, dst: &File, dp: &Path, to
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kmer::DECODE;
 
     fn read_all(prefix: &Path, parts: usize) -> Vec<Vec<u8>> {
         let (stub, hidden) = ktab_paths(prefix, parts);
         std::iter::once(stub).chain(hidden).map(|p| std::fs::read(p).unwrap()).collect()
     }
 
-    #[test]
-    fn streams_tables_as_written_whole() {
-        // a table streamed in chunks, its index width guessed right or
-        // wrong either way, is the table write_ktab writes, byte for byte
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("target/tmp/ktab-stream-{}", std::process::id()));
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("target/tmp/{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let mut seed = 7u64;
-        let mut next = || {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            seed >> 11
-        };
-        for (k, n) in [(5usize, 400usize), (9, 1000), (13, 300_000), (16, 0), (16, 1), (21, 5000), (31, 300_000), (32, 2000)] {
-            let mask = if k == 32 { u64::MAX } else { (1u64 << (2 * k)) - 1 };
-            let mut ks: Vec<u64> = (0..n).map(|_| next() & mask).collect();
-            ks.sort_unstable();
-            ks.dedup();
-            let cs: Vec<u16> = ks.iter().map(|_| (next() % 6) as u16 + if next() % 1000 == 0 { 32760 } else { 1 }).collect();
-            for (keep, parts) in [(1u16, 1usize), (2, 3), (1, 7)] {
-                let whole = dir.join("whole");
-                let piece = Piece { base: 0, keys: Keys::U64(&ks), counts: &cs };
-                write_ktab(&whole, k, &[piece], keep, parts).unwrap();
-                let want = read_all(&whole, parts);
-                for guess in [0u64, ks.len() as u64, u64::MAX] {
-                    let tag = format!("k={k} n={} -t{keep} parts={parts} guess={guess}", ks.len());
-                    let streamed = dir.join("streamed");
-                    let mut s = KtabStream::create(&streamed, k, keep, parts, guess).unwrap();
-                    let e = s.encoder();
-                    let mut chunks = Vec::new();
-                    for (i, (kc, cc)) in ks.chunks(977).zip(cs.chunks(977)).enumerate() {
-                        let (mut bytes, mut runs) = (Vec::new(), Vec::new());
-                        if i % 2 == 0 {
-                            e.encode(kc, cc, &mut bytes, &mut runs);
-                        } else {
-                            for (&x, &c) in kc.iter().zip(cc) {
-                                e.put(x, c, &mut bytes, &mut runs);
-                            }
-                        }
-                        chunks.push((bytes, runs));
-                        if chunks.len() == 5 {
-                            s.append(&chunks).unwrap();
-                            chunks.clear();
+        dir
+    }
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 >> 11
+        }
+        /// A random code of `k` bases, as a `C`.
+        fn code<C: Code>(&mut self, k: usize) -> C {
+            let x = ((self.next() as u128) << 84) ^ ((self.next() as u128) << 40) ^ self.next() as u128;
+            C::from_u128(x) & C::mask(k)
+        }
+    }
+
+    /// Sorted distinct codes of length k and their counts (some clipped);
+    /// every third shares all but its last 4 bases with the one before
+    /// (long runs of one index prefix).
+    fn table<C: Code>(k: usize, n: usize, r: &mut Lcg) -> (Vec<C>, Vec<u16>) {
+        let mut ks: Vec<C> = (0..n).map(|_| r.code(k)).collect();
+        for i in (1..ks.len()).step_by(3) {
+            ks[i] = (ks[i - 1] & !C::from_u64(0xFF)) | (r.code::<C>(k) & C::from_u64(0xFF));
+        }
+        ks.sort_unstable();
+        ks.dedup();
+        let cs: Vec<u16> = ks.iter().map(|_| (r.next() % 6) as u16 + if r.next() % 1000 == 0 { 32760 } else { 1 }).collect();
+        (ks, cs)
+    }
+
+    fn wide<C: Code>(ks: &[C]) -> Vec<u128> {
+        ks.iter().map(|x| x.to_u128()).collect()
+    }
+
+    /// A table streamed in chunks, its index width guessed right or wrong
+    /// either way, is the table write_ktab writes, byte for byte, from
+    /// words of any width below bucket bases; and so is one cut down by
+    /// write_kept.
+    fn check_stream<C: Code>(dir: &Path, k: usize, n: usize, r: &mut Lcg) {
+        let (ks, cs) = table::<C>(k, n, r);
+        let all = wide(&ks);
+        // as the counter holds them: buckets of the top 6 bits, k-mers as
+        // their bits below
+        let sh = 2 * k as u32 - 6;
+        let lows: Vec<u128> = all.iter().map(|&x| x & !(u128::MAX << sh)).collect();
+        let mut pieces = Vec::new();
+        let mut a = 0;
+        while a < ks.len() {
+            let top = ks[a] >> sh;
+            let b = a + ks[a..].iter().take_while(|&&x| x >> sh == top).count();
+            pieces.push(Piece { base: top << sh, keys: Keys::U128(&lows[a..b]), counts: &cs[a..b] });
+            a = b;
+        }
+        let whole = dir.join("whole");
+        for (keep, parts) in [(1u16, 1usize), (2, 3), (1, 7)] {
+            write_ktab(&whole, k, &pieces, keep, parts).unwrap();
+            let want = read_all(&whole, parts);
+            if k <= 32 {
+                let narrow: Vec<u64> = all.iter().map(|&x| x as u64).collect();
+                write_ktab(&whole, k, &[Piece { base: 0u64, keys: Keys::U64(&narrow), counts: &cs }], keep, parts).unwrap();
+                assert!(read_all(&whole, parts) == want, "k={k} u64 words");
+            }
+            for guess in [0u64, ks.len() as u64, u64::MAX] {
+                let tag = format!("k={k} n={} -t{keep} parts={parts} guess={guess}", ks.len());
+                let streamed = dir.join("streamed");
+                let mut s = KtabStream::create(&streamed, k, keep, parts, guess).unwrap();
+                let e = s.encoder();
+                let mut chunks = Vec::new();
+                for (i, (kc, cc)) in ks.chunks(977).zip(cs.chunks(977)).enumerate() {
+                    let (mut bytes, mut runs) = (Vec::new(), Vec::new());
+                    if i % 2 == 0 {
+                        e.encode(kc, cc, &mut bytes, &mut runs);
+                    } else {
+                        for (&x, &c) in kc.iter().zip(cc) {
+                            e.put(x, c, &mut bytes, &mut runs);
                         }
                     }
-                    s.append(&chunks).unwrap();
-                    let kept = s.finish().unwrap();
-                    assert_eq!(kept as usize, cs.iter().filter(|&&c| c >= keep).count(), "{tag}");
-                    assert!(read_all(&streamed, parts) == want, "{tag}");
+                    chunks.push((bytes, runs));
+                    if chunks.len() == 5 {
+                        s.append(&chunks).unwrap();
+                        chunks.clear();
+                    }
                 }
+                s.append(&chunks).unwrap();
+                let kept = s.finish().unwrap();
+                assert_eq!(kept as usize, cs.iter().filter(|&&c| c >= keep).count(), "{tag}");
+                assert!(read_all(&streamed, parts) == want, "{tag}");
+            }
+            // the table of every k-mer cut to -t, as a count with -p does
+            let every = dir.join("every");
+            write_ktab(&every, k, &pieces, 1, 1).unwrap();
+            let cut = dir.join("cut");
+            write_kept(&FastkTable::open(&every).unwrap(), &cut, keep, parts, 0).unwrap();
+            assert!(read_all(&cut, parts) == want, "k={k} write_kept -t{keep} parts={parts}");
+        }
+    }
+
+    #[test]
+    fn streams_tables_as_written_whole() {
+        let dir = test_dir("ktab-stream");
+        let mut r = Lcg(7);
+        for (k, n) in [(5usize, 400usize), (9, 1000), (13, 300_000), (16, 0), (16, 1), (21, 5000), (31, 300_000), (32, 2000)] {
+            check_stream::<u64>(&dir, k, n, &mut r);
+        }
+        for (k, n) in [(33usize, 3000usize), (39, 300_000), (40, 1), (40, 5000), (48, 0), (63, 2000), (64, 300_000)] {
+            check_stream::<u128>(&dir, k, n, &mut r);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// FastK's bytes for a k-mer: its bases 4 a byte, first in the highest
+    /// bits, padded with a (0) bits, as libfastk's compress_norm.
+    fn fastk_bytes(kmer: &str) -> Vec<u8> {
+        let code = |b: u8| DECODE.iter().position(|&d| d == b).unwrap() as u8;
+        let s = kmer.as_bytes();
+        (0..s.len().div_ceil(4)).map(|i| (0..4).fold(0u8, |a, j| (a << 2) | s.get(4 * i + j).map_or(0, |&b| code(b)))).collect()
+    }
+
+    /// The table layout against a naive encoding, and every way of reading
+    /// it back.
+    fn check_layout<C: Code>(dir: &Path, k: usize, n: usize, r: &mut Lcg) {
+        let (ks, cs) = table::<C>(k, n, r);
+        let prefix = dir.join("layout");
+        let all = wide(&ks);
+        write_ktab(&prefix, k, &[Piece { base: C::default(), keys: Keys::U128(&all), counts: &cs }], 1, 1).unwrap();
+        let t = FastkTable::open(&prefix).unwrap();
+        let tag = format!("k={k} n={}", ks.len());
+        let (ib, kb) = (t.index_bytes(), kmer_bytes(k));
+        assert_eq!(ib, index_bytes(ks.len() as u64, k), "{tag}");
+        assert_eq!(t.entry_bytes(), kb - ib + 2, "{tag}");
+        let part = &read_all(&prefix, 1)[1];
+        assert_eq!(i32::from_le_bytes(part[0..4].try_into().unwrap()), k as i32);
+        for (i, (&x, &c)) in ks.iter().zip(&cs).enumerate() {
+            let s = crate::Kmer::of_code(x, k).to_string();
+            let e = &part[PART_HEADER + i * t.entry_bytes()..][..t.entry_bytes()];
+            let b = fastk_bytes(&s);
+            assert_eq!(&e[..kb - ib], &b[ib..], "{tag} entry {i} {s}");
+            assert_eq!(u16::from_le_bytes([e[kb - ib], e[kb - ib + 1]]), c, "{tag}");
+            assert_eq!(t.prefix_at(i as u64), b[..ib].iter().fold(0usize, |a, &v| (a << 8) | v as usize), "{tag}");
+        }
+        for (i, (&x, &c)) in ks.iter().zip(&cs).enumerate().step_by(7) {
+            assert_eq!(t.entry::<C>(i as u64), (x, c), "{tag}");
+            assert_eq!(t.lower_bound(x), i as u64, "{tag}");
+            assert_eq!(t.get(x), Some(c), "{tag}");
+            assert_eq!(t.count_bits(x), c, "{tag}");
+            let y = x ^ C::from_u64(1);
+            assert_eq!(t.count_bits(y), ks.binary_search(&y).map_or(0, |j| cs[j]), "{tag}");
+        }
+        let listed: Vec<(C, u16)> = t.range(0, t.len()).collect();
+        assert_eq!(listed, ks.iter().copied().zip(cs.iter().copied()).collect::<Vec<_>>(), "{tag}");
+        let (mut dk, mut dc) = (Vec::new(), Vec::new());
+        t.decode_into::<C>(0, t.len(), &mut dk, &mut dc);
+        assert_eq!((&dk, &dc), (&ks, &cs), "{tag}");
+        let mut s = Stream::<C>::with_block(&t, 0, t.len(), 100);
+        let mut streamed = Vec::new();
+        while s.live() {
+            streamed.push(s.head());
+            s.advance();
+        }
+        assert_eq!(streamed, listed, "{tag}");
+        // raw entries, as the profile engine reads them
+        if let Some(g) = t.prefix_shift::<C>().filter(|_| !ks.is_empty()) {
+            let eb = t.entry_bytes();
+            let mut raw = part[PART_HEADER..].to_vec();
+            raw.extend_from_slice(&[0xAA; TAIL]);
+            let (mut rk, mut rc) = (Vec::new(), Vec::new());
+            t.decode_raw::<C>(0, &raw, &mut rk, &mut rc);
+            assert_eq!((&rk, &rc), (&ks, &cs), "{tag} decode_raw");
+            for (&x, &c) in ks.iter().zip(&cs).step_by(5) {
+                let (a, b) = t.prefix_entries((x >> g).index());
+                let raw = &raw[a as usize * eb..b as usize * eb + TAIL];
+                assert_eq!(t.search_raw(raw, x), c, "{tag} search_raw");
+                // (an entry holds a byte or more of k-mer, so g >= 2: y
+                // has x's prefix)
+                let y = x ^ C::from_u64(2);
+                let want = ks.binary_search(&y).map_or(0, |j| cs[j]);
+                assert_eq!(t.search_raw_many(raw, [x, y, x]), [c, want, c], "{tag} search_raw_many");
             }
         }
+    }
+
+    #[test]
+    fn layout_at_code_boundaries() {
+        let dir = test_dir("ktab-layout");
+        let mut r = Lcg(11);
+        for k in [5usize, 12, 31, 32] {
+            for n in [1usize, 300, 0x5_0000] {
+                check_layout::<u64>(&dir, k, n, &mut r);
+            }
+        }
+        for k in [33usize, 34, 39, 40, 41, 48, 63, 64] {
+            for n in [1usize, 300, 0x5_0000] {
+                check_layout::<u128>(&dir, k, n, &mut r);
+            }
+        }
+        // 3 index bytes take more than 0x4000000 entries, too many for a
+        // unit test: the width is FastK's choice at every k
+        assert_eq!((index_bytes(0x400_0001, 40), index_bytes(0x4_0000, 64), index_bytes(0x3_FFFF, 33)), (3, 2, 1));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
