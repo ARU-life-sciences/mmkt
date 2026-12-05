@@ -3,7 +3,7 @@
 # FastK on the genome at T4/T8/T16, and the cost of writing the table to
 # Lustre vs node-local /tmp (one part file and one per thread).
 set -uo pipefail
-cd /lustre/scratch122/tol/teams/blaxter/users/mb39/mmkt
+cd "$(dirname "$0")/../.."
 o=$PWD/bench/out/prof_scope; w=$(mktemp -d /tmp/mmkt-prof.XXXXXX); L=$o/lustre_out; mkdir -p $L
 trap 'rm -rf $w $L' EXIT
 export TMPDIR=/tmp MMKT=$o/mmkt

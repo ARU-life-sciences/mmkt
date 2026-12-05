@@ -1,5 +1,5 @@
 #### mmkt_cr6.524947
-host node-13-07  AMD EPYC 7713 64-Core Processor, 8 threads, reads /lustre/scratch122/tol/data/d/8/7/6/7/4/Malva_sylvestris/genomic_data/ddMalSylv1/pacbio/fasta/m84047_250109_115558_s1.ccs.bc2026.trim.fasta.gz
+host node-13-07  AMD EPYC 7713 64-Core Processor, 8 threads, reads $DATA/Malva_sylvestris/genomic_data/ddMalSylv1/pacbio/fasta/m84047_250109_115558_s1.ccs.bc2026.trim.fasta.gz
 RUN stream4                  wall  130.87 user   779.28 sys   85.56 rss  25807 MB rc 0
       mmkt: 888381857 distinct 31-mers, 26764506641 instances
       mmkt: read and count 122.46s, write 7.23s, total 129.69s on 8 threads, peak memory 26.43 GB
@@ -1969,7 +1969,7 @@ RUN lustre chr1 T16 v8                       wall    1.86 user    4.41 sys   6.6
       c:hists      0.014s
 ### done 13:26:13
 #### mmkt_cr7.531270
-host node-14-09  AMD EPYC 7713 64-Core Processor, 8 threads, reads /lustre/scratch122/tol/data/d/8/7/6/7/4/Malva_sylvestris/genomic_data/ddMalSylv1/pacbio/fasta/m84047_250109_115558_s1.ccs.bc2026.trim.fasta.gz
+host node-14-09  AMD EPYC 7713 64-Core Processor, 8 threads, reads $DATA/Malva_sylvestris/genomic_data/ddMalSylv1/pacbio/fasta/m84047_250109_115558_s1.ccs.bc2026.trim.fasta.gz
 RUN before                   wall  161.67 user   733.67 sys  157.66 rss  25906 MB rc 0
       mmkt: 888381857 distinct 31-mers, 26764506641 instances
       mmkt: read and count 151.10s, write 9.18s, total 160.27s on 8 threads, peak memory 26.53 GB
@@ -2046,7 +2046,7 @@ RUN wide7                    wall  185.20 user   709.43 sys  146.34 rss  23738 M
       hist  32debe0a0beb7bcdd671d92d8fc9169f
       table d7accc88abffbed74e8da955a7b41a51
 #### mmkt_cr8.536704
-host node-14-22  AMD EPYC 7713 64-Core Processor, 8 threads, reads /lustre/scratch122/tol/data/d/8/7/6/7/4/Malva_sylvestris/genomic_data/ddMalSylv1/pacbio/fasta/m84047_250109_115558_s1.ccs.bc2026.trim.fasta.gz
+host node-14-22  AMD EPYC 7713 64-Core Processor, 8 threads, reads $DATA/Malva_sylvestris/genomic_data/ddMalSylv1/pacbio/fasta/m84047_250109_115558_s1.ccs.bc2026.trim.fasta.gz
 RUN wide                     wall  110.28 user   630.28 sys   70.00 rss  25640 MB rc 0
       mmkt: 888381857 distinct 31-mers, 26764506641 instances
       mmkt: read and count 102.42s, write 6.88s, total 109.30s on 8 threads, peak memory 26.26 GB
@@ -2200,7 +2200,7 @@ RUN pack7_b                  wall  110.21 user   625.68 sys   83.66 rss  18568 M
       hist  32debe0a0beb7bcdd671d92d8fc9169f
       table d7accc88abffbed74e8da955a7b41a51
 #### mmkt_cr9.539597
-host node-13-26  AMD EPYC 7713 64-Core Processor, 8 threads, reads /lustre/scratch122/tol/data/d/8/7/6/7/4/Malva_sylvestris/genomic_data/ddMalSylv1/pacbio/fasta/m84047_250109_115558_s1.ccs.bc2026.trim.fasta.gz
+host node-13-26  AMD EPYC 7713 64-Core Processor, 8 threads, reads $DATA/Malva_sylvestris/genomic_data/ddMalSylv1/pacbio/fasta/m84047_250109_115558_s1.ccs.bc2026.trim.fasta.gz
 RUN wide                     wall  183.09 user   707.90 sys  206.64 rss  27789 MB rc 0
       mmkt: 888381857 distinct 31-mers, 26764506641 instances
       mmkt: read and count 174.70s, write 6.83s, total 181.53s on 8 threads, peak memory 28.46 GB
@@ -2410,7 +2410,7 @@ two tables '-ht -T3 -#2' vs Logex: same (31386425 entries)
 '-t -T2 -S2of3' all: same (22216516 entries)
 '-ht -T3 -S3of3' all: same (22228047 entries)
 #### mmkt_cr10.542269
-host node-11-2-3  Intel(R) Xeon(R) Gold 6242 CPU @ 2.80GHz, 8 threads, reads /lustre/scratch122/tol/data/d/8/7/6/7/4/Malva_sylvestris/genomic_data/ddMalSylv1/pacbio/fasta/m84047_250109_115558_s1.ccs.bc2026.trim.fasta.gz
+host node-11-2-3  Intel(R) Xeon(R) Gold 6242 CPU @ 2.80GHz, 8 threads, reads $DATA/Malva_sylvestris/genomic_data/ddMalSylv1/pacbio/fasta/m84047_250109_115558_s1.ccs.bc2026.trim.fasta.gz
 RUN shrink                   wall  156.68 user   877.29 sys  125.39 rss  18118 MB rc 0
       mmkt: 888381857 distinct 31-mers, 26764506641 instances
       mmkt: read and count 150.17s, write 5.56s, total 155.73s on 8 threads, peak memory 18.55 GB
@@ -2516,7 +2516,7 @@ RUN full_b                   wall  151.89 user   859.20 sys  140.79 rss  19110 M
       hist  32debe0a0beb7bcdd671d92d8fc9169f
       table d7accc88abffbed74e8da955a7b41a51
 #### mmkt_cr11.543837
-host node-11-2-1  Intel(R) Xeon(R) Gold 6242 CPU @ 2.80GHz, 8 threads, reads /lustre/scratch122/tol/data/d/8/7/6/7/4/Malva_sylvestris/genomic_data/ddMalSylv1/pacbio/fasta/m84047_250109_115558_s1.ccs.bc2026.trim.fasta.gz
+host node-11-2-1  Intel(R) Xeon(R) Gold 6242 CPU @ 2.80GHz, 8 threads, reads $DATA/Malva_sylvestris/genomic_data/ddMalSylv1/pacbio/fasta/m84047_250109_115558_s1.ccs.bc2026.trim.fasta.gz
 RUN final                    wall  137.14 user   754.04 sys  114.38 rss  16415 MB rc 0
       mmkt: 888381857 distinct 31-mers, 26764506641 instances
       mmkt: read and count 129.84s, write 6.10s, total 135.94s on 8 threads, peak memory 16.81 GB
@@ -2623,8 +2623,8 @@ RUN fullfill_b               wall  156.99 user   851.02 sys  140.93 rss  19159 M
       table d7accc88abffbed74e8da955a7b41a51
 #### mmkt_real.404230
 host node-14-15, 7 threads, temp /tmp/mmkt-real.Jv58yt (1169G free on /tmp)
-reads /lustre/scratch122/tol/data/d/8/7/6/7/4/Malva_sylvestris/genomic_data/ddMalSylv1/pacbio/fasta/m84047_250109_115558_s1.ccs.bc2026.trim.fasta.gz
-asm   /lustre/scratch122/tol/data/d/8/7/6/7/4/Malva_sylvestris/assembly/release/GCA_965277935.2/insdc/GCA_965277935.2.fa.gz
+reads $DATA/Malva_sylvestris/genomic_data/ddMalSylv1/pacbio/fasta/m84047_250109_115558_s1.ccs.bc2026.trim.fasta.gz
+asm   $DATA/Malva_sylvestris/assembly/release/GCA_965277935.2/insdc/GCA_965277935.2.fa.gz
 mmkt  mmkt 0.1.0 (based on FastK, https://github.com/thegenemyers/FASTK; same files, same results)
 ### reads: count the reads (k31, all counts)  (23:56:58)
 TIME fk_reads: 435.82s, 9092 MB peak, rc=0
@@ -2752,8 +2752,8 @@ Read Error Rate               0.073987%         0.073987%
 ### overall rc=1  (01:44:59)
 #### mmkt_real2.543840
 host node-13-27, 7 threads, temp /tmp/mmkt-real.KjYeka (1140G free on /tmp)
-reads /lustre/scratch122/tol/data/d/8/7/6/7/4/Malva_sylvestris/genomic_data/ddMalSylv1/pacbio/fasta/m84047_250109_115558_s1.ccs.bc2026.trim.fasta.gz
-asm   /lustre/scratch122/tol/data/d/8/7/6/7/4/Malva_sylvestris/assembly/release/GCA_965277935.2/insdc/GCA_965277935.2.fa.gz
+reads $DATA/Malva_sylvestris/genomic_data/ddMalSylv1/pacbio/fasta/m84047_250109_115558_s1.ccs.bc2026.trim.fasta.gz
+asm   $DATA/Malva_sylvestris/assembly/release/GCA_965277935.2/insdc/GCA_965277935.2.fa.gz
 mmkt  mmkt 0.1.0 (based on FastK, https://github.com/thegenemyers/FASTK; same files, same results)
 ### reads: count the reads (k31, all counts)  (14:40:02)
 TIME fk_reads: 439.05s, 9092 MB peak, rc=0
@@ -2881,7 +2881,7 @@ Read Error Rate               0.073987%         0.073987%
 ### overall rc=1  (16:18:30)
 
 #### mmkt_spm.578806
-host node-14-12  AMD EPYC 7713 64-Core Processor, 7 threads, input /lustre/scratch122/tol/data/d/8/7/6/7/4/Malva_sylvestris/assembly/release/GCA_965277935.2/insdc/GCA_965277935.2.fa.gz
+host node-14-12  AMD EPYC 7713 64-Core Processor, 7 threads, input $DATA/Malva_sylvestris/assembly/release/GCA_965277935.2/insdc/GCA_965277935.2.fa.gz
 RUN old        rep 1 wall   31.71 peak   9.50 GiB rc 0 md5 fd9eb6ded9
       pass1          0.227s  peak during   0.61 GiB
       scatter        1.607s  peak during   4.53 GiB
@@ -2956,7 +2956,7 @@ RUN new        rep 2 wall   28.50 peak  11.24 GiB rc 0 md5 fd9eb6ded9
       (after)                peak during   7.24 GiB
 
 #### mmkt_spm2.579483
-host node-14-26  AMD EPYC 7713 64-Core Processor, 7 threads, input /lustre/scratch122/tol/data/d/8/7/6/7/4/Malva_sylvestris/assembly/release/GCA_965277935.2/insdc/GCA_965277935.2.fa.gz
+host node-14-26  AMD EPYC 7713 64-Core Processor, 7 threads, input $DATA/Malva_sylvestris/assembly/release/GCA_965277935.2/insdc/GCA_965277935.2.fa.gz
 RUN old        rep 1 wall   39.90 peak   9.54 GiB rc 0 md5 fd9eb6ded9
       pass1          0.292s  peak during   0.63 GiB
       scatter        3.135s  peak during   4.57 GiB
@@ -3068,7 +3068,7 @@ RUN fix        rep 2 wall   30.05 peak   9.56 GiB rc 0 md5 fd9eb6ded9
 
 
 #### mmkt_aln.582507
-host node-13-12  AMD EPYC 7713 64-Core Processor, 7 threads, input /lustre/scratch122/tol/data/d/8/7/6/7/4/Malva_sylvestris/genomic_data/ddMalSylv1/pacbio/m84047_250109_115558_s1.ccs.bc2026.bam
+host node-13-12  AMD EPYC 7713 64-Core Processor, 7 threads, input $DATA/Malva_sylvestris/genomic_data/ddMalSylv1/pacbio/m84047_250109_115558_s1.ccs.bc2026.bam
 RUN fastk  wall   237.02 user    857.77 sys   102.24 rss   9141 MB rc 0
       hist    80f9f91b9fcc5663945adb01b75f1f56
       entries 41bb457564e40257b64f9c12451a9ed2
@@ -3077,7 +3077,7 @@ RUN mmkt   wall   268.04 user    944.40 sys   175.08 rss  24189 MB rc 0
       hist    80f9f91b9fcc5663945adb01b75f1f56
       entries 41bb457564e40257b64f9c12451a9ed2
       table parts 6.22 GB
-host node-13-12  AMD EPYC 7713 64-Core Processor, 7 threads, input /lustre/scratch122/tol/data/d/8/7/6/7/4/Malva_sylvestris/genomic_data/ddMalSylv1/hic-arima2/47489_4#1.cram (first 2000335337 bytes)
+host node-13-12  AMD EPYC 7713 64-Core Processor, 7 threads, input $DATA/Malva_sylvestris/genomic_data/ddMalSylv1/hic-arima2/47489_4#1.cram (first 2000335337 bytes)
 RUN fastk  wall   156.77 user    413.92 sys    61.14 rss   9931 MB rc 0
       hist    00bea380b194ea1136d3481316ff3f59
       entries 771fd7e25eeba42de2c416d0fa179168
@@ -3128,7 +3128,7 @@ mmkt: read and count 253.54s, write 7.81s, total 261.35s on 7 threads, peak memo
 263.33 s 24715412 KB
 
 #### mmkt_aln3.588782
-host node-13-19  AMD EPYC 7713 64-Core Processor, 7 threads, input /lustre/scratch122/tol/data/d/8/7/6/7/4/Malva_sylvestris/genomic_data/ddMalSylv1/pacbio/m84047_250109_115558_s1.ccs.bc2026.bam
+host node-13-19  AMD EPYC 7713 64-Core Processor, 7 threads, input $DATA/Malva_sylvestris/genomic_data/ddMalSylv1/pacbio/m84047_250109_115558_s1.ccs.bc2026.bam
 RUN fastk  wall   274.75 user    915.59 sys   102.99 rss   9141 MB rc 0
       hist    80f9f91b9fcc5663945adb01b75f1f56
       entries 41bb457564e40257b64f9c12451a9ed2
@@ -3141,7 +3141,7 @@ RUN mmkt   wall   205.27 user   1054.28 sys   157.47 rss  23024 MB rc 0
 32debe0a0beb7bcdd671d92d8fc9169f  -
 
 #### mmkt_mmst022.598725
-host node-13-25  AMD EPYC 7713 64-Core Processor, 7 threads, input /lustre/scratch122/tol/data/d/8/7/6/7/4/Malva_sylvestris/genomic_data/ddMalSylv1/pacbio/m84047_250109_115558_s1.ccs.bc2026.bam
+host node-13-25  AMD EPYC 7713 64-Core Processor, 7 threads, input $DATA/Malva_sylvestris/genomic_data/ddMalSylv1/pacbio/m84047_250109_115558_s1.ccs.bc2026.bam
 RUN fastk          wall   271.98 user    796.65 sys   104.21 rss   9142 MB rc 0
       hist    80f9f91b9fcc5663945adb01b75f1f56
       entries 41bb457564e40257b64f9c12451a9ed2
@@ -3154,7 +3154,7 @@ RUN mmkt-mmst022   wall   254.17 user    940.80 sys   173.33 rss  26186 MB rc 0
       hist    80f9f91b9fcc5663945adb01b75f1f56
       entries 41bb457564e40257b64f9c12451a9ed2
       table parts 6.22 GB
-host node-13-25  AMD EPYC 7713 64-Core Processor, 7 threads, input /lustre/scratch122/tol/data/d/8/7/6/7/4/Malva_sylvestris/genomic_data/ddMalSylv1/hic-arima2/47489_4#1.cram (first 2000335337 bytes)
+host node-13-25  AMD EPYC 7713 64-Core Processor, 7 threads, input $DATA/Malva_sylvestris/genomic_data/ddMalSylv1/hic-arima2/47489_4#1.cram (first 2000335337 bytes)
 RUN mmkt-mmst021   wall   114.50 user    282.35 sys   124.24 rss  23859 MB rc 0
       hist    00bea380b194ea1136d3481316ff3f59
       entries 771fd7e25eeba42de2c416d0fa179168

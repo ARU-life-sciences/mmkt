@@ -2,7 +2,7 @@
 # Performance scoping, one thread: wall time, peak memory and mmkt's phase
 # times (MMKT_TIMING) for each workload, FastK alongside; then perf profiles.
 set -uo pipefail
-cd /lustre/scratch122/tol/teams/blaxter/users/mb39/mmkt
+cd "$(dirname "$0")/../.."
 o=bench/out/prof_scope; w=$(mktemp -d /tmp/mmkt-prof.XXXXXX); trap 'rm -rf $w' EXIT
 export TMPDIR=/tmp MMKT=$PWD/$o/mmkt
 F=ref/FASTK M=bench/bin

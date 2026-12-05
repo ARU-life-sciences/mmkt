@@ -567,8 +567,8 @@ RUN mk k23 T1 -M4            wall  210.63 user  192.18 sys  18.13 rss  10582 MB 
 
 #### mmkt_real.404230 (validation job bench/validate/real_reads.sh, 7 threads, TIME lines)
 host node-14-15, 7 threads, temp /tmp/mmkt-real.Jv58yt (1169G free on /tmp)
-reads /lustre/scratch122/tol/data/d/8/7/6/7/4/Malva_sylvestris/genomic_data/ddMalSylv1/pacbio/fasta/m84047_250109_115558_s1.ccs.bc2026.trim.fasta.gz
-asm   /lustre/scratch122/tol/data/d/8/7/6/7/4/Malva_sylvestris/assembly/release/GCA_965277935.2/insdc/GCA_965277935.2.fa.gz
+reads $DATA/Malva_sylvestris/genomic_data/ddMalSylv1/pacbio/fasta/m84047_250109_115558_s1.ccs.bc2026.trim.fasta.gz
+asm   $DATA/Malva_sylvestris/assembly/release/GCA_965277935.2/insdc/GCA_965277935.2.fa.gz
 TIME fk_reads: 435.82s, 9092 MB peak, rc=0
 TIME mk_reads: 910.68s, 46460 MB peak, rc=0
 TIME mn_reads: 907.11s, 46307 MB peak, rc=0
@@ -591,7 +591,7 @@ TIME fk_genomescope: 5.15s, 186 MB peak, rc=0
 TIME mk_genomescope: 4.87s, 186 MB peak, rc=0
 
 #### mmkt_prof_full.408551 (bench/out/prof_scope/fullreads.sh, 8 threads, node-13-13)
-host node-13-13, reads /lustre/scratch122/tol/data/d/8/7/6/7/4/Malva_sylvestris/genomic_data/ddMalSylv1/pacbio/fasta/m84047_250109_115558_s1.ccs.bc2026.trim.fasta.gz (4.5G)
+host node-13-13, reads $DATA/Malva_sylvestris/genomic_data/ddMalSylv1/pacbio/fasta/m84047_250109_115558_s1.ccs.bc2026.trim.fasta.gz (4.5G)
 ## mmkt count k31 T8 --mem 4
 mmkt: 888381857 distinct 31-mers, 26764506641 instances
 mmkt: read 29.69s, count 779.87s, write 9.04s, total 818.60s on 8 threads, peak memory 48.13 GB

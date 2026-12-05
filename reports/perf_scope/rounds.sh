@@ -3,7 +3,7 @@
 # random sample of the ddMalSylv1 HiFi reads, k31, one thread; mmkt with
 # memory budgets of 4 (default), 12 and 32 GB, and FastK.
 set -uo pipefail
-cd /lustre/scratch122/tol/teams/blaxter/users/mb39/mmkt
+cd "$(dirname "$0")/../.."
 o=$PWD/bench/out/prof_scope; w=$(mktemp -d /tmp/mmkt-rounds.XXXXXX); trap 'rm -rf $w' EXIT
 export TMPDIR=/tmp MMKT=$o/mmkt
 F=ref/FASTK M=bench/bin

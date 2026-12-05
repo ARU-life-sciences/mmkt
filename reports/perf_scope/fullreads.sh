@@ -3,7 +3,7 @@
 # read set (k31, 8 threads): read/count/write split (-v) and phase times
 # (MMKT_TIMING) at the default 4 GB sort memory and at 32 GB.
 set -uo pipefail
-cd /lustre/scratch122/tol/teams/blaxter/users/mb39/mmkt
+cd "$(dirname "$0")/../.."
 o=$PWD/bench/out/prof_scope; w=$(mktemp -d /tmp/mmkt-full.XXXXXX); trap 'rm -rf $w' EXIT
 export TMPDIR=/tmp
 reads=$(readlink -f "$(tol -p ddMalSylv1)/genomic_data/ddMalSylv1/pacbio/fasta/m84047_250109_115558_s1.ccs.bc2026.trim.fasta.gz")

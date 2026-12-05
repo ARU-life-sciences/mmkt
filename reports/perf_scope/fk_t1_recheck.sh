@@ -3,7 +3,7 @@
 # Lustre was 4,087 bytes short of its header. Rerun FastK -k31 -t1 -T1 on
 # the assembly to node-local /tmp and compare with mmkt's table byte for byte.
 set -uo pipefail
-cd /lustre/scratch122/tol/teams/blaxter/users/mb39/mmkt
+cd "$(dirname "$0")/../.."
 w=$(mktemp -d /tmp/mmkt-fkre.XXXXXX); trap 'rm -rf $w' EXIT
 asm=bench/out/real/genome/tmp/GCA_965277935.2.fa
 mk=bench/out/real/genome/mk
