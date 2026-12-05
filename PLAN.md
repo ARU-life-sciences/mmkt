@@ -377,6 +377,41 @@ See bottom of this file and `~/hub/projects/mmkt.md`.
     small (Xeon 6242: 22 MB L3). Sorting the queries and walking the table
     in order (as FastK) would make them cache-independent.
 
+- 2026-12-05: count within --mem (05043f2).
+  - Measured against what Budget holds (MMKT_RSS now also prints anon/file
+    RSS, the heap's bytes in use and free, the Bufs' mappings, and @mem,
+    @budget, @window lines), the excess had five sources: the reader's
+    buffers in flight (0.13-0.15 GiB on 7 threads, not counted); every
+    bucket switched to a hash table at once (freed heap pages kept
+    resident); per-thread sort buffers sized for the biggest bucket seen
+    (buckets differ 30-fold: 0.31 GiB at --mem 4) in spills and the merge;
+    the merge's first window (9x its estimate at --mem 1); the program and
+    stacks.
+  - Now: the input held is the batch plus the heap the counts don't own
+    (glibc mallinfo2, looked up at run time; 16 MB a thread without it,
+    untested); 32 MiB RESERVE off the budget (also -p's); switch to hash
+    in rounds of total/64 with a trim after each; a table's k-mers sorted
+    in its own slots where a slot is a u64 (American flag passes, msd_sort
+    under 16K); runs written and read 64 KiB at a time, merged k-mers
+    encoded 64K at a time; first merge window one bucket a thread, later
+    ones sized from bytes per source k-mer so far.
+  - Subset (200k reads), k31 -t T7, same job and node, identical hist and
+    table: node-14-11 (EPYC 7713) --mem 1 74.7 s 1.775 GiB -> 65.8 s
+    1.049; --mem 2 61.4 s 2.558 -> 58.8 s 2.014; --mem 4 52.5 s 4.449 ->
+    53.2 s 4.010. node-12-3-3 (Xeon 6226R, 2 reps): 2-8% faster, --mem 12
+    10.09 -> 9.89 GiB.
+  - Full set (EPYC; wall varies 310-495 s between nodes for one binary):
+    --mem 2 3.46 -> 2.03 GiB (416 -> 414 s); --mem 4 5.1-5.3 -> 4.0-4.1
+    GiB (four same-node pairs: 422 vs 426 s mean); --mem 12 12.00 GiB, now
+    spilling once (the reader's buffers counted; 291 -> 270 s on one
+    node). Same .hist and table md5s.
+  - 154 tests (sorts_in_place, tables_sort_out_in_place; spill round trip
+    covers streamed reads and merges). FastK at --mem 0.02-0.05 (chr1 k13,
+    21, 31; sample2k k5, 21, 31; -t1-5; T1/T3): hist, stub, entries,
+    Tabex -A the same. At such toy budgets the floor is ~140 MiB.
+  - Not verified: the full set at --mem 1; no mallinfo2 (musl, glibc <
+    2.33); spills to slow disks; RESERVE's effect on -p.
+
 ## Deliberate differences from FastK
 
 From the review in notes/fastk_review.md (FK-nn / M-n there); results are

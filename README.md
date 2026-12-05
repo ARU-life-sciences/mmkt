@@ -87,7 +87,7 @@ These are runs on 26.8 Gb of PacBio HiFi reads (gzipped FASTA; 888 million disti
 | `mmkt count -k 31 -t -p --mem 12` | 754 | 15.5 |
 | `FastK -k31 -t1 -p` | 581 | 8.9 |
 
-The table is no longer held: before it was written as it was merged, the `--mem 4` count peaked at 9.4 GiB, and before the budget (version 505d02b) a count took 24 GiB. At small budgets the peak still passes `--mem` by about a gigabyte, for memory the budget does not count yet (reading the input, per-bucket bookkeeping). With `-p` the peak is the table, its finer index and the batch of reads being profiled. Profiling looks k-mers up at random in the table, which suits a large CPU cache: on this node it is slower than FastK's, but on an AMD EPYC 7713 node (256 MB of cache) the count with `-p` took 536 s against FastK's 532 s.
+The table is no longer held: before it was written as it was merged, the `--mem 4` count peaked at 9.4 GiB, and before the budget (version 505d02b) a count took 24 GiB. The `--mem 2` and `--mem 4` rows predate version 05043f2, which keeps the count within `--mem`, the program and the reader's buffers included: on the full read set it now peaks at 2.03 GiB with `--mem 2` and 4.11 GiB with `--mem 4`, at about the same speed. With `-p` the peak is the table, its finer index and the batch of reads being profiled. Profiling looks k-mers up at random in the table, which suits a large CPU cache: on this node it is slower than FastK's, but on an AMD EPYC 7713 node (256 MB of cache) the count with `-p` took 536 s against FastK's 532 s.
 
 ## Quick start
 
