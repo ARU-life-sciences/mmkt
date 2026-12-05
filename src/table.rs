@@ -229,7 +229,8 @@ impl Table {
             return Err(Error::Invalid(format!("prefix {prefix} is longer than the table's k ({k})")));
         }
         let at = |code: &[u8]| {
-            let bits = code.iter().fold(0u128, |a, &c| (a << 2) | c as u128) << (2 * (k - code.len()));
+            // (an empty prefix at k 64 would shift by all 128 bits)
+            let bits = code.iter().fold(0u128, |a, &c| (a << 2) | c as u128).checked_shl(2 * (k - code.len()) as u32).unwrap_or(0);
             self.lower_bound(Kmer::from_bits(bits, k))
         };
         let start = at(&code);

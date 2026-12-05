@@ -112,9 +112,10 @@ fn tables_and_text_of_long_kmers() {
         }
         assert_eq!(text(&t, 3..41, 2, TableStyle::Report), report, "k {k}: report");
         assert_eq!(text(&t, 0..t.len(), 1, TableStyle::Check), "\nTable is OK\n");
-        // addresses by prefix: one base, two, and a whole k-mer
+        // addresses by prefix: none (the whole table), one base, two, and a
+        // whole k-mer
         let some = want.keys().nth(want.len() / 2).unwrap().clone();
-        for prefix in [&some[..1], &some[..2], &some[..]] {
+        for prefix in ["", &some[..1], &some[..2], &some[..]] {
             let r = t.prefix_range(prefix).unwrap();
             let n = want.keys().filter(|x| x.starts_with(prefix)).count();
             let first = want.keys().position(|x| x.starts_with(prefix)).unwrap();
