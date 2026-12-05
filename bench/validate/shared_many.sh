@@ -18,7 +18,7 @@ i=0
 while read -r id; do
   i=$((i + 1))
   mmft extract $w/g.fa "$id" > $w/s.fa
-  "$mmkt" count -k 21 --table 1 -T $T -o tab/s$i $w/s.fa 2> /dev/null
+  "$mmkt" count -k 21 --table=1 -T $T -o tab/s$i $w/s.fa 2> /dev/null
 done < ids.txt
 cat tab/* tab/.s* > /dev/null
 /usr/bin/time -f "mmkt shared, 24 tables: %e s wall, %M KB" "$mmkt" shared -T $T tab/s{1..24} -o shared24.tsv

@@ -21,7 +21,7 @@ names=""
 for i in 1 2 3 4 5 6 7 8; do
   id=OZ2558$((84 + i)).1
   [ -s fa/c$i.fa ] || mmft grep -p $id "$repo/bench/data/genome.fa.gz" > fa/c$i.fa
-  [ -s tab/c$i.ktab ] || "$mmkt" count -k $k --table 1 -T $T -o tab/c$i fa/c$i.fa 2> /dev/null
+  [ -s tab/c$i.ktab ] || "$mmkt" count -k $k --table=1 -T $T -o tab/c$i fa/c$i.fa 2> /dev/null
   names="$names c$i"
 done
 tm() { /usr/bin/time -f "$1: %e s wall, %M KB" "${@:2}"; }
