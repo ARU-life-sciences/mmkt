@@ -105,7 +105,7 @@ fn streamed_counts_equal_in_memory_counts() {
         ("three files", vec![d.join("small.fa"), d.join("r.fq"), d.join("g.fa")]),
     ];
     for (what, paths) in &sets {
-        for k in [17usize, 31] {
+        for k in [17usize, 31, 36, 64] {
             for threads in [1usize, 3] {
                 let tag = format!("{what}, k {k}, {threads} threads");
                 let seqs = Sequences::read_files(paths, threads).unwrap();
@@ -172,10 +172,9 @@ fn streamed_hoco_and_skip_equal_in_memory() {
     let plain = reads(s, &small, 4);
     std::fs::write(d.join("r.fq"), with_runs(s, &plain)).unwrap();
     let paths = [d.join("g.fa"), d.join("r.fq")];
-    for (hoco, skip) in [(true, 0), (false, 16), (true, 7)] {
+    for (hoco, skip, k) in [(true, 0, 21), (false, 16, 21), (true, 7, 21), (true, 7, 40)] {
         for threads in [1usize, 3] {
-            let k = 21;
-            let tag = format!("hoco {hoco}, skip {skip}, {threads} threads");
+            let tag = format!("hoco {hoco}, skip {skip}, k {k}, {threads} threads");
             // the reference: read plain, then changed in memory
             let mut seqs = Sequences::read_files(&paths, threads).unwrap();
             if hoco {
@@ -222,7 +221,7 @@ fn profiled_against_the_table_equal_profiled_in_memory() {
     let opts = mmkt::ProfileOptions { parts: 3, threads: 3 };
     let tmp = d.join("tmp");
     std::fs::create_dir_all(&tmp).unwrap();
-    for k in [17usize, 31] {
+    for k in [17usize, 31, 40] {
         for table in [None, Some((1u16, 2usize)), Some((3, 3))] {
             let tag = format!("k {k}, table {table:?}");
             let t = table.map(|(min_count, parts)| TableOptions { min_count, parts, threads: 3 });

@@ -82,7 +82,7 @@ fn naive_windows(recs: &[(String, Vec<u8>)], tabs: &[&Table], o: &WindowOptions)
 fn windows_match_naive_profiles() {
     let d = dir("windows");
     let mut seed = 0x517c_c1b7_2722_0a95_u64;
-    for k in [7, 13, 21, 32] {
+    for k in [7, 13, 21, 32, 36, 40, 64] {
         // sequences sharing pieces so counts vary: a long one (profiled in
         // pieces at the smallest batch), short ones, one shorter than k
         let common = dna(5000, &mut seed);
@@ -150,7 +150,7 @@ fn naive_sets(sets: &[Vec<Vec<u8>>], k: usize, lo: u16, hi: u16) -> Vec<HashMap<
 fn shared_matches_naive_sets() {
     let d = dir("shared");
     let mut seed = 77u64;
-    for (k, n) in [(9, 2), (15, 3), (21, 4), (25, 7), (31, 20)] {
+    for (k, n) in [(9, 2), (15, 3), (21, 4), (25, 7), (31, 20), (40, 3), (64, 5)] {
         // everyone shares `core` (k-mers in all n tables: the pattern map
         // when n > 16), neighbours share a piece, one table is empty
         let core = dna(3000, &mut seed);
