@@ -38,6 +38,7 @@ from fuzzlib import (  # noqa: E402
     naive_profiles_A,
     naive_tabex_A,
     rand_acgt,
+    random_k,
     run,
 )
 
@@ -111,7 +112,7 @@ def one_case(seed, i, work, fails, stats):
     case = os.path.join(work, f"s{seed}_c{i}")
     shutil.rmtree(case, ignore_errors=True)
     os.makedirs(case)
-    k = rng.randint(5, 32)
+    k = random_k(rng)
     T = rng.choice([1, 2, 4, 4, 8, 16])
     nfiles = rng.choice([1, 1, 2, 3, 5, 6])
     pool = []

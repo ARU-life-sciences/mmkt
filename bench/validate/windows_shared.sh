@@ -1,6 +1,7 @@
 #!/bin/bash
 # Checks `mmkt shared` and `mmkt windows` against the FastK pipelines they
-# replace in ploidyspec, on 8 chromosomes of bench/data/genome.fa.gz (k=21):
+# replace in ploidyspec, on 8 chromosomes of bench/data/genome.fa.gz (k=21,
+# or K=N in the environment):
 #  - shared: Logex -H 'X=A &. B' for every pair + the sum of `Histex -A X`
 #    (ploidyspec common.py run_logex_batch / sum_hist_distinct);
 #  - windows: FastK -p:TABLE + `Profex -z` + ploidyspec's binning awk, summed
@@ -9,6 +10,7 @@
 #   bench/validate/windows_shared.sh DIR MMKT
 set -euo pipefail
 dir=$1 mmkt=$2
+k=${K:-21}
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 fk=$repo/ref/FASTK
 T=${LSB_DJOB_NUMPROC:-4}
@@ -19,7 +21,7 @@ names=""
 for i in 1 2 3 4 5 6 7 8; do
   id=OZ2558$((84 + i)).1
   [ -s fa/c$i.fa ] || mmft grep -p $id "$repo/bench/data/genome.fa.gz" > fa/c$i.fa
-  [ -s tab/c$i.ktab ] || "$mmkt" count -k 21 --table 1 -T $T -o tab/c$i fa/c$i.fa 2> /dev/null
+  [ -s tab/c$i.ktab ] || "$mmkt" count -k $k --table 1 -T $T -o tab/c$i fa/c$i.fa 2> /dev/null
   names="$names c$i"
 done
 tm() { /usr/bin/time -f "$1: %e s wall, %M KB" "${@:2}"; }
@@ -37,7 +39,7 @@ for i in 1 2 3 4 5 6 7 8; do printf 'c%s\t' $i; "$fk/Histex" -A tab/c$i | awk '{
 
 echo "== windows (c1 against c1 and c2)"
 for t in c1 c2; do
-  tm "FastK -p:$t -T$T" "$fk/FastK" -k21 -T$T -p:tab/$t -Nprof/$t fa/c1.fa
+  tm "FastK -p:$t -T$T" "$fk/FastK" -k$k -T$T -p:tab/$t -Nprof/$t fa/c1.fa
 done
 awk_bins='$2 == "-" && $3 ~ /^[0-9]+$/ && (m == 0 || substr($4, 2) + 0 <= m) {
     s = $1; e = $3
@@ -51,4 +53,4 @@ tm "mmkt windows 100k/50k" "$mmkt" windows -T $T fa/c1.fa tab/c1 tab/c2 -w 100k 
 tm "mmkt windows 100k/50k cap 3" "$mmkt" windows -T $T fa/c1.fa tab/c1 tab/c2 -w 100k -s 50k --max-count 3 -o w100k.m3.tsv
 tm "mmkt windows 10k/3k" "$mmkt" windows -T $T fa/c1.fa tab/c1 tab/c2 -w 10k -s 3k -o w10k.tsv
 tm "mmkt windows 10k/3k cap 3" "$mmkt" windows -T $T fa/c1.fa tab/c1 tab/c2 -w 10k -s 3k --max-count 3 -o w10k.m3.tsv
-python3 "$repo/bench/validate/windows_shared.py" .
+python3 "$repo/bench/validate/windows_shared.py" . $k

@@ -23,7 +23,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from fuzzlib import ROOT, Failures, SeqGen, fk, gen_records, mk, run, write_inputs  # noqa: E402
+from fuzzlib import ROOT, Failures, SeqGen, fk, gen_records, mk, random_k, run, unprog, write_inputs  # noqa: E402
 
 MODS = "*+-<>."
 STRICT = bool(os.environ.get("FUZZ_STRICT"))
@@ -135,7 +135,7 @@ def hist_opt(rng):
 
 
 def norm(err):
-    return b"\n".join(ln.strip() for ln in err.split(b"\n") if ln.strip())
+    return b"\n".join(ln.strip() for ln in unprog(err).split(b"\n") if ln.strip())
 
 
 def read(p):
@@ -161,7 +161,7 @@ def one_case(seed, i, work, fails, stats):
     case = os.path.join(work, f"s{seed}_c{i}")
     shutil.rmtree(case, ignore_errors=True)
     os.makedirs(os.path.join(case, "tmp"))
-    k = rng.randint(5, 32)
+    k = random_k(rng)
     ntab = rng.choice([2, 2, 3, 3, 4]) if rng.random() < 0.9 else rng.randint(5, 10)
     pool = []
     builder = "fastk" if rng.random() < 0.8 else "mmkt"

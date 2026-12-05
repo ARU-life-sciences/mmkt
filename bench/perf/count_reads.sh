@@ -16,7 +16,7 @@
 # copied to node-local /tmp first, so give paths that stay put
 # (bench/out/perf/...). With HEAD=N in the environment, only the first N
 # reads are counted (copied to node-local /tmp first; 200000 reads are
-# 3.1 Gb, 457M distinct 31-mers).
+# 3.1 Gb, 457M distinct 31-mers); with K=N, k is N instead of 31.
 set -uo pipefail
 here=$(cd "$(dirname "$0")/../.." && pwd)
 T=$1; shift
@@ -26,7 +26,8 @@ if [ -n "${HEAD:-}" ]; then
   mmft head -n "$HEAD" "$reads" > "$w/head.fa" || exit 1
   reads=$w/head.fa
 fi
-echo "host $(hostname) $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2), $T threads, reads $reads"
+k=${K:-31}
+echo "host $(hostname) $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2), $T threads, k $k, reads $reads"
 for spec in "$@"; do
   [ "${spec%%:*}" = fastk ] && continue
   IFS=: read -r label bin mem env args <<< "$spec"
@@ -40,11 +41,11 @@ for spec in "$@"; do
   rm -rf "$w/o"*  "$w/.o"*
   if [ "${spec%%:*}" = fastk ]; then
     label=fastk; args=; [ "$spec" = fastk ] || args=${spec#fastk:}
-    /usr/bin/time -f "%e %U %S %M" -o "$w/t" "$here/ref/FASTK/FastK" -k31 -t1 -T"$T" ${args//,/ } -P"$w" -N"$w/o" "$reads" > "$w/out" 2> "$w/err"; rc=$?
+    /usr/bin/time -f "%e %U %S %M" -o "$w/t" "$here/ref/FASTK/FastK" -k$k -t1 -T"$T" ${args//,/ } -P"$w" -N"$w/o" "$reads" > "$w/out" 2> "$w/err"; rc=$?
   else
     IFS=: read -r label bin mem env args <<< "$spec"
     memarg=(--mem "$mem"); [ "$mem" = - ] && memarg=()
-    /usr/bin/time -f "%e %U %S %M" -o "$w/t" env ${env//,/ } MMKT_TIMING=1 "$w/bin.$label" count -v -k 31 -t -T "$T" "${memarg[@]}" ${args//,/ } -o "$w/o" "$reads" > "$w/out" 2> "$w/err"; rc=$?
+    /usr/bin/time -f "%e %U %S %M" -o "$w/t" env ${env//,/ } MMKT_TIMING=1 "$w/bin.$label" count -v -k $k -t -T "$T" "${memarg[@]}" ${args//,/ } -o "$w/o" "$reads" > "$w/out" 2> "$w/err"; rc=$?
   fi
   read -r e u s m < <(tail -1 "$w/t")
   printf 'RUN %-24s wall %7.2f user %8.2f sys %7.2f rss %6d MB rc %d\n' "$label" "$e" "$u" "$s" $((m / 1024)) $rc
