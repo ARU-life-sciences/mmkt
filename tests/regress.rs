@@ -380,6 +380,31 @@ fn corrupt_tables_and_odd_ranges() {
     assert!(e.contains("monotone"), "{e}");
 }
 
+/// Logex bins an expression's count where it falls even past 32767 (a sum
+/// of two counts can reach 65534); only the table entry is clipped. mmkt
+/// had put such counts in bin 32768 (found by the Logex fuzzer, -H2:40000).
+#[test]
+fn logex_sums_past_32767_are_binned() {
+    use mmkt::combine::{combine, Assignment, CombineOptions};
+    let d = dir("logex_sums");
+    let poly = vec![b'a'; 20_004];
+    let c = Counter::new(5).unwrap().count_seqs([poly.as_slice(), b"acgtacgtagctagctag".as_slice()]).unwrap();
+    c.write_table(d.join("t"), &parts(2)).unwrap();
+    let t = Table::open(d.join("t")).unwrap();
+    for threads in [1, 3] {
+        let a = Assignment::parse(&format!("{}=A|+A", d.join("s").display()), 1).unwrap();
+        let h = combine(&[a], std::slice::from_ref(&t), &CombineOptions { histogram: Some(2..=50_000), table: true, threads }).unwrap();
+        let h = h[0].as_ref().unwrap();
+        assert_eq!((h.get(40_000), h.get(32_768), h.get(50_000)), (1, 0, 0), "threads {threads}");
+        let s = Table::open(d.join("s")).unwrap();
+        assert_eq!(s.get("aaaaa".parse().unwrap()), Some(32767));
+        // with the top at 32767 the sum is in the open top bin, as before
+        let a = Assignment::parse(&format!("{}=A|+A", d.join("s").display()), 1).unwrap();
+        let h = combine(&[a], std::slice::from_ref(&t), &CombineOptions { histogram: Some(2..=32_767), table: false, threads }).unwrap();
+        assert_eq!(h[0].as_ref().unwrap().get(32_767), 1);
+    }
+}
+
 /// Fuzz E1-E4, T2: FastK's messages and option handling in `mmkt compat`.
 #[test]
 fn shim_messages() {

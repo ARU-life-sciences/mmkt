@@ -81,7 +81,6 @@ use rayon::prelude::*;
 
 use crate::error::IoContext;
 use crate::fastk::ktab::{kmer_bytes, Stream, PART_HEADER};
-use crate::hist::MAX_COUNT;
 use crate::fastk::{begin_output, check_not_input, check_output_dir, fastk_path, ktab_paths, remove_stale_parts, write_atomic, FastkTable};
 use crate::hist::Histogram;
 use crate::kmer::{with_code, Code};
@@ -698,6 +697,27 @@ fn eval_count(t: &Node, cnt: &[i64], v: usize, gc: i64) -> i64 {
     }
 }
 
+/// The largest count an expression can yield (an input count is at most
+/// 65535). Sums (`|+`, `&+`) go past 32767, and FastK bins them where
+/// they fall: only the table entries are clipped.
+fn max_count(t: &Node) -> i64 {
+    match t {
+        Node::Num(..) => 1,
+        Node::Or(m, a, b) | Node::And(m, a, b) => {
+            let (x, y) = (max_count(a), max_count(b));
+            match m {
+                Modulator::Sum => x + y,
+                Modulator::One => x.max(y).max(1),
+                _ => x.max(y),
+            }
+        }
+        Node::Xor(a, b) => max_count(a).max(max_count(b)),
+        Node::Minus(a, _) | Node::Count(a, _) | Node::Gc(a, _) => max_count(a),
+        Node::Arg(_) => u16::MAX as i64,
+        Node::Const(c) => *c,
+    }
+}
+
 /// FastK's lower bound on the counts an expression yields (the output
 /// table's recorded minimum count), from the inputs' minimum counts.
 fn eval_minimums(t: &Node, mins: &[i64]) -> i64 {
@@ -838,8 +858,8 @@ impl Assignment {
 #[derive(Clone, Debug)]
 pub struct CombineOptions {
     /// Histogram range of each output's `NAME.hist` (Logex `-h`/`-H`;
-    /// [`MAX_COUNT`] or above for all); `None` writes none. The end entries
-    /// are open, as in every FastK histogram.
+    /// [`MAX_COUNT`](crate::hist::MAX_COUNT) or above for all); `None`
+    /// writes none. The end entries are open, as in every FastK histogram.
     pub histogram: Option<RangeInclusive<u32>>,
     /// Write each output's table (false = Logex `-H`: histograms only).
     pub table: bool,
@@ -1189,10 +1209,12 @@ fn combine_here<C: Code>(assignments: &[Assignment], tables: &[Table], opts: &Co
         }
     };
 
-    // Counts stop at 32767, so workers keep bins up to 32768 at most (all
-    // above are 0) and the full range is only made at the end: a huge
-    // -hL:H then costs one histogram, not one per worker and assignment.
-    let work_range = histogram.map(|(lo, hi)| (lo, hi.min(MAX_COUNT as u32 + 1)));
+    // Workers keep bins only up to one past the largest count an expression
+    // can give (all above are 0) and the full range is only made at the
+    // end: a huge -hL:H then costs one histogram, not one per worker and
+    // assignment.
+    let top = exprs.iter().map(|e| max_count(&e.root)).max().unwrap_or(0).clamp(0, u32::MAX as i64 - 1) as u32;
+    let work_range = histogram.map(|(lo, hi)| (lo, hi.min((top + 1).max(lo))));
     let hist_len = work_range.map_or(0, |(lo, hi)| (hi - lo) as usize + 3);
     // outputs: directories checked and old stubs removed before any work
     for a in assignments {

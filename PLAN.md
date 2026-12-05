@@ -460,9 +460,11 @@ otherwise identical. Regression tests: tests/regress.rs.
   whose index decreases (FastK lists garbage), parts of the wrong size.
 - A Logex or merge output that is one of the input tables (same file) is
   refused (FastK asks, then destroys the input); `-T` above 4096 is refused.
-- Logex keeps histogram bins only up to count 32768 per worker (counts stop
-  at 32767), so a huge `-hL:H` needs one histogram's memory; when even that
-  fails it says FastK's "Out of memory (Allocating histogram)".
+- Logex workers keep histogram bins only up to the largest count an
+  expression can give (a table's 65535, or the sum for `|+`/`&+`, which
+  Logex bins past 32767: only table entries are clipped), so a huge
+  `-hL:H` needs one histogram's memory; when even that fails it says
+  FastK's "Out of memory (Allocating histogram)".
 - `-c` and `-bc` (`--hoco`, `--skip`): FastK's results, except where its
   reader cuts a sequence. A record over 1 MB is cut into data blocks with a
   k-1 overlap and FastK skips the `-bc` prefix again at each cut, losing

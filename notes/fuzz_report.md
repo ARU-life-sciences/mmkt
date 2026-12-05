@@ -175,10 +175,12 @@ memory (Allocating histogram)` (then segfaults, its own bug); mmkt aborts with R
 allocation of 800000016 bytes failed` (SIGABRT, exit 134). `repro/logex_huge_hist_range/run.sh` shows
 all three under a 4 GB `ulimit -v`.
 
-Counts never exceed 32767 (Logex caps them, Logex.c:1143), so every bin above 32767 is zero. mmkt could
-keep bins only up to min(H, 32767) and write the zero tail when it writes the .hist (same bytes,
-bounded memory), allocate with `try_reserve_exact` and fail with FastK's message, and refuse an H
-beyond i32::MAX as FastK effectively does. The CLI fuzzer now skips Logex ranges above 10^6
+Table entries never exceed 32767 (Logex caps them, Logex.c:1143), but the histogram takes the
+expression's value unclipped, so a sum (`|+`, `&+`) of two counts can land in any bin up to 65534.
+mmkt could keep bins only up to the largest value an expression can give and write the zero tail
+when it writes the .hist (same bytes, bounded memory; done, see the k <= 64 results below),
+allocate with `try_reserve_exact` and fail with FastK's message, and refuse an H beyond i32::MAX as
+FastK effectively does. The CLI fuzzer now skips Logex ranges above 10^6
 (`known:huge-hist-range(skipped)`).
 
 ## Bad error messages and accepted invalid input
