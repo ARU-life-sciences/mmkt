@@ -81,8 +81,8 @@ read, never held whole; with -p it is read again for the profiles, a batch at a 
 (FastK's -M) bounds the memory counting takes, the program's own (32 MB) and the reader's buffers
 included: counts that would pass it are spilled to a
 temporary file in --tmp (FastK's -P) and merged back at the end, as the table is written. With -p
-the finished counts are held in memory as well, for the profiles: 7 bytes per distinct k-mer for
-k <= 23 and 11 above. Print the results with 'mmkt hist', 'mmkt table' and 'mmkt prof'. --hoco (FastK -c) homopolymer-
+the input is then profiled against the table on disk (a temporary one of every k-mer in --tmp if
+there is no table or it has a cutoff), so the profiles take about --mem too. Print the results with 'mmkt hist', 'mmkt table' and 'mmkt prof'. --hoco (FastK -c) homopolymer-
 compresses each sequence first, and --skip N (FastK -bc) ignores its first N bases (of the
 compressed sequence with --hoco); profiles are then of the changed sequences.
 
@@ -424,7 +424,7 @@ name). Scripts written for FastK work with 'mmkt compat <command>' in place of t
                                        <target> <source>[.hist|.ktab] ...
 
 As FastK, 'compat count' writes one table and profile part per thread (-T), k defaults to 40
-(mmkt's k is at most 32, so give -k), and -P is where temporary files go (counts past -M). Not supported: the -1 output, and Dazzler inputs. SAM, BAM and CRAM are read;
+(mmkt's k is at most 32, so give -k), and -P is where temporary files go (counts past -M, and the table -p needs). Not supported: the -1 output, and Dazzler inputs. SAM, BAM and CRAM are read;
 a CRAM's reference is found as FastK (htslib) finds it: by its @SQ UR tags, or in REF_PATH.
 
 Where FastK has a bug, mmkt gives the correct result instead (e.g. FastK's Fastmerge with two or
@@ -457,7 +457,7 @@ FastK option      mmkt count option
   -M<int>           --mem <GB>        (without it, 12 or 3/4 of the free memory if less)
   -T<int>           -T <N> --parts <N> (FastK writes one part file per thread)
   -v                -v
-  -P<dir>           --tmp <DIR>       (where counts past -M are spilled)
+  -P<dir>           --tmp <DIR>       (temporary files: counts past -M, -p's table)
   -c                --hoco            (homopolymer compression; also on 'mmkt profile')
   -bc<int>          --skip <N>        (first N bases ignored; also on 'mmkt profile')";
 

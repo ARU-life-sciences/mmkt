@@ -199,11 +199,37 @@ fn profile_slice<C: KmerCounts + ?Sized>(counts: &C, seq: &[u8], out: &mut [u16]
 /// bytes per k-mer for the queries; rounds over ranges of buckets bound the
 /// latter. Runs on the current rayon pool (the caller installs its own).
 pub(crate) fn profile_arena<C: KmerCounts + ?Sized>(counts: &C, seqs: &Sequences) -> Buf<u16> {
-    profile_arena_with(counts, seqs, TableReading::from_env())
+    profile_arena_with(counts, seqs, TableReading::from_env(), &mut Spare::default())
 }
 
-/// [`profile_arena`] with the way a table is read given.
-fn profile_arena_with<C: KmerCounts + ?Sized>(counts: &C, seqs: &Sequences, how: TableReading) -> Buf<u16> {
+/// The memory of a batch's profile and queries, kept for the next batch
+/// (by [`write_profiles_files`]): fresh memory costs a page fault for each
+/// 4 KB as it is first written, and at --mem 12 a batch writes 5 GB.
+#[derive(Default)]
+pub(crate) struct Spare {
+    prof: Option<Buf<u8>>,
+    queries: Option<Buf<u8>>,
+}
+
+impl Spare {
+    /// A buffer of `n` from `slot` (its contents as left), else a fresh
+    /// zeroed one with room for a later batch's few more.
+    fn take<T: Copy>(slot: &mut Option<Buf<u8>>, n: usize) -> (Buf<T>, bool) {
+        match slot.take().and_then(|b| b.reuse(n)) {
+            Some(b) => (b, true),
+            None => (Buf::<T>::zeroed(n + n / 16).reuse(n).unwrap_or_else(|| Buf::zeroed(n)), false),
+        }
+    }
+
+    /// Keeps a batch's profile for the next.
+    pub(crate) fn keep_prof(&mut self, prof: Buf<u16>) {
+        self.prof = prof.reuse(0);
+    }
+}
+
+/// [`profile_arena`] with the way a table is read given, and the memory
+/// of the last batch to reuse.
+fn profile_arena_with<C: KmerCounts + ?Sized>(counts: &C, seqs: &Sequences, how: TableReading, spare: &mut Spare) -> Buf<u16> {
     // u32 query words as the counter chooses them (k <= 23): half the
     // memory of u64 words (MMKT_WORDS=64) and as fast (2026-12, one round
     // of 2^14 buckets).
@@ -213,7 +239,7 @@ fn profile_arena_with<C: KmerCounts + ?Sized>(counts: &C, seqs: &Sequences, how:
         Some("32") => need <= 16,
         _ => need <= crate::count::U32_MAX_NEED,
     };
-    if words32 { profile_engine::<C, u32, 16>(counts, seqs, how) } else { profile_engine::<C, u64, 8>(counts, seqs, how) }
+    if words32 { profile_engine::<C, u32, 16>(counts, seqs, how, spare) } else { profile_engine::<C, u64, 8>(counts, seqs, how, spare) }
 }
 
 /// How the profile engine reads a FastK table ([`TableLookup`]). The
@@ -249,11 +275,15 @@ impl TableReading {
 /// Bytes of k-mer queries a profile round holds (fewer rounds are no faster).
 const PROFILE_MEMORY: usize = 4 << 30;
 
-fn profile_engine<C: KmerCounts + ?Sized, W: Word, const N: usize>(counts: &C, seqs: &Sequences, how: TableReading) -> Buf<u16> {
+fn profile_engine<C: KmerCounts + ?Sized, W: Word, const N: usize>(counts: &C, seqs: &Sequences, how: TableReading, spare: &mut Spare) -> Buf<u16> {
     let mut ph = Phases::new();
     let k = counts.k();
     let arena = seqs.arena();
-    let mut prof: Buf<u16> = Buf::zeroed(arena.len());
+    let (mut prof, reused) = Spare::take::<u16>(&mut spare.prof, arena.len());
+    if reused {
+        // positions without a k-mer are 0
+        prof.par_chunks_mut(1 << 20).for_each(|c| c.fill(0));
+    }
     let threads = rayon::current_num_threads();
     let lay = Layout::new(k, threads, seqs, W::BITS, counts.len() as u64);
     ph.mark("pass1");
@@ -266,7 +296,8 @@ fn profile_engine<C: KmerCounts + ?Sized, W: Word, const N: usize>(counts: &C, s
     let cap = (PROFILE_MEMORY as u64 / per).max(biggest);
     let rounds = lay.rounds(streams, cap);
     let most = rounds.iter().map(|r| r.2).max().unwrap_or(0);
-    let mut queries: Buf<W> = Buf::zeroed(most + N);
+    // (every query is written before it is read)
+    let (mut queries, _) = Spare::take::<W>(&mut spare.queries, most + N);
     // answers are u16s in the queries' memory: bucket j's start at u16
     // index ratio * starts[j]
     let ratio = std::mem::size_of::<W>() / 2;
@@ -338,6 +369,7 @@ fn profile_engine<C: KmerCounts + ?Sized, W: Word, const N: usize>(counts: &C, s
         });
         ph.mark("replay");
     }
+    spare.queries = queries.reuse(0);
     prof
 }
 
@@ -1035,8 +1067,9 @@ pub(crate) fn write_profiles_files<C: KmerCounts + ?Sized, P: AsRef<Path>>(
     // a record cut at a batch's end: its profile and bases so far, and the
     // bases the next batch repeats
     let mut carry: Option<(Vec<u16>, usize, usize)> = None;
+    let (how, mut spare) = (TableReading::from_env(), Spare::default());
     let mut take = |s: &Sequences, cut: bool| -> Result<()> {
-        let prof = pool.install(|| profile_arena(counts, s));
+        let prof = pool.install(|| profile_arena_with(counts, s, how, &mut spare));
         let n = s.len();
         let values = |r: usize| -> &[u16] {
             let len = s.get(r).len();
@@ -1050,6 +1083,7 @@ pub(crate) fn write_profiles_files<C: KmerCounts + ?Sized, P: AsRef<Path>>(
             bases += s.get(0).len() - keep;
             if cut && n == 1 {
                 carry = Some((v, bases, s.get(0).len().min(overlap)));
+                spare.keep_prof(prof);
                 return Ok(());
             }
             let mut e = Vec::with_capacity(v.len() / 8 + 4);
@@ -1063,6 +1097,7 @@ pub(crate) fn write_profiles_files<C: KmerCounts + ?Sized, P: AsRef<Path>>(
             let last = s.get(n - 1).len();
             carry = Some((values(n - 1).to_vec(), last, last.min(overlap)));
         }
+        spare.keep_prof(prof);
         Ok(())
     };
     let mut err = None;
@@ -1393,6 +1428,10 @@ mod tests {
             let seqs = Sequences::read_files_with(&[&path], &read).unwrap();
             for k in [5usize, 21] {
                 let counts = crate::Counter::new(k).unwrap().threads(3).count(&seqs).unwrap();
+                // and against the counts' table on disk
+                let tp = d.join(format!("t{k}"));
+                counts.write_table(&tp, &crate::TableOptions { min_count: 1, parts: 2, threads: 3 }).unwrap();
+                let table = crate::Table::open(&tp).unwrap();
                 for parts in [1usize, 3, 4] {
                     let tag = format!("hoco {hoco} skip {skip} k {k} parts {parts}");
                     let whole = d.join(format!("w{parts}"));
@@ -1409,6 +1448,11 @@ mod tests {
                         });
                         write_profiles_files(&counts, &[&path], &read, &streamed, parts, tally, batch, &pool).unwrap();
                         assert!(files(&streamed) == want, "{tag}, batches of {batch}: files differ");
+                    }
+                    for batch in [5_000usize, 70_000] {
+                        let streamed = d.join(format!("s{parts}"));
+                        write_profiles_files(&table, &[&path], &read, &streamed, parts, None, batch, &pool).unwrap();
+                        assert!(files(&streamed) == want, "{tag}, batches of {batch} against the table: files differ");
                     }
                 }
             }
@@ -1515,13 +1559,13 @@ mod tests {
             for queries in [some, many] {
                 let seqs: Sequences = queries.iter().map(|s| s.as_slice()).collect();
                 let want: Vec<u16> = crate::util::with_threads(threads, || {
-                    let p = profile_arena_with(&counts, &seqs, modes[0]);
+                    let p = profile_arena_with(&counts, &seqs, modes[0], &mut Spare::default());
                     // the table holds counts >= min_count only
                     p.iter().map(|&c| if c >= min_count { c } else { 0 }).collect()
                 })
                 .unwrap();
                 for how in modes {
-                    let got = crate::util::with_threads(threads, || profile_arena_with(&table, &seqs, how).to_vec()).unwrap();
+                    let got = crate::util::with_threads(threads, || profile_arena_with(&table, &seqs, how, &mut Spare::default()).to_vec()).unwrap();
                     assert!(got == want, "k {k}, {} queries, {threads} threads, {how:?}", seqs.len());
                 }
             }

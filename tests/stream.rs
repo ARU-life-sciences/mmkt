@@ -198,3 +198,54 @@ fn streamed_hoco_and_skip_equal_in_memory() {
     }
     std::fs::remove_dir_all(&d).unwrap();
 }
+
+/// Every file in `dir`, by name, as bytes.
+fn all_files(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut files: Vec<(String, Vec<u8>)> =
+        std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), std::fs::read(&p).unwrap())).collect();
+    files.sort();
+    files
+}
+
+#[test]
+fn profiled_against_the_table_equal_profiled_in_memory() {
+    // count -p with the counts written as a table as they are merged and
+    // the input profiled against it (a temporary table of every k-mer if
+    // none is asked for, or with a cutoff) gives the files of counting and
+    // profiling in memory, byte for byte, and leaves no temporary files
+    let d = dir("profiled");
+    let s = &mut 47u64;
+    let g = genome(s, 300_000);
+    std::fs::write(d.join("r.fq"), reads(s, &g, 8)).unwrap();
+    std::fs::write(d.join("small.fa"), b">a\nACGTACGTACGTTTGACCAGGT\n>b\nTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT\n").unwrap();
+    let paths = [d.join("small.fa"), d.join("r.fq")];
+    let opts = mmkt::ProfileOptions { parts: 3, threads: 3 };
+    let tmp = d.join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    for k in [17usize, 31] {
+        for table in [None, Some((1u16, 2usize)), Some((3, 3))] {
+            let tag = format!("k {k}, table {table:?}");
+            let t = table.map(|(min_count, parts)| TableOptions { min_count, parts, threads: 3 });
+            let (a, b) = (d.join("mem"), d.join("disk"));
+            for x in [&a, &b] {
+                let _ = std::fs::remove_dir_all(x);
+                std::fs::create_dir_all(x).unwrap();
+            }
+            let counts = Counter::new(k).unwrap().threads(3).memory(1 << 30).count_files_profiled(&paths, a.join("o"), &opts).unwrap();
+            counts.write_hist(a.join("o")).unwrap();
+            if let Some(t) = &t {
+                counts.write_table(a.join("o"), t).unwrap();
+            }
+            // 1 MB: batches of 128K-256K bases, so the counts end on disk
+            let h = Counter::new(k).unwrap().threads(3).memory(1 << 20).temp_dir(&tmp).count_files_profiled_to(&paths, b.join("o"), t.as_ref(), &opts).unwrap();
+            assert_eq!(&h, counts.histogram(), "{tag}");
+            let (want, got) = (all_files(&a), all_files(&b));
+            assert_eq!(got.iter().map(|f| &f.0).collect::<Vec<_>>(), want.iter().map(|f| &f.0).collect::<Vec<_>>(), "{tag}: files");
+            for ((name, gb), (_, wb)) in got.iter().zip(&want) {
+                assert!(gb == wb, "{tag}: {name} differs");
+            }
+            assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0, "{tag}: temporary files left");
+        }
+    }
+    std::fs::remove_dir_all(&d).unwrap();
+}

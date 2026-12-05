@@ -102,16 +102,20 @@ struct CountArgs {
     /// that would pass it are spilled to a temporary file (--tmp) and merged back at the end. The
     /// table is written as they are merged, never held, so the count, the program's own 32 MB and
     /// the reader's buffers included, takes about this much
-    /// however big the table. With -p the finished table is held in memory for the profiles: 7
-    /// bytes per distinct k-mer for k <= 23 and 11 above; if it cannot fit in the memory left,
-    /// the count stops with a message giving the memory it needs. Under LSF, the memory free is
-    /// the job's -M.
+    /// however big the table. With -p the input is then read again and profiled against the table
+    /// on disk (one of every k-mer, in --tmp, if there is no table or it has a cutoff), so the
+    /// profiles take about this much too. Only input that fits in one batch, or comes from stdin,
+    /// is profiled against counts held in memory; if those cannot fit in the memory left, the
+    /// count stops with a message giving the memory it needs. Under LSF, the memory free is the
+    /// job's -M.
     #[arg(long, value_name = "GB")]
     mem: Option<f64>,
-    /// Directory for the file counts are spilled to [default: $TMPDIR, else /tmp]
+    /// Directory for temporary files [default: $TMPDIR, else /tmp]
     ///
-    /// Only used when the counts pass --mem (FastK's -P). The file is removed as soon as it is
-    /// made, so nothing is left there however the count ends.
+    /// FastK's -P. Counts that would pass --mem are spilled to a file there, removed as soon as it
+    /// is made, so it is not left behind however the count ends. With -p and no table, or a table
+    /// with a cutoff, a table of every k-mer is written there for the profiles (as big as such a
+    /// table) and removed at the end.
     #[arg(long, value_name = "DIR")]
     tmp: Option<PathBuf>,
     /// Hidden part files the table and profiles are split into
@@ -995,27 +999,20 @@ pub(crate) fn count(
     // counted as it is read, never held whole; profiles read it again
     let parts = parts.unwrap_or(threads);
     let table = table.map(|min_count| TableOptions { min_count, parts, threads });
-    let (h, t2) = if profile {
-        let counts = counter.count_files_profiled(inputs, out, &ProfileOptions { parts, threads })?;
-        let t2 = Instant::now();
-        counts.write_hist(out)?;
-        if let Some(t) = &table {
-            counts.write_table(out, t)?;
-        }
-        (counts.histogram().clone(), Some(t2))
+    let h = if profile {
+        // the table written as it is merged, and the input profiled
+        // against it: the counts are never held while profiling
+        counter.count_files_profiled_to(inputs, out, table.as_ref(), &ProfileOptions { parts, threads })?
     } else {
         // the table written as it is merged, never held
-        (counter.count_files_to(inputs, out, table.as_ref())?, None)
+        counter.count_files_to(inputs, out, table.as_ref())?
     };
     let t3 = Instant::now();
     if verbose {
         let mut e = std::io::stderr().lock();
         let hoco = if io.hoco { "hoco-" } else { "" };
         writeln!(e, "mmkt: {} distinct {k}-{hoco}mers, {} instances", h.distinct(), h.instances())?;
-        let done = match t2 {
-            Some(t2) => format!("read, count and profile {:.2}s, write {:.2}s", (t2 - t0).as_secs_f64(), (t3 - t2).as_secs_f64()),
-            None => "read, count and write".into(),
-        };
+        let done = if profile { "read, count, profile and write" } else { "read, count and write" };
         writeln!(
             e,
             "mmkt: {done}, total {:.2}s on {threads} threads, peak memory {} (--mem {:.1})",

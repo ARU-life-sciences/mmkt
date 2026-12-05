@@ -14,12 +14,18 @@
 # `-`: no --mem, the default). ARGS are extra arguments, commas for spaces
 # (`-p,--parts,7`); with -p, the profiles' md5 is shown too. Binaries are
 # copied to node-local /tmp first, so give paths that stay put
-# (bench/out/perf/...).
+# (bench/out/perf/...). With HEAD=N in the environment, only the first N
+# reads are counted (copied to node-local /tmp first; 200000 reads are
+# 3.1 Gb, 457M distinct 31-mers).
 set -uo pipefail
 here=$(cd "$(dirname "$0")/../.." && pwd)
 T=$1; shift
 reads=$(readlink -f "$here/bench/data/real/reads.fa.gz")
 w=$(mktemp -d /tmp/mmkt-cr.XXXXXX); trap 'rm -rf "$w"' EXIT
+if [ -n "${HEAD:-}" ]; then
+  mmft head -n "$HEAD" "$reads" > "$w/head.fa" || exit 1
+  reads=$w/head.fa
+fi
 echo "host $(hostname) $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2), $T threads, reads $reads"
 for spec in "$@"; do
   [ "${spec%%:*}" = fastk ] && continue
