@@ -137,7 +137,7 @@ fn windows_refuse_bad_input() {
     assert!(windows_seqs(recs, &[a], &WindowOptions { window: 0, ..o }, &mut Vec::new()).is_err());
 }
 
-fn naive_sets(sets: &[Vec<Vec<u8>>], k: usize, lo: u16, hi: u16) -> Vec<HashMap<u64, u16>> {
+fn naive_sets(sets: &[Vec<Vec<u8>>], k: usize, lo: u16, hi: u16) -> Vec<HashMap<u128, u16>> {
     sets.iter()
         .map(|s| {
             let c = Counter::new(k).unwrap().count_seqs(s.iter().map(|x| x.as_slice())).unwrap();
@@ -173,7 +173,7 @@ fn shared_matches_naive_sets() {
             let opts = SharedOptions { min_count: lo, max_count: hi, threads: 3 };
             let s = shared(&named, &opts).unwrap();
             let want = naive_sets(&sets, k, lo.max(1), if hi == 0 { u16::MAX } else { hi });
-            let mut union: Vec<u64> = want.iter().flat_map(|m| m.keys().copied()).collect();
+            let mut union: Vec<u128> = want.iter().flat_map(|m| m.keys().copied()).collect();
             union.sort_unstable();
             union.dedup();
             assert_eq!(s.union(), union.len() as u64, "k{k} n{n} {lo}-{hi}");

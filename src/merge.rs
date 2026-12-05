@@ -72,6 +72,7 @@ use rayon::prelude::*;
 
 use crate::error::IoContext;
 use crate::fastk::ktab::{kmer_bytes, Stream};
+use crate::kmer::{with_code, Code};
 use crate::fastk::{begin_output, check_not_input, check_output_dir, fastk_path, ktab_paths, remove_stale_parts, write_atomic, FastkTable};
 use crate::hist::{Histogram, MAX_COUNT};
 use crate::{Error, Result, Table};
@@ -130,10 +131,13 @@ pub struct Merged {
 pub fn merge(target: impl AsRef<Path>, sources: &[Table], opts: &MergeOptions) -> Result<Merged> {
     let threads = crate::util::threads_or_default(opts.threads);
     let target = target.as_ref();
-    crate::util::with_threads(threads, || merge_here(target, sources, opts, threads))?
+    // k-mers decoded as codes of the first table's k (checked to be every
+    // table's below)
+    let k = sources.first().map_or(0, |t| t.k());
+    crate::util::with_threads(threads, || with_code!(k, C => merge_here::<C>(target, sources, opts, threads)))?
 }
 
-fn merge_here(target: &Path, tabs: &[Table], opts: &MergeOptions, threads: usize) -> Result<Merged> {
+fn merge_here<C: Code>(target: &Path, tabs: &[Table], opts: &MergeOptions, threads: usize) -> Result<Merged> {
     let roots: Vec<PathBuf> = tabs.iter().map(|t| strip_ext(t.as_fastk().path())).collect();
     if !opts.table && !opts.histogram {
         return Err(Error::Invalid("At least one of -h or -t must be set".into()));
@@ -211,7 +215,7 @@ fn merge_here(target: &Path, tabs: &[Table], opts: &MergeOptions, threads: usize
     .min(kbyte);
     let hbyte = kbyte - ibyte;
     let pad = 8 * kbyte as u32 - 2 * k as u32;
-    let prefix_of = move |x: u64| ((x << pad) >> (8 * hbyte)) as usize;
+    let prefix_of = move |x: C| ((x << pad) >> (8 * hbyte as u32)).index();
     let plen = fx[pivot].len();
     let ranges: Vec<Vec<u64>> = (0..=threads)
         .map(|t| {
@@ -221,8 +225,8 @@ fn merge_here(target: &Path, tabs: &[Table], opts: &MergeOptions, threads: usize
             } else if p == 0 {
                 vec![0; n]
             } else {
-                let x = fx[pivot].entry(p).0;
-                let boundary = ((prefix_of(x) as u64) << (8 * hbyte)) >> pad;
+                let x = fx[pivot].entry::<C>(p).0;
+                let boundary = (C::from_u64(prefix_of(x) as u64) << (8 * hbyte as u32)) >> pad;
                 fx.iter().map(|tab| tab.lower_bound(boundary)).collect()
             }
         })
@@ -256,7 +260,10 @@ fn merge_here(target: &Path, tabs: &[Table], opts: &MergeOptions, threads: usize
                         Some((p, c)) if *p == pre => *c += 1,
                         _ => out.runs.push((pre, 1)),
                     }
-                    w.push(&(x << pad).to_be_bytes()[8 - hbyte..], sum.min(MAX_COUNT as u64) as u16)?;
+                    let mut be = [0u8; 16];
+                    // SAFETY: be holds 16 bytes, at least C::BYTES
+                    unsafe { (x << pad).store_be(be.as_mut_ptr()) };
+                    w.push(&be[C::BYTES - hbyte..C::BYTES], sum.min(MAX_COUNT as u64) as u16)?;
                     // a new part once the largest table's cursor passes
                     // the part's share of it (as Fastmerge)
                     if piv >= pend && npr < per {
@@ -376,14 +383,14 @@ impl PartWriter {
 /// Merges entries `from[i]..to[i]` of every table in k-mer order, calling
 /// `out(kmer, summed count, sum of the counts below 32767, index of the
 /// pivot table's first entry >= kmer)` for each distinct k-mer.
-fn merge_range(
+fn merge_range<C: Code>(
     tabs: &[&FastkTable],
     from: &[u64],
     to: &[u64],
     pivot: usize,
-    mut out: impl FnMut(u64, u64, u64, u64) -> Result<()>,
+    mut out: impl FnMut(C, u64, u64, u64) -> Result<()>,
 ) -> Result<()> {
-    let mut cur: Vec<Stream> = (0..tabs.len()).map(|i| Stream::new(tabs[i], from[i], to[i])).collect();
+    let mut cur: Vec<Stream<C>> = (0..tabs.len()).map(|i| Stream::new(tabs[i], from[i], to[i])).collect();
     let small = |c: u16| if c < MAX_COUNT { c as u64 } else { 0 };
     if cur.len() == 2 {
         // two tables: a plain two-way merge

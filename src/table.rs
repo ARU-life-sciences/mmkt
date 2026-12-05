@@ -10,7 +10,8 @@ use rayon::prelude::*;
 use crate::error::IoContext;
 use crate::fastk::ktab::Stream;
 use crate::fastk::{split_name, FastkTable};
-use crate::kmer::{Kmer, ENCODE};
+use crate::kmer::{push_bases, with_code, Code, Kmer, ENCODE};
+use crate::radix::Word;
 use crate::profile::{ProfileOptions, SegmentBuf};
 use crate::util::comma;
 use crate::{Error, Result, MAX_COUNT};
@@ -20,8 +21,8 @@ impl crate::KmerCounts for Table {
         self.inner.k()
     }
     #[inline]
-    fn count_bits(&self, canonical: u64) -> u16 {
-        self.inner.count_bits(canonical)
+    fn count_bits(&self, canonical: u128) -> u16 {
+        with_code!(self.k(), C => self.inner.count_bits(C::from_u128(canonical)))
     }
     fn len(&self) -> usize {
         self.inner.len() as usize
@@ -29,21 +30,37 @@ impl crate::KmerCounts for Table {
 }
 
 impl crate::profile::Sealed for Table {
-    fn segment<'a>(&'a self, lo: u64, last: u64, buf: &'a mut SegmentBuf) -> (&'a [u64], &'a [u16]) {
+    fn count_many64(&self, kmers: &[u64], out: &mut [u16]) {
+        for (o, &x) in out.iter_mut().zip(kmers) {
+            *o = self.inner.count_bits(x);
+        }
+    }
+
+    fn segment64<'a>(&'a self, lo: u64, last: u64, buf: &'a mut SegmentBuf<u64>) -> (&'a [u64], &'a [u16]) {
+        self.segment(lo, last, buf)
+    }
+
+    fn segment128<'a>(&'a self, lo: u128, last: u128, buf: &'a mut SegmentBuf<u128>) -> (&'a [u128], &'a [u16]) {
+        self.segment(lo, last, buf)
+    }
+
+    fn fastk(&self) -> Option<&FastkTable> {
+        Some(&self.inner)
+    }
+}
+
+impl Table {
+    /// The k-mers with codes in `lo..=last` and their counts, decoded
+    /// into `buf`.
+    fn segment<'a, C: Code>(&'a self, lo: C, last: C, buf: &'a mut SegmentBuf<C>) -> (&'a [C], &'a [u16]) {
         let t = &self.inner;
-        let k = t.k();
-        let top = if k == 32 { u64::MAX } else { (1u64 << (2 * k)) - 1 };
         let i = t.lower_bound(lo);
-        let j = if last >= top { t.len() } else { t.lower_bound(last + 1) };
+        let j = if last >= C::mask(t.k()) { t.len() } else { t.lower_bound(last + C::from_u64(1)) };
         buf.clear();
         t.decode_into(i, j, &mut buf.kmers, &mut buf.counts);
         // segments are read once each, in order: keep RSS down
         t.release(i, j);
         (&buf.kmers, &buf.counts)
-    }
-
-    fn fastk(&self) -> Option<&FastkTable> {
-        Some(&self.inner)
     }
 }
 
@@ -160,14 +177,14 @@ impl Table {
     /// If `kmer.k()` is not the table's k.
     pub fn get(&self, kmer: Kmer) -> Option<u16> {
         assert_eq!(kmer.k(), self.k(), "k-mer length differs from the table's k");
-        self.inner.get(kmer.canonical().bits())
+        with_code!(self.k(), C => self.inner.get(kmer.canonical().code::<C>()))
     }
 
     /// The `i`th k-mer in table order (0-based) and its count; `None` if
     /// `i >= len()`.
     pub fn entry(&self, i: usize) -> Option<(Kmer, u16)> {
         (i < self.len()).then(|| {
-            let (x, c) = self.inner.entry(i as u64);
+            let (x, c) = self.inner.entry::<u128>(i as u64);
             (Kmer::from_bits(x, self.k()), c)
         })
     }
@@ -212,7 +229,7 @@ impl Table {
             return Err(Error::Invalid(format!("prefix {prefix} is longer than the table's k ({k})")));
         }
         let at = |code: &[u8]| {
-            let bits = code.iter().fold(0u64, |a, &c| (a << 2) | c as u64) << (2 * (k - code.len()));
+            let bits = code.iter().fold(0u128, |a, &c| (a << 2) | c as u128) << (2 * (k - code.len()));
             self.lower_bound(Kmer::from_bits(bits, k))
         };
         let start = at(&code);
@@ -241,7 +258,7 @@ impl Table {
     pub fn range(&self, range: impl RangeBounds<usize>) -> impl Iterator<Item = (Kmer, u16)> + '_ {
         let k = self.k();
         let r = self.clip(range);
-        self.inner.range(r.start as u64, r.end as u64).map(move |(x, c)| (Kmer::from_bits(x, k), c))
+        self.inner.range::<u128>(r.start as u64, r.end as u64).map(move |(x, c)| (Kmer::from_bits(x, k), c))
     }
 
     /// `range` as indices within the table.
@@ -268,6 +285,11 @@ impl Table {
     /// whose `install` it is called in. (A quick sum, so it takes no
     /// thread count.)
     pub fn instances(&self) -> u64 {
+        with_code!(self.k(), C => self.instances_as::<C>())
+    }
+
+    /// [`Table::instances`], decoding the k-mers as `C` codes.
+    fn instances_as<C: Code>(&self) -> u64 {
         let f = &*self.inner;
         let n = f.len();
         let chunks = (n >> 20).clamp(1, 4096);
@@ -275,7 +297,7 @@ impl Table {
             .into_par_iter()
             .map(|c| {
                 let (a, b) = (n * c / chunks, n * (c + 1) / chunks);
-                let mut s = Stream::new(f, a, b);
+                let mut s = Stream::<C>::new(f, a, b);
                 let mut sum = 0u64;
                 while s.live() {
                     sum += s.head().1 as u64;
@@ -382,7 +404,11 @@ pub enum TableStyle {
 /// ```
 pub fn print_table(w: &mut impl Write, table: &Table, range: impl RangeBounds<usize>, min_count: u16, style: TableStyle) -> Result<()> {
     let r = table.clip(range);
-    let (bidx, eidx) = (r.start as u64, r.end as u64);
+    with_code!(table.k(), C => print_range::<C>(w, table, r.start as u64, r.end as u64, min_count, style))
+}
+
+/// [`print_table`] of entries `bidx..eidx`, decoded as `C` codes.
+fn print_range<C: Code>(w: &mut impl Write, table: &Table, bidx: u64, eidx: u64, min_count: u16, style: TableStyle) -> Result<()> {
     let cut = min_count as u32;
     let out = Path::new("<stdout>");
     let mut w = std::io::BufWriter::with_capacity(1 << 20, w);
@@ -390,8 +416,8 @@ pub fn print_table(w: &mut impl Write, table: &Table, range: impl RangeBounds<us
     let mut line = Vec::with_capacity(k + 32);
     match style {
         TableStyle::Check => {
-            let mut last: Option<u64> = None;
-            for (i, (x, _)) in table.as_fastk().range(bidx, eidx).enumerate() {
+            let mut last: Option<C> = None;
+            for (i, (x, _)) in table.as_fastk().range::<C>(bidx, eidx).enumerate() {
                 if let Some(l) = last {
                     if x <= l {
                         writeln!(w, "\nOut of Order at entry {}", bidx + i as u64).at(out)?;
@@ -403,11 +429,10 @@ pub fn print_table(w: &mut impl Write, table: &Table, range: impl RangeBounds<us
             write!(w, "\nTable is OK\n").at(out)?;
         }
         TableStyle::Ascii => {
-            for (x, c) in table.as_fastk().range(bidx, eidx) {
+            for (x, c) in table.as_fastk().range::<C>(bidx, eidx) {
                 if c as u32 >= cut {
                     line.clear();
-                    line.resize(k, 0);
-                    Kmer::from_bits(x, k).write_bases(&mut line);
+                    push_bases(&mut line, x, k);
                     line.push(b'\t');
                     line.extend_from_slice(itoa(c as u64).as_bytes());
                     line.push(b'\n');
@@ -421,9 +446,9 @@ pub fn print_table(w: &mut impl Write, table: &Table, range: impl RangeBounds<us
                 write!(w, " occuring {}-or-more times", table.min_count()).at(out)?;
             }
             writeln!(w).at(out)?;
-            for (i, (x, c)) in table.as_fastk().range(bidx, eidx).enumerate() {
+            for (i, (x, c)) in table.as_fastk().range::<C>(bidx, eidx).enumerate() {
                 if c as u32 >= cut {
-                    writeln!(w, " {:9}: {} = {:5}", bidx + i as u64, Kmer::from_bits(x, k), c).at(out)?;
+                    writeln!(w, " {:9}: {} = {:5}", bidx + i as u64, Kmer::of_code(x, k), c).at(out)?;
                 }
             }
         }

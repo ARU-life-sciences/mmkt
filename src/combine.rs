@@ -84,6 +84,7 @@ use crate::fastk::ktab::{kmer_bytes, Stream, PART_HEADER};
 use crate::hist::MAX_COUNT;
 use crate::fastk::{begin_output, check_not_input, check_output_dir, fastk_path, ktab_paths, remove_stale_parts, write_atomic, FastkTable};
 use crate::hist::Histogram;
+use crate::kmer::{with_code, Code};
 use crate::{Error, Result, Table};
 
 /// Most tables one Logex run takes.
@@ -913,17 +914,18 @@ impl UnitOut {
     /// bytes, without its index bytes (its last `hbyte` bytes,
     /// big-endian), then the count.
     #[inline]
-    fn push(&mut self, left: u64, count: u16, hbyte: usize) {
-        let v = left.checked_shl(64 - 8 * hbyte as u32).unwrap_or(0);
+    fn push<C: Code>(&mut self, left: C, count: u16, hbyte: usize) {
+        let s = C::BITS - 8 * hbyte as u32;
+        let v = if s >= C::BITS { C::default() } else { left << s };
         let len = self.buf.len();
-        if self.buf.capacity() - len < 16 {
+        if self.buf.capacity() - len < 32 {
             self.buf.reserve(Self::FLUSH);
         }
-        // SAFETY: 10 bytes from len are within the capacity (16 spare);
-        // the first len + hbyte + 2 are initialised.
+        // SAFETY: C::BYTES + 1 bytes from len (hbyte < C::BYTES) are within
+        // the capacity (32 spare); the first len + hbyte + 2 are initialised.
         unsafe {
             let p = self.buf.as_mut_ptr().add(len);
-            (p as *mut [u8; 8]).write_unaligned(v.to_be_bytes());
+            v.store_be(p);
             (p.add(hbyte) as *mut [u8; 2]).write_unaligned(count.to_le_bytes());
             self.buf.set_len(len + hbyte + 2);
         }
@@ -1057,10 +1059,13 @@ impl OutCtx<'_> {
 /// give (Logex does the same). See the [module docs](self) for an example.
 pub fn combine(assignments: &[Assignment], tables: &[Table], opts: &CombineOptions) -> Result<Vec<Option<Histogram>>> {
     let threads = crate::util::threads_or_default(opts.threads);
-    crate::util::with_threads(threads, || combine_here(assignments, tables, opts, threads))?
+    // k-mers decoded as codes of the first table's k (checked to be every
+    // table's below)
+    let k = tables.first().map_or(0, |t| t.k());
+    crate::util::with_threads(threads, || with_code!(k, C => combine_here::<C>(assignments, tables, opts, threads)))?
 }
 
-fn combine_here(assignments: &[Assignment], tables: &[Table], opts: &CombineOptions, threads: usize) -> Result<Vec<Option<Histogram>>> {
+fn combine_here<C: Code>(assignments: &[Assignment], tables: &[Table], opts: &CombineOptions, threads: usize) -> Result<Vec<Option<Histogram>>> {
     let histogram = opts.histogram.as_ref().map(|r| (*r.start(), *r.end()));
     let n = tables.len();
     if assignments.is_empty() {
@@ -1108,8 +1113,8 @@ fn combine_here(assignments: &[Assignment], tables: &[Table], opts: &CombineOpti
     let hbyte = kbyte - ibyte;
     let ebyte = hbyte + 2;
     let pad = 8 * kbyte as u32 - 2 * k as u32;
-    let prefix_of = |x: u64| ((x << pad) >> (8 * hbyte)) as usize;
-    let boundary_at = |p: usize| fx.iter().map(|tab| tab.lower_bound((p as u64) << (8 * hbyte) >> pad)).collect::<Vec<u64>>();
+    let prefix_of = |x: C| ((x << pad) >> (8 * hbyte as u32)).index();
+    let boundary_at = |p: usize| fx.iter().map(|tab| tab.lower_bound(C::from_u64(p as u64) << (8 * hbyte as u32) >> pad)).collect::<Vec<u64>>();
     let ixlen = 1usize << (8 * ibyte);
     let mut ranges = vec![vec![0u64; n]; threads + 1];
     let mut pfx = vec![0usize; threads + 1];
@@ -1235,7 +1240,7 @@ fn combine_here(assignments: &[Assignment], tables: &[Table], opts: &CombineOpti
         .with_max_len(1)
         .map(|w| {
             let mut hist = vec![vec![0i64; hist_len]; exprs.len()];
-            let mut cur: Vec<Stream> = fx.iter().map(|t| Stream::new(t, 0, 0).own_files()).collect();
+            let mut cur: Vec<Stream<C>> = fx.iter().map(|t| Stream::new(t, 0, 0).own_files()).collect();
             let mut outs: Vec<UnitOut> = (0..nout).map(|_| UnitOut::default()).collect();
             let (mut done, mut busy) = (0usize, 0f64);
             while let Some(u) = take(w).filter(|_| !ctx.failed.load(Ordering::Relaxed)) {
@@ -1386,15 +1391,15 @@ fn any_logic(exprs: &[&Expr], n: usize) -> Vec<bool> {
 /// k-mer. `any` is [`any_logic`]; `need_gc`, whether an expression needs
 /// GC percents.
 #[allow(clippy::too_many_arguments)]
-fn merge_range(
-    cur: &mut [Stream],
+fn merge_range<C: Code>(
+    cur: &mut [Stream<C>],
     from: &[u64],
     to: &[u64],
     exprs: &[&Expr],
     any: &[bool],
     need_gc: bool,
     k: usize,
-    mut out: impl FnMut(usize, u64, i64) -> Result<()>,
+    mut out: impl FnMut(usize, C, i64) -> Result<()>,
 ) -> Result<()> {
     let n = cur.len();
     for (i, c) in cur.iter_mut().enumerate() {
@@ -1402,7 +1407,7 @@ fn merge_range(
     }
     let mut cnt = [0i64; MAX_TABLES + 1];
     // the outputs of k-mer x, in the tables of mask v with counts cnt
-    let mut emit = |v: usize, x: u64, cnt: &[i64]| -> Result<()> {
+    let mut emit = |v: usize, x: C, cnt: &[i64]| -> Result<()> {
         let gc = if need_gc { gc_percent(x, k) } else { 0 };
         for (a, e) in exprs.iter().enumerate() {
             if !e.logic[v] {
@@ -1453,7 +1458,7 @@ fn merge_range(
         return Ok(());
     }
     loop {
-        let mut best = u64::MAX;
+        let mut best = !C::default();
         let mut v = 0usize;
         for (i, c) in cur.iter().enumerate() {
             if c.live() {
@@ -1484,10 +1489,8 @@ fn merge_range(
 }
 
 /// GC percent of a k-mer, rounded down (as Logex).
-fn gc_percent(x: u64, k: usize) -> i64 {
-    let m = if k == 32 { u64::MAX } else { (1u64 << (2 * k)) - 1 };
-    let gc = ((x ^ (x >> 1)) & 0x5555_5555_5555_5555 & m).count_ones() as i64;
-    100 * gc / k as i64
+fn gc_percent<C: Code>(x: C, k: usize) -> i64 {
+    100 * x.gc() as i64 / k as i64
 }
 
 #[cfg(test)]
@@ -1574,8 +1577,14 @@ mod tests {
     #[test]
     fn gc() {
         // acgt: c and g are GC
-        assert_eq!(gc_percent(0b00_01_10_11, 4), 50);
-        assert_eq!(gc_percent(0b01_01_01_01_01, 5), 100);
-        assert_eq!(gc_percent(0, 5), 0);
+        assert_eq!(gc_percent(0b00_01_10_11u64, 4), 50);
+        assert_eq!(gc_percent(0b01_01_01_01_01u64, 5), 100);
+        assert_eq!(gc_percent(0u64, 5), 0);
+        // 40 bases, c then t alternating: half GC; all g: 100
+        let ct = (0..20).fold(0u128, |a, _| (a << 4) | 0b01_11);
+        assert_eq!(gc_percent(ct, 40), 50);
+        assert_eq!(gc_percent(u128::MAX / 3 * 2 >> 48, 40), 100);
+        assert_eq!(gc_percent(u128::MAX / 3 * 2, 64), 100);
+        assert_eq!(gc_percent(u128::MAX, 63), 0);
     }
 }

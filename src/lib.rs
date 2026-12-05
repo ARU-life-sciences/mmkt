@@ -41,7 +41,7 @@
 //! input table that is also an output; mmkt reads the record, writes empty
 //! outputs, and refuses the output name. They are listed in the
 //! repository's `PLAN.md` ("Deliberate differences from FastK"). Not yet
-//! supported: Dazzler database input, 1-code output (`-1`), and k above 32.
+//! supported: Dazzler database input, and 1-code output (`-1`).
 //!
 //! ## FastK programs, mmkt commands and this library
 //!
@@ -77,7 +77,7 @@
 //!   ([`Kmer::canonical`]);
 //! - counts are clipped at [`MAX_COUNT`] (32,767); the histogram keeps the
 //!   total number of instances of clipped k-mers;
-//! - k is from [`MIN_K`] (5) to [`MAX_K`] (32);
+//! - k is from [`MIN_K`] (5) to [`MAX_K`] (64);
 //! - k-mers are printed in lower case.
 //!
 //! FastK's `-c` and `-bc` change the sequences before they are counted or
@@ -166,9 +166,9 @@
 //! ```
 //! use mmkt::{Counter, Error, Table};
 //!
-//! let e = Counter::new(40).unwrap_err();
-//! assert!(matches!(e, Error::BadK { k: 40, min: 5, max: 32 }));
-//! assert_eq!(e.to_string(), "k = 40 is not supported: k must be in 5..=32");
+//! let e = Counter::new(65).unwrap_err();
+//! assert!(matches!(e, Error::BadK { k: 65, min: 5, max: 64 }));
+//! assert_eq!(e.to_string(), "k = 65 is not supported: k must be in 5..=64");
 //!
 //! match Table::open("no/such/table") {
 //!     Err(Error::Io { path, .. }) => assert_eq!(path, std::path::Path::new("no/such/table.ktab")),

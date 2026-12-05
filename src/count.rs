@@ -46,8 +46,8 @@ use spill::Spill;
 
 use crate::fastk::ktab::{write_ktab, Chunk, Keys, KtabStream, Piece};
 use crate::hist::{Histogram, MAX_COUNT};
-use crate::kmer::{check_k, for_each_canonical, Kmer};
-use crate::radix::{leaf_sort, msd_sort, split_into, Word, LEAF_MAX};
+use crate::kmer::{check_k, for_each_canonical, with_code, Code, Kmer};
+use crate::radix::{leaf_sort, low, msd_sort, split_into, Word, LEAF_MAX};
 use crate::scatter::{env_bits, plan, Combiner, Phases, Seg};
 use crate::util::{default_threads, prefetch, Buf, SyncPtr};
 use crate::profile::ProfileOptions;
@@ -123,7 +123,7 @@ pub struct Counter {
 }
 
 impl Counter {
-    /// A counter for k-mers of length `k` (5..=32), on all available
+    /// A counter for k-mers of length `k` (5..=64), on all available
     /// threads, with [`default_memory`].
     pub fn new(k: usize) -> Result<Counter> {
         check_k(k)?;
@@ -318,12 +318,13 @@ impl Counter {
 
     /// Counts files as they are read; also returns their records and bases.
     fn streamed<P: AsRef<Path>>(&self, paths: &[P], opts: &crate::ReadOptions, pool: &rayon::ThreadPool, ending: Ending) -> Result<(Ended, crate::seqs::Tally)> {
-        let (words32, mode) = choose(self.k);
-        let temp = self.temp();
-        if words32 {
-            count_streamed::<u32, 16, P>(self.k, Budget::new(self.memory, 4), &temp, mode, paths, opts, pool, ending)
-        } else {
-            count_streamed::<u64, 8, P>(self.k, Budget::new(self.memory, 8), &temp, mode, paths, opts, pool, ending)
+        let (words, mode) = choose(self.k);
+        let (k, temp, m) = (self.k, self.temp(), self.memory);
+        match words {
+            WordSize::W32 => count_streamed::<u64, u32, 16, P>(k, Budget::new(m, 4), &temp, mode, paths, opts, pool, ending),
+            WordSize::W64 if k <= 32 => count_streamed::<u64, u64, 8, P>(k, Budget::new(m, 8), &temp, mode, paths, opts, pool, ending),
+            WordSize::W64 => count_streamed::<u128, u64, 8, P>(k, Budget::new(m, 8), &temp, mode, paths, opts, pool, ending),
+            WordSize::W128 => count_streamed::<u128, u128, 4, P>(k, Budget::new(m, 16), &temp, mode, paths, opts, pool, ending),
         }
     }
 
@@ -457,12 +458,13 @@ impl Counter {
 
     /// Counts sequences held in memory (on the current pool).
     fn in_memory(&self, seqs: Input) -> Result<Counts> {
-        let (words32, mode) = choose(self.k);
-        let temp = self.temp();
-        if words32 {
-            engine::<u32, 16>(self.k, self.threads, seqs, Budget::new(self.memory, 4), &temp, mode)
-        } else {
-            engine::<u64, 8>(self.k, self.threads, seqs, Budget::new(self.memory, 8), &temp, mode)
+        let (words, mode) = choose(self.k);
+        let (k, t, temp, m) = (self.k, self.threads, self.temp(), self.memory);
+        match words {
+            WordSize::W32 => engine::<u64, u32, 16>(k, t, seqs, Budget::new(m, 4), &temp, mode),
+            WordSize::W64 if k <= 32 => engine::<u64, u64, 8>(k, t, seqs, Budget::new(m, 8), &temp, mode),
+            WordSize::W64 => engine::<u128, u64, 8>(k, t, seqs, Budget::new(m, 8), &temp, mode),
+            WordSize::W128 => engine::<u128, u128, 4>(k, t, seqs, Budget::new(m, 16), &temp, mode),
         }
     }
 
@@ -496,12 +498,13 @@ impl Counter {
     }
 }
 
-/// Distinct k-mers stored as the bits below their bucket: `u32` words when
-/// those fit, else `u64`.
+/// Distinct k-mers stored as the bits below their bucket, in the words
+/// [`word_size`] chooses.
 #[derive(Clone)]
 enum Words {
     U32(Buf<u32>),
     U64(Buf<u64>),
+    U128(Buf<u128>),
 }
 
 /// Evaluates `$body` with `$ks` bound to the words' buffer, whichever type.
@@ -510,6 +513,7 @@ macro_rules! with_words {
         match $w {
             Words::U32($ks) => $body,
             Words::U64($ks) => $body,
+            Words::U128($ks) => $body,
         }
     };
 }
@@ -528,15 +532,15 @@ impl Storable for u64 {
         Words::U64(b)
     }
 }
-
-#[inline(always)]
-pub(crate) fn low_mask(bits: u32) -> u64 {
-    if bits == 0 { 0 } else { u64::MAX >> (64 - bits) }
+impl Storable for u128 {
+    fn wrap(b: Buf<u128>) -> Words {
+        Words::U128(b)
+    }
 }
 
 #[inline]
-fn find<W: Word>(ks: &[W], x: u64) -> Option<usize> {
-    ks.binary_search(&W::from_u64(x)).ok()
+fn find<W: Word>(ks: &[W], x: W) -> Option<usize> {
+    ks.binary_search(&x).ok()
 }
 
 /// The counted k-mers of a data set: every distinct canonical k-mer with its
@@ -614,13 +618,14 @@ impl Counts {
     /// If `kmer.k()` is not the counts' k.
     pub fn get(&self, kmer: Kmer) -> Option<u16> {
         assert_eq!(kmer.k(), self.k, "k-mer length differs from the counts' k");
-        self.position(kmer.canonical().bits()).map(|i| self.counts[i])
+        with_code!(self.k, C => self.position(kmer.canonical().code::<C>())).map(|i| self.counts[i])
     }
 
-    /// Count of a k-mer given as the bits of its canonical form; 0 if absent.
+    /// Count of a k-mer given as the code of its canonical form (of any
+    /// [`Code`] type that holds it); 0 if absent.
     #[inline]
-    pub(crate) fn lookup_bits(&self, bits: u64) -> u16 {
-        self.position(bits).map_or(0, |i| self.counts[i])
+    pub(crate) fn lookup<C: Code>(&self, x: C) -> u16 {
+        self.position(x).map_or(0, |i| self.counts[i])
     }
 
     /// Bits below the bucket.
@@ -630,16 +635,16 @@ impl Counts {
     }
 
     #[inline]
-    fn position(&self, bits: u64) -> Option<usize> {
-        let (lo, hi) = self.slot_range(bits);
-        let suffix = bits & low_mask(self.shift());
-        with_words!(&self.kmers, ks => find(&ks[lo..hi], suffix)).map(|i| lo + i)
+    fn position<C: Code>(&self, x: C) -> Option<usize> {
+        let (lo, hi) = self.slot_range(x);
+        let suffix = x & low::<C>(self.shift());
+        with_words!(&self.kmers, ks => find(&ks[lo..hi], suffix.word())).map(|i| lo + i)
     }
 
-    /// The range of `kmers` that holds `bits` if it is present.
+    /// The range of `kmers` that holds `x` if it is present.
     #[inline]
-    fn slot_range(&self, bits: u64) -> (usize, usize) {
-        let slot = (bits >> (2 * self.k as u32 - self.ibits)) as usize;
+    fn slot_range<C: Code>(&self, x: C) -> (usize, usize) {
+        let slot = (x >> (2 * self.k as u32 - self.ibits)).index();
         let per_bucket = 1usize << (self.ibits - self.bbits);
         let base = self.start[slot / per_bucket];
         let lo = if slot & (per_bucket - 1) == 0 { 0 } else { self.ends[slot - 1] as usize };
@@ -648,9 +653,9 @@ impl Counts {
 
     /// The `i`th distinct k-mer of bucket `b`.
     #[inline]
-    fn kmer_at(&self, b: usize, i: usize) -> u64 {
-        let base = (b as u64) << self.shift();
-        base | with_words!(&self.kmers, ks => ks[self.start[b] + i].to_u64())
+    fn kmer_at<C: Code>(&self, b: usize, i: usize) -> C {
+        let base = C::from_u64(b as u64) << self.shift();
+        base | with_words!(&self.kmers, ks => C::of_word(ks[self.start[b] + i]))
     }
 
     /// The profile of every sequence of `seqs` against these counts
@@ -684,8 +689,9 @@ impl Counts {
         })
     }
 
-    /// The table as consecutive sorted pieces, one per non-empty bucket.
-    pub(crate) fn pieces(&self) -> Vec<Piece<'_>> {
+    /// The table as consecutive sorted pieces, one per non-empty bucket,
+    /// with codes of type `C`.
+    pub(crate) fn pieces<C: Code>(&self) -> Vec<Piece<'_, C>> {
         let sh = self.shift();
         (0..self.start.len())
             .filter(|&b| self.len[b] > 0)
@@ -694,8 +700,9 @@ impl Counts {
                 let keys = match &self.kmers {
                     Words::U32(ks) => Keys::U32(&ks[r.clone()]),
                     Words::U64(ks) => Keys::U64(&ks[r.clone()]),
+                    Words::U128(ks) => Keys::U128(&ks[r.clone()]),
                 };
-                Piece { base: (b as u64) << sh, keys, counts: &self.counts[r] }
+                Piece { base: C::from_u64(b as u64) << sh, keys, counts: &self.counts[r] }
             })
             .collect()
     }
@@ -731,8 +738,10 @@ impl Counts {
     /// ```
     pub fn write_table(&self, prefix: impl AsRef<Path>, opts: &TableOptions) -> Result<PathBuf> {
         let prefix = prefix.as_ref();
-        let pieces = self.pieces();
-        crate::util::with_threads(opts.threads, || write_ktab(prefix, self.k, &pieces, opts.min_count.max(1), opts.parts))??;
+        with_code!(self.k, C => {
+            let pieces = self.pieces::<C>();
+            crate::util::with_threads(opts.threads, || write_ktab(prefix, self.k, &pieces, opts.min_count.max(1), opts.parts))??;
+        });
         Ok(crate::fastk::ktab_paths(prefix, 1).0)
     }
 }
@@ -768,15 +777,16 @@ impl crate::KmerCounts for Counts {
     }
 
     #[inline]
-    fn count_bits(&self, canonical: u64) -> u16 {
-        self.lookup_bits(canonical)
+    fn count_bits(&self, canonical: u128) -> u16 {
+        with_code!(self.k, C => self.lookup(C::from_u128(canonical)))
     }
 
     fn len(&self) -> usize {
         self.distinct
     }
 
-    fn count_many(&self, kmers: &[u64], out: &mut [u16]) {
+    fn count_many(&self, kmers: &[u128], out: &mut [u16]) {
+        // (the lookups take codes of any width that holds the k-mers)
         self.lookup_many(kmers, out)
     }
 }
@@ -786,22 +796,38 @@ impl crate::profile::Sealed for Counts {
         Some(self)
     }
 
-    fn segment<'a>(&'a self, lo: u64, last: u64, buf: &'a mut crate::profile::SegmentBuf) -> (&'a [u64], &'a [u16]) {
+    fn count_many64(&self, kmers: &[u64], out: &mut [u16]) {
+        self.lookup_many(kmers, out)
+    }
+
+    fn segment64<'a>(&'a self, lo: u64, last: u64, buf: &'a mut crate::profile::SegmentBuf<u64>) -> (&'a [u64], &'a [u16]) {
+        self.segment(lo, last, buf)
+    }
+
+    fn segment128<'a>(&'a self, lo: u128, last: u128, buf: &'a mut crate::profile::SegmentBuf<u128>) -> (&'a [u128], &'a [u16]) {
+        self.segment(lo, last, buf)
+    }
+}
+
+impl Counts {
+    /// The k-mers with codes in `lo..=last` and their counts, copied into
+    /// `buf`.
+    fn segment<'a, C: Code>(&'a self, lo: C, last: C, buf: &'a mut crate::profile::SegmentBuf<C>) -> (&'a [C], &'a [u16]) {
         let sh = self.shift();
-        let m = low_mask(sh);
+        let m = low::<C>(sh);
         buf.clear();
         let nb = self.start.len();
-        let (b0, b1) = ((lo >> sh) as usize, ((last >> sh) as usize).min(nb - 1));
+        let (b0, b1) = ((lo >> sh).index(), (last >> sh).index().min(nb - 1));
         for b in b0..=b1 {
             let (s, n) = (self.start[b], self.len[b]);
-            let lo_s = if b == b0 { lo & m } else { 0 };
+            let lo_s = if b == b0 { lo & m } else { C::default() };
             let hi_s = if b == b1 { last & m } else { m };
-            let base = (b as u64) << sh;
+            let base = C::from_u64(b as u64) << sh;
             with_words!(&self.kmers, ks => {
                 let ks = &ks[s..s + n];
-                let a = ks.partition_point(|w| w.to_u64() < lo_s);
-                let z = ks.partition_point(|w| w.to_u64() <= hi_s);
-                buf.kmers.extend(ks[a..z].iter().map(|w| base | w.to_u64()));
+                let a = ks.partition_point(|&w| C::of_word(w) < lo_s);
+                let z = ks.partition_point(|&w| C::of_word(w) <= hi_s);
+                buf.kmers.extend(ks[a..z].iter().map(|&w| base | C::of_word(w)));
                 buf.counts.extend_from_slice(&self.counts[s + a..s + z]);
             });
         }
@@ -819,23 +845,23 @@ impl Counts {
     ///
     /// # Safety
     /// `q` points to `len` readable and writable words.
-    pub(crate) unsafe fn answer_in_place<Q: Word>(&self, q: *mut Q, len: usize, lo: u64) {
+    pub(crate) unsafe fn answer_in_place<C: Code, Q: Word>(&self, q: *mut Q, len: usize, lo: C) {
         // in groups of G whose cache misses overlap, as in lookup_many (a
         // pipeline with a fixed distance ahead was slower): a group's
         // queries are all read before its answers are written
         const G: usize = 32;
         let out = q as *mut u16;
-        let m = low_mask(self.shift());
+        let m = low::<C>(self.shift());
         let sh = 2 * self.k as u32 - self.ibits;
-        let (mut xs, mut r) = ([0u64; G], [(0usize, 0usize); G]);
+        let (mut xs, mut r) = ([C::default(); G], [(0usize, 0usize); G]);
         with_words!(&self.kmers, ks => {
             let mut q0 = 0;
             while q0 < len {
                 let g = (len - q0).min(G);
                 for (i, x) in xs[..g].iter_mut().enumerate() {
                     // SAFETY: q0 + i < len (the caller's promise)
-                    *x = lo | unsafe { q.add(q0 + i).read() }.to_u64();
-                    prefetch(self.ends.as_ptr().wrapping_add(((*x >> sh) as usize).wrapping_sub(1)));
+                    *x = lo | C::of_word(unsafe { q.add(q0 + i).read() });
+                    prefetch(self.ends.as_ptr().wrapping_add((*x >> sh).index().wrapping_sub(1)));
                 }
                 for i in 0..g {
                     r[i] = self.slot_range(xs[i]);
@@ -843,7 +869,7 @@ impl Counts {
                 }
                 for i in 0..g {
                     let (a, b) = r[i];
-                    let v = find(&ks[a..b], xs[i] & m).map_or(0, |j| self.counts[a + j]);
+                    let v = find(&ks[a..b], (xs[i] & m).word()).map_or(0, |j| self.counts[a + j]);
                     unsafe { out.add(q0 + i).write(v) };
                 }
                 q0 += g;
@@ -869,15 +895,17 @@ impl Counts {
         self.ibits = ibits;
     }
 
-    fn lookup_many(&self, kmers: &[u64], out: &mut [u16]) {
+    /// The counts of canonical k-mers given as codes of any [`Code`] type
+    /// that holds them (0 if absent).
+    fn lookup_many<C: Code>(&self, kmers: &[C], out: &mut [u16]) {
         // Three sweeps over a group so its cache misses overlap: slot ends,
         // then the middle of each k-mer range, then the searches.
         const G: usize = 32;
         let sh = 2 * self.k as u32 - self.ibits;
-        let m = low_mask(self.shift());
+        let m = low::<C>(self.shift());
         for (xs, os) in kmers.chunks(G).zip(out.chunks_mut(G)) {
             for &x in xs {
-                prefetch(self.ends.as_ptr().wrapping_add(((x >> sh) as usize).wrapping_sub(1)));
+                prefetch(self.ends.as_ptr().wrapping_add((x >> sh).index().wrapping_sub(1)));
             }
             let mut r = [(0usize, 0usize); G];
             for (i, &x) in xs.iter().enumerate() {
@@ -887,7 +915,7 @@ impl Counts {
             }
             for (i, (&x, o)) in xs.iter().zip(os.iter_mut()).enumerate() {
                 let (lo, hi) = r[i];
-                *o = with_words!(&self.kmers, ks => find(&ks[lo..hi], x & m)).map_or(0, |j| self.counts[lo + j]);
+                *o = with_words!(&self.kmers, ks => find(&ks[lo..hi], (x & m).word())).map_or(0, |j| self.counts[lo + j]);
             }
         }
     }
@@ -912,22 +940,23 @@ pub(crate) struct Layout {
 }
 
 impl Layout {
-    /// Plans the chunks and buckets for `word_bits`-bit words, and runs
-    /// pass 1. Buckets are sized for the larger of the input's k-mers and
-    /// `entries` (the size of a table to look them up in).
-    pub(crate) fn new(k: usize, threads: usize, seqs: &Sequences, word_bits: u32, entries: u64) -> Layout {
-        Layout::build(k, threads, seqs, |upper| bucket_bits(upper.max(entries), threads, 2 * k as u32, word_bits))
+    /// Plans the chunks and buckets for words holding `word_bits` bits
+    /// ([`word_bits`]), and runs pass 1 over the k-mers as `C` codes.
+    /// Buckets are sized for the larger of the input's k-mers and `entries`
+    /// (the size of a table to look them up in).
+    pub(crate) fn new<C: Code>(k: usize, threads: usize, seqs: &Sequences, word_bits: u32, entries: u64) -> Layout {
+        Layout::build::<C>(k, threads, seqs, |upper| bucket_bits(upper.max(entries), threads, 2 * k as u32, word_bits))
     }
 
     /// [`Layout::new`] with the bucket bits given (the batches of a stream
     /// share their buckets).
-    fn with_bbits(k: usize, threads: usize, seqs: &Sequences, bbits: u32) -> Layout {
-        Layout::build(k, threads, seqs, |_| bbits)
+    fn with_bbits<C: Code>(k: usize, threads: usize, seqs: &Sequences, bbits: u32) -> Layout {
+        Layout::build::<C>(k, threads, seqs, |_| bbits)
     }
 
     /// Plans the chunks, takes the bucket bits from `bits` (given the
     /// input's k-mers at most), and runs pass 1.
-    fn build(k: usize, threads: usize, seqs: &Sequences, bits: impl FnOnce(u64) -> u32) -> Layout {
+    fn build<C: Code>(k: usize, threads: usize, seqs: &Sequences, bits: impl FnOnce(u64) -> u32) -> Layout {
         let total = seqs.total_bases();
         let target = (total / (threads * 8).max(1)).clamp(1 << 16, 1 << 23);
         let (segs, chunks, upper) = plan(seqs, k, target);
@@ -944,8 +973,8 @@ impl Layout {
                 let mut h = vec![0u32; nb];
                 for &(s, e) in &segs[r.clone()] {
                     // SAFETY: the bucket of a k-mer is < nb.
-                    for_each_canonical(&arena[s..e], k, |_, x| unsafe {
-                        *h.get_unchecked_mut((x >> shift) as usize) += 1;
+                    for_each_canonical::<C>(&arena[s..e], k, |_, x| unsafe {
+                        *h.get_unchecked_mut((x >> shift).index()) += 1;
                     });
                 }
                 h
@@ -1004,14 +1033,14 @@ impl Layout {
     /// Scatters the k-mers of buckets `b0..b1` into `buf`, each stored as
     /// its bits below the bucket. Returns the buckets' starts (`b1 - b0 + 1`
     /// of them); `buf` needs `N` scratch words past the last.
-    fn scatter<W: Word, const N: usize>(&self, arena: &[u8], b0: usize, b1: usize, buf: &mut [W]) -> Vec<usize> {
+    fn scatter<C: Code, W: Word, const N: usize>(&self, arena: &[u8], b0: usize, b1: usize, buf: &mut [W]) -> Vec<usize> {
         let (starts, off) = self.offsets(b0, b1);
-        self.scatter_off::<W, N>(arena, b0, b1, buf, off, starts[b1 - b0]);
+        self.scatter_off::<C, W, N>(arena, b0, b1, buf, off, starts[b1 - b0]);
         starts
     }
 
     /// [`Layout::scatter`] with the offsets given (`n` k-mers in all).
-    pub(crate) fn scatter_off<W: Word, const N: usize>(
+    pub(crate) fn scatter_off<C: Code, W: Word, const N: usize>(
         &self,
         arena: &[u8],
         b0: usize,
@@ -1020,7 +1049,7 @@ impl Layout {
         off: Vec<Vec<usize>>,
         n: usize,
     ) {
-        self.scatter_range::<W, N>(arena, 0..self.chunks.len(), b0, b1, buf, off, n)
+        self.scatter_range::<C, W, N>(arena, 0..self.chunks.len(), b0, b1, buf, off, n)
     }
 
     /// The next range of chunks ("fill") from chunk `c0` (< the number of
@@ -1041,7 +1070,7 @@ impl Layout {
     /// Scatters every bucket's k-mers of the chunks `cr` into `buf`
     /// (stored as in [`Layout::scatter`]). Returns the buckets' starts
     /// (`nb + 1` of them); `buf` needs `N` scratch words past the last.
-    fn scatter_fill<W: Word, const N: usize>(&self, arena: &[u8], cr: std::ops::Range<usize>, buf: &mut [W]) -> Vec<usize> {
+    fn scatter_fill<C: Code, W: Word, const N: usize>(&self, arena: &[u8], cr: std::ops::Range<usize>, buf: &mut [W]) -> Vec<usize> {
         let nb = self.nb;
         let mut starts = vec![0usize; nb + 1];
         let mut off: Vec<Vec<usize>> = cr.clone().map(|_| Vec::with_capacity(nb)).collect();
@@ -1053,14 +1082,14 @@ impl Layout {
             }
             starts[b + 1] = acc;
         }
-        self.scatter_range::<W, N>(arena, cr, 0, nb, buf, off, starts[nb]);
+        self.scatter_range::<C, W, N>(arena, cr, 0, nb, buf, off, starts[nb]);
         starts
     }
 
     /// [`Layout::scatter_off`] over the chunks `cr` only (`off` holds their
     /// offsets, one entry per chunk of `cr`).
     #[allow(clippy::too_many_arguments)]
-    fn scatter_range<W: Word, const N: usize>(
+    fn scatter_range<C: Code, W: Word, const N: usize>(
         &self,
         arena: &[u8],
         cr: std::ops::Range<usize>,
@@ -1073,7 +1102,7 @@ impl Layout {
         let nr = b1 - b0;
         assert!(buf.len() >= n + N);
         let dst = SyncPtr(buf.as_mut_ptr());
-        let (k, shift, smask) = (self.k, self.shift, low_mask(self.shift));
+        let (k, shift, smask) = (self.k, self.shift, low::<C>(self.shift));
         let all = nr == self.nb;
         let discard = std::env::var_os("MMKT_DISCARD").is_some();
         // many buckets: batch k-mers and prefetch their lines
@@ -1091,8 +1120,8 @@ impl Layout {
                     const B: usize = 32;
                     let mut bat = [(0u32, W::default()); B];
                     let mut m = 0;
-                    for_each_canonical(a, k, |_, x| {
-                        bat[m] = ((x >> shift) as u32, W::from_u64(x & smask));
+                    for_each_canonical::<C>(a, k, |_, x| {
+                        bat[m] = ((x >> shift).index() as u32, (x & smask).word());
                         m += 1;
                         if m == B {
                             w.push_batch(&bat);
@@ -1101,17 +1130,17 @@ impl Layout {
                     });
                     w.push_batch(&bat[..m]);
                 } else if all {
-                    for_each_canonical(a, k, |_, x| w.push((x >> shift) as usize, W::from_u64(x & smask)));
+                    for_each_canonical::<C>(a, k, |_, x| w.push((x >> shift).index(), (x & smask).word()));
                 } else if discard {
-                    for_each_canonical(a, k, |_, x| {
-                        let j = ((x >> shift) as usize).wrapping_sub(b0);
-                        w.push(j.min(nr), W::from_u64(x & smask));
+                    for_each_canonical::<C>(a, k, |_, x| {
+                        let j = (x >> shift).index().wrapping_sub(b0);
+                        w.push(j.min(nr), (x & smask).word());
                     });
                 } else {
-                    for_each_canonical(a, k, |_, x| {
-                        let j = ((x >> shift) as usize).wrapping_sub(b0);
+                    for_each_canonical::<C>(a, k, |_, x| {
+                        let j = (x >> shift).index().wrapping_sub(b0);
                         if j < nr {
-                            w.push(j, W::from_u64(x & smask));
+                            w.push(j, (x & smask).word());
                         }
                     });
                 }
@@ -1302,8 +1331,8 @@ fn table_slots(n: usize) -> usize {
 }
 
 /// A k-mer's home slot in a table of `n`: the high bits of a multiplicative
-/// hash scaled to `n` (for a power of two, the same slot as taking the top
-/// bits).
+/// hash ([`Word::hash64`] of its word) scaled to `n` (for a power of two,
+/// the same slot as taking the top bits).
 #[inline(always)]
 fn home(x: u64, n: usize) -> usize {
     ((x.wrapping_mul(0x9E37_79B9_7F4A_7C15) as u128 * n as u128) >> 64) as usize
@@ -1492,7 +1521,7 @@ impl<W: Word> Hash<W> {
 }
 
 /// A bucket's k-mers in order with their counts (saturating at u32::MAX,
-/// as the tables' own), as `u64`s: from a table's slots sorted in place
+/// as the tables' own): from a table's slots sorted in place
 /// ([`Hash::sort_out`]), or from sorted vectors.
 #[derive(Clone)]
 enum Sorted<'a, W> {
@@ -1503,9 +1532,9 @@ enum Sorted<'a, W> {
 }
 
 impl<W: Word> Iterator for Sorted<'_, W> {
-    type Item = (u64, u64);
+    type Item = (W, u64);
     #[inline]
-    fn next(&mut self) -> Option<(u64, u64)> {
+    fn next(&mut self) -> Option<(W, u64)> {
         match self {
             Sorted::Slots { s, lo, carry, j } => {
                 let (&v, rest) = s.split_first()?;
@@ -1517,12 +1546,12 @@ impl<W: Word> Iterator for Sorted<'_, W> {
                     c = (c + more).min(u32::MAX as u64);
                     *j += 1;
                 }
-                Some((x, c))
+                Some((W::from_u64(x), c))
             }
             Sorted::Pairs { ks, cs } => {
                 let ((&x, rk), (&c, rc)) = (ks.split_first()?, cs.split_first()?);
                 (*ks, *cs) = (rk, rc);
-                Some((x.to_u64(), c as u64))
+                Some((x, c as u64))
             }
         }
     }
@@ -1792,7 +1821,7 @@ impl<W: Word> HashAcc<W> {
 
     #[inline(always)]
     fn home(&self, x: W) -> usize {
-        home(x.to_u64(), self.slots.len())
+        home(x.hash64(), self.slots.len())
     }
 
     /// Adds `c` to the count of `x`.
@@ -2061,10 +2090,9 @@ fn sort_pairs_with<W: Word>((ks, cs): Pairs<W>, mut spare: Pairs<W>, bits: u32) 
     let mask = (1u64 << d) - 1;
     let mut hist = vec![vec![0usize; 1 << d]; passes as usize];
     for &x in &ks {
-        let v = x.to_u64();
         for (p, h) in hist.iter_mut().enumerate() {
             // SAFETY: the digit is masked below 2^d.
-            unsafe { *h.get_unchecked_mut(((v >> (p as u32 * d)) & mask) as usize) += 1 };
+            unsafe { *h.get_unchecked_mut((x.digit(p as u32 * d) & mask) as usize) += 1 };
         }
     }
     let mut a = (ks, cs);
@@ -2087,7 +2115,7 @@ fn sort_pairs_with<W: Word>((ks, cs): Pairs<W>, mut spare: Pairs<W>, bits: u32) 
         // lands in 0..n exactly once.
         unsafe {
             for (&x, &c) in a.0.iter().zip(&a.1) {
-                let o = off.get_unchecked_mut(((x.to_u64() >> sh) & mask) as usize);
+                let o = off.get_unchecked_mut((x.digit(sh) & mask) as usize);
                 *b.0.get_unchecked_mut(*o) = x;
                 *b.1.get_unchecked_mut(*o) = c;
                 *o += 1;
@@ -2105,7 +2133,7 @@ fn slot_ends<W: Word>(ks: &[W], es: &mut [u32], islot_shift: u32) {
     let mask = es.len() - 1;
     let mut s = 0;
     for (u, x) in ks.iter().enumerate() {
-        let slot = (x.to_u64() >> islot_shift) as usize & mask;
+        let slot = x.digit(islot_shift) as usize & mask;
         while s < slot {
             es[s] = u as u32;
             s += 1;
@@ -2117,9 +2145,50 @@ fn slot_ends<W: Word>(ks: &[W], es: &mut [u32], islot_shift: u32) {
     }
 }
 
-/// Bucket bits of a `u32` word beyond which `u64` words are used (k <= 23
-/// takes `u32`; one round of 2^14 write streams).
-pub(crate) const U32_MAX_NEED: u32 = 14;
+/// Bucket bits a word may need to hold the rest of a k-mer beyond which
+/// the next wider words are used: one round of 2^14 write streams. So k <=
+/// 23 takes `u32` words, k <= 32 `u64`, k <= 38 `u64` below a `u128` code
+/// (63 bits, [`word_bits`]), and longer k-mers `u128`.
+pub(crate) const WORD_MAX_NEED: u32 = 14;
+
+/// The words k-mers are stored in below their bucket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WordSize {
+    W32,
+    W64,
+    W128,
+}
+
+/// The bits a `W` word holds of a `C` code below its bucket: all of it,
+/// but 63 of a `u64` below a `u128` code's bucket, so that a word's shifts
+/// by the bits below its bucket (lookup slots, index prefixes) stay below
+/// 64.
+pub(crate) fn word_bits<C: Code, W: Word>() -> u32 {
+    if C::BITS > 64 && W::BITS == 64 { 63 } else { W::BITS }
+}
+
+/// The words for k-mers of length `k`: the narrowest whose bucket bits need
+/// at most [`WORD_MAX_NEED`]. `MMKT_WORDS` (32, 64 or 128, for comparisons)
+/// asks for a width, taken where it needs at most 16 bucket bits (32 and
+/// 64) or the code is a `u128` (128).
+pub(crate) fn word_size(k: usize) -> WordSize {
+    let kbits = 2 * k as u32;
+    let need32 = kbits.saturating_sub(32);
+    let need64 = if k <= 32 { 0 } else { kbits - 63 };
+    match std::env::var("MMKT_WORDS").ok().as_deref() {
+        Some("32") if need32 <= 16 => return WordSize::W32,
+        Some("64") if need64 <= 16 => return WordSize::W64,
+        Some("128") if k > 32 => return WordSize::W128,
+        _ => {}
+    }
+    if need32 <= WORD_MAX_NEED {
+        WordSize::W32
+    } else if need64 <= WORD_MAX_NEED {
+        WordSize::W64
+    } else {
+        WordSize::W128
+    }
+}
 
 /// The engine's input: borrowed, or owned and dropped once scattered.
 enum Input<'a> {
@@ -2188,28 +2257,23 @@ impl Budget {
     /// rounds): `words` k-mers per round and per sorted fill, nothing
     /// spilled.
     #[cfg(test)]
-    fn words<W>(words: usize) -> Budget {
+    fn words(words: usize, word: usize) -> Budget {
         let w = words as u64;
-        Budget { total: usize::MAX, round: w, batch: words, fill: w, hash_fill: (HASH_FILL / std::mem::size_of::<W>()) as u64 }
+        Budget { total: usize::MAX, round: w, batch: words, fill: w, hash_fill: (HASH_FILL / word) as u64 }
     }
 }
 
-/// Whether k-mers are stored in `u32` words, and the [`Mode`] (from the
-/// environment switches).
-fn choose(k: usize) -> (bool, Mode) {
-    let need = (2 * k as u32).saturating_sub(32);
-    let words32 = match std::env::var("MMKT_WORDS").ok().as_deref() {
-        Some("64") => false,
-        Some("32") => need <= 16,
-        _ => need <= U32_MAX_NEED,
-    };
+/// The words k-mers are stored in, and the [`Mode`] (from the environment
+/// switches).
+fn choose(k: usize) -> (WordSize, Mode) {
+    let words = word_size(k);
     let rescan = std::env::var_os("MMKT_ROUNDS").is_some();
     let hash = match std::env::var("MMKT_HASH").ok().as_deref() {
         Some("1") => Some(true),
         Some("0") => Some(false),
         _ => None,
     };
-    (words32, Mode { rescan, hash })
+    (words, Mode { rescan, hash })
 }
 
 /// Counts files as they are read, in batches of a fill's worth of bases
@@ -2217,7 +2281,7 @@ fn choose(k: usize) -> (bool, Mode) {
 /// the same buckets. If the input fits in one batch it is counted as
 /// [`engine`] counts a set in memory.
 #[allow(clippy::too_many_arguments)]
-fn count_streamed<W: Storable, const N: usize, P: AsRef<Path>>(
+fn count_streamed<C: Code, W: Storable, const N: usize, P: AsRef<Path>>(
     k: usize,
     budget: Budget,
     temp: &Path,
@@ -2232,8 +2296,8 @@ fn count_streamed<W: Storable, const N: usize, P: AsRef<Path>>(
     // later batches: a quarter of the first, but at least a hash fill
     let then = (target / 4).max(budget.hash_fill as usize).min(target);
     // bigger than a batch: sized as for a few batches
-    let bbits = bucket_bits((target as u64).saturating_mul(4), threads, 2 * k as u32, W::BITS);
-    let mut filler: Option<Filler<W>> = None;
+    let bbits = bucket_bits((target as u64).saturating_mul(4), threads, 2 * k as u32, word_bits::<C, W>());
+    let mut filler: Option<Filler<C, W>> = None;
     let mut ph = Phases::new();
     // The input held beside the counts: the batch being counted (the
     // reader waits for it), and the rest of the heap the counts do not
@@ -2244,7 +2308,7 @@ fn count_streamed<W: Storable, const N: usize, P: AsRef<Path>>(
     let mut sink = |batch: Sequences, cut: bool| -> anyhow::Result<Sequences> {
         tally.note(&batch, cut, k - 1);
         pool.install(|| {
-            let lay = Layout::with_bbits(k, threads, &batch, bbits);
+            let lay = Layout::with_bbits::<C>(k, threads, &batch, bbits);
             ph.mark("pass1");
             let f = filler.get_or_insert_with(|| Filler::new(&lay, budget, 0, temp, mode.hash));
             let input = batch.heap_bytes();
@@ -2260,9 +2324,9 @@ fn count_streamed<W: Storable, const N: usize, P: AsRef<Path>>(
     let last = Sequences::read_files_batched(paths, opts, &mut b)?;
     tally.note(&last, false, k - 1);
     let ended = pool.install(|| match filler {
-        None => engine::<W, N>(k, threads, Input::Owned(last), budget, temp, mode).map(Ended::Counts),
+        None => engine::<C, W, N>(k, threads, Input::Owned(last), budget, temp, mode).map(Ended::Counts),
         Some(mut f) => {
-            let lay = Layout::with_bbits(k, threads, &last, bbits);
+            let lay = Layout::with_bbits::<C>(k, threads, &last, bbits);
             ph.mark("pass1");
             // the reader is done, its buffers freed
             let input = last.heap_bytes();
@@ -2317,13 +2381,14 @@ struct Mode {
     hash: Option<bool>,
 }
 
-/// Counts with `W` words. Data with more k-mers than one round of the
-/// budget are read once, in fills (see below), or with `rescan` in rounds
-/// over ranges of buckets that each rescan the input (the old way, for
-/// comparison). The input given is not part of the budget.
-fn engine<W: Storable, const N: usize>(k: usize, threads: usize, seqs: Input, budget: Budget, temp: &Path, mode: Mode) -> Result<Counts> {
+/// Counts k-mers as `C` codes, stored in `W` words below their buckets.
+/// Data with more k-mers than one round of the budget are read once, in
+/// fills (see below), or with `rescan` in rounds over ranges of buckets
+/// that each rescan the input (the old way, for comparison). The input
+/// given is not part of the budget.
+fn engine<C: Code, W: Storable, const N: usize>(k: usize, threads: usize, seqs: Input, budget: Budget, temp: &Path, mode: Mode) -> Result<Counts> {
     let mut ph = Phases::new();
-    let lay = Layout::new(k, threads, seqs.get(), W::BITS, 0);
+    let lay = Layout::new::<C>(k, threads, seqs.get(), word_bits::<C, W>(), 0);
     ph.mark("pass1");
     let mut seqs = Some(seqs);
     let nb = lay.nb;
@@ -2351,7 +2416,7 @@ fn engine<W: Storable, const N: usize>(k: usize, threads: usize, seqs: Input, bu
         // One round: count in place.
         let mut buf: Buf<W> = Buf::zeroed(n + N);
         let mut cs: Buf<u16> = Buf::zeroed(n);
-        let st = lay.scatter::<W, N>(seqs.as_ref().unwrap().get().arena(), 0, nb, &mut buf);
+        let st = lay.scatter::<C, W, N>(seqs.as_ref().unwrap().get().arena(), 0, nb, &mut buf);
         if matches!(seqs, Some(Input::Owned(_))) {
             // frees the input before the sort
             if let Some(Input::Owned(s)) = seqs.take() {
@@ -2370,7 +2435,7 @@ fn engine<W: Storable, const N: usize>(k: usize, threads: usize, seqs: Input, bu
         clipped = c;
         (buf, cs)
     } else if fills {
-        let mut f = Filler::<W>::new(&lay, budget, 0, temp, mode.hash);
+        let mut f = Filler::<C, W>::new(&lay, budget, 0, temp, mode.hash);
         // each fill planned as it starts (fills shrink once hashing)
         let mut c0 = 0;
         while c0 < lay.rel.len() {
@@ -2398,7 +2463,7 @@ fn engine<W: Storable, const N: usize>(k: usize, threads: usize, seqs: Input, bu
         let (ok, oc) = (SyncPtr(out_k.as_mut_ptr()), SyncPtr(out_c.as_mut_ptr()));
         let mut cursor = 0usize;
         for &(b0, b1, _) in &rounds {
-            let st = lay.scatter::<W, N>(seqs.as_ref().unwrap().get().arena(), b0, b1, &mut buf);
+            let st = lay.scatter::<C, W, N>(seqs.as_ref().unwrap().get().arena(), b0, b1, &mut buf);
             ph.mark("scatter");
             let (l, c) = lay.sort(&mut buf, &mut rcs, &mut ends[b0 * per_bucket..b1 * per_bucket], &st, &scratch);
             clipped += c;
@@ -2475,8 +2540,8 @@ impl<W: Storable> Gathered<W> {
 /// bucket's part sorted and merged into the bucket's accumulator, or added
 /// to its hash table once the data show repeats (see [`Filler::count`]).
 /// Fills may come from one [`Layout`] or from many with the same buckets
-/// (batches of a stream).
-struct Filler<W: Copy> {
+/// (batches of a stream). The k-mers are `C` codes, stored as `W` words.
+struct Filler<C, W: Copy> {
     /// K-mers per fill.
     words: u64,
     budget: Budget,
@@ -2503,6 +2568,7 @@ struct Filler<W: Copy> {
     /// its counts (buckets differ: repeats and low-complexity k-mers fall
     /// in some more than others).
     rates: Vec<f32>,
+    code: std::marker::PhantomData<C>,
 }
 
 #[cfg(test)]
@@ -2511,8 +2577,8 @@ thread_local! {
     static SPILLED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-impl<W: Storable> Filler<W> {
-    fn new(lay: &Layout, budget: Budget, held: usize, temp: &Path, hash: Option<bool>) -> Filler<W> {
+impl<C: Code, W: Storable> Filler<C, W> {
+    fn new(lay: &Layout, budget: Budget, held: usize, temp: &Path, hash: Option<bool>) -> Filler<C, W> {
         #[cfg(test)]
         SPILLED.with(|c| c.set(0));
         Filler {
@@ -2534,6 +2600,7 @@ impl<W: Storable> Filler<W> {
             temp: temp.to_path_buf(),
             spill: None,
             rates: vec![1.0; lay.nb],
+            code: std::marker::PhantomData,
         }
     }
 
@@ -2643,7 +2710,7 @@ impl<W: Storable> Filler<W> {
             drop_later(std::mem::replace(&mut self.buf, Buf::zeroed(n + N)));
             drop_later(std::mem::replace(&mut self.rcs, Buf::zeroed(if self.hashing { 0 } else { n })));
         }
-        self.starts = lay.scatter_fill::<W, N>(arena, cr, &mut self.buf);
+        self.starts = lay.scatter_fill::<C, W, N>(arena, cr, &mut self.buf);
         self.mark(ph, "scatter");
     }
 
@@ -2902,7 +2969,7 @@ impl<W: Storable> Filler<W> {
         let enc = out.as_ref().map(|o| o.encoder());
         let eb = enc.map_or(0, |e| e.entry_bytes()) as f64;
         let threads = rayon::current_num_threads().max(1);
-        let scratch: Vec<Mutex<MergeScratch<W>>> = (0..threads).map(|_| Mutex::new(MergeScratch::default())).collect();
+        let scratch: Vec<Mutex<MergeScratch<C, W>>> = (0..threads).map(|_| Mutex::new(MergeScratch::default())).collect();
         // Memory beside the windows: the tables not yet merged (each sorted
         // in its own slots), the table stream's counts, and each thread's
         // buffers: a piece of each run, a group of merged k-mers, its
@@ -2911,7 +2978,7 @@ impl<W: Storable> Filler<W> {
         let abytes: Vec<usize> = acc.iter().map(|a| a.bytes()).collect();
         let mut left: usize = abytes.iter().sum();
         let nruns = spill.map_or(0, |s| s.segments(0).count());
-        let mut per_thread = nruns * (spill::PIECE + 64) + MERGE_GROUP * 10 + (MAX_COUNT as usize + 1) * 8 + IN_PLACE_SMALL * 8;
+        let mut per_thread = nruns * (spill::PIECE + 64) + MERGE_GROUP * (std::mem::size_of::<C>() + 2) + (MAX_COUNT as usize + 1) * 8 + IN_PLACE_SMALL * 8;
         if Hash::<W>::slot_bytes(shift) != 8 {
             per_thread += acc.iter().map(|a| a.len()).max().unwrap_or(0) * 2 * (std::mem::size_of::<W>() + 4);
         }
@@ -2970,11 +3037,11 @@ impl<W: Storable> Filler<W> {
                             };
                             // the runs read a piece at a time, into the
                             // thread's buffers
-                            let mut readers: Vec<spill::RunReader> = match spill {
+                            let mut readers: Vec<spill::RunReader<W>> = match spill {
                                 Some(s) => s.segments(b).map(|g| spill::RunReader::new(s, g, runs.pop().unwrap_or_default())).collect(),
                                 None => Vec::new(),
                             };
-                            let base = (b as u64) << shift;
+                            let base = C::from_u64(b as u64) << shift;
                             let (mut u, mut cl) = (0usize, 0u64);
                             let (mut bytes, mut pr) = (Vec::new(), Vec::new());
                             bytes.reserve((rm[b] as f64 * ratio * eb * 1.05) as usize);
@@ -2987,7 +3054,7 @@ impl<W: Storable> Filler<W> {
                                 u += 1;
                                 if let Some(e) = &enc {
                                     // encoded a group at a time, in bulk
-                                    ks.push(base | m);
+                                    ks.push(base | C::of_word(m));
                                     cs.push(v);
                                     if ks.len() == MERGE_GROUP {
                                         e.encode(ks, cs, &mut bytes, &mut pr);
@@ -3057,15 +3124,15 @@ const MERGE_GROUP: usize = 1 << 16;
 /// A thread's buffers in [`Filler::merge_out`], used for bucket after
 /// bucket: its histogram, a bucket's table in order ([`Drain`]), a buffer
 /// per spilled run, and a group of merged k-mers.
-struct MergeScratch<W> {
+struct MergeScratch<C, W> {
     hist: Vec<u64>,
     drain: Drain<W>,
     runs: Vec<Vec<u8>>,
-    ks: Vec<u64>,
+    ks: Vec<C>,
     cs: Vec<u16>,
 }
 
-impl<W: Word> Default for MergeScratch<W> {
+impl<C, W: Word> Default for MergeScratch<C, W> {
     fn default() -> Self {
         MergeScratch { hist: vec![0u64; MAX_COUNT as usize + 1], drain: Drain::default(), runs: Vec::new(), ks: Vec::new(), cs: Vec::new() }
     }
@@ -3160,7 +3227,7 @@ fn read_runs(spill: &Spill, b: usize) -> Result<Vec<Vec<u8>>> {
 /// fills its lookup-slot ends `es` (slot = bits above `islot_shift`).
 /// Returns the number of distinct k-mers and the true total count of the
 /// clipped ones. `tmp` is scratch of the same length.
-fn sort_count_bucket<W: Word, C: Tally>(ks: &mut [W], cs: &mut [C], es: &mut [u32], tmp: &mut [W], bits: u32, islot_shift: u32) -> (usize, u64) {
+fn sort_count_bucket<W: Word, T: Tally>(ks: &mut [W], cs: &mut [T], es: &mut [u32], tmp: &mut [W], bits: u32, islot_shift: u32) -> (usize, u64) {
     let n = ks.len();
     let mut run = Runs::<W>::new(es.len());
     if n <= LEAF_MAX {
@@ -3233,13 +3300,13 @@ impl<W: Word> Runs<W> {
     }
 
     #[inline]
-    fn emit<C: Tally>(&mut self, ks: &mut [W], cs: &mut [C], islot_shift: u32) {
+    fn emit<T: Tally>(&mut self, ks: &mut [W], cs: &mut [T], islot_shift: u32) {
         let x = self.last;
         ks[self.u] = x;
-        let (c, clipped) = C::tally(self.len);
+        let (c, clipped) = T::tally(self.len);
         cs[self.u] = c;
         self.clipped += clipped;
-        let slot = (x.to_u64() >> islot_shift) as usize & self.mask;
+        let slot = x.digit(islot_shift) as usize & self.mask;
         while self.slot < slot {
             self.ends.push(self.u as u32);
             self.slot += 1;
@@ -3248,7 +3315,7 @@ impl<W: Word> Runs<W> {
     }
 
     #[inline]
-    fn feed<C: Tally>(&mut self, ks: &mut [W], a: usize, b: usize, cs: &mut [C], islot_shift: u32) {
+    fn feed<T: Tally>(&mut self, ks: &mut [W], a: usize, b: usize, cs: &mut [T], islot_shift: u32) {
         for i in a..b {
             let x = ks[i];
             if self.len > 0 && x == self.last {
@@ -3263,7 +3330,7 @@ impl<W: Word> Runs<W> {
         }
     }
 
-    fn finish<C: Tally>(mut self, ks: &mut [W], cs: &mut [C], es: &mut [u32], islot_shift: u32) -> (usize, u64) {
+    fn finish<T: Tally>(mut self, ks: &mut [W], cs: &mut [T], es: &mut [u32], islot_shift: u32) -> (usize, u64) {
         if self.len > 0 {
             self.emit(ks, cs, islot_shift);
         }
@@ -3275,6 +3342,7 @@ impl<W: Word> Runs<W> {
         (self.u, self.clipped)
     }
 }
+
 
 #[cfg(test)]
 mod tests {
@@ -3288,12 +3356,23 @@ mod tests {
         d
     }
 
-    fn naive(seqs: &[&[u8]], k: usize) -> BTreeMap<u64, usize> {
+    /// The canonical k-mers of `seqs` and their counts, as `u128` codes
+    /// (which hold any k).
+    fn naive(seqs: &[&[u8]], k: usize) -> BTreeMap<u128, usize> {
         let mut m = BTreeMap::new();
         for s in seqs {
-            for_each_canonical(s, k, |_, x| *m.entry(x).or_insert(0) += 1);
+            for_each_canonical::<u128>(s, k, |_, x| *m.entry(x).or_insert(0) += 1);
         }
         m
+    }
+
+    /// [`naive`] clipped as the counts are.
+    fn clipped(seqs: &[&[u8]], k: usize) -> Vec<(u128, usize)> {
+        naive(seqs, k).into_iter().map(|(x, n)| (x, n.min(32767))).collect()
+    }
+
+    fn got(c: &Counts) -> Vec<(u128, usize)> {
+        c.iter().map(|(x, n)| (x.bits(), n as usize)).collect()
     }
 
     fn lcg_seq(n: usize, seed: &mut u64) -> Vec<u8> {
@@ -3304,6 +3383,38 @@ mod tests {
                 if r % 50 == 0 { b'N' } else { b"ACGTacgt"[(r % 8) as usize] }
             })
             .collect()
+    }
+
+    /// Bytes of a word of each size.
+    fn bytes(w: WordSize) -> usize {
+        match w {
+            WordSize::W32 => 4,
+            WordSize::W64 => 8,
+            WordSize::W128 => 16,
+        }
+    }
+
+    /// Whether words `w` can hold k-mers of length `k` below at most 16
+    /// bucket bits (as `MMKT_WORDS` allows them).
+    fn fits(w: WordSize, k: usize) -> bool {
+        match w {
+            WordSize::W32 => 2 * k <= 48,
+            WordSize::W64 => k <= 32 || 2 * k - 63 <= 16,
+            WordSize::W128 => k > 32,
+        }
+    }
+
+    /// [`engine`] with words `w` (and the code type that goes with k), on
+    /// the current pool.
+    fn engine_as(k: usize, w: WordSize, seqs: &Sequences, budget: Budget, mode: Mode) -> Counts {
+        let (t, s, tmp) = (rayon::current_num_threads(), Input::Borrowed(seqs), test_tmp());
+        match w {
+            WordSize::W32 => engine::<u64, u32, 16>(k, t, s, budget, &tmp, mode),
+            WordSize::W64 if k <= 32 => engine::<u64, u64, 8>(k, t, s, budget, &tmp, mode),
+            WordSize::W64 => engine::<u128, u64, 8>(k, t, s, budget, &tmp, mode),
+            WordSize::W128 => engine::<u128, u128, 4>(k, t, s, budget, &tmp, mode),
+        }
+        .unwrap()
     }
 
     #[test]
@@ -3319,21 +3430,31 @@ mod tests {
     }
 
     #[test]
+    fn words_by_k() {
+        // u32 to k 23, u64 to k 38 (to 32 below a u64 code, then 63 bits
+        // below a u128's bucket), u128 above
+        let w: Vec<WordSize> = [5usize, 23, 24, 32, 33, 38, 39, 40, 64].iter().map(|&k| word_size(k)).collect();
+        use WordSize::*;
+        assert_eq!(w, [W32, W32, W64, W64, W64, W64, W128, W128, W128]);
+        assert_eq!((word_bits::<u64, u32>(), word_bits::<u64, u64>(), word_bits::<u128, u64>(), word_bits::<u128, u128>()), (32, 64, 63, 128));
+    }
+
+    #[test]
     fn matches_naive() {
         let mut seed = 11;
         let data: Vec<Vec<u8>> = (0..40).map(|i| lcg_seq(50 + i * 997 % 5000, &mut seed)).collect();
         let refs: Vec<&[u8]> = data.iter().map(|v| v.as_slice()).collect();
-        for k in [5usize, 6, 12, 21, 31, 32] {
+        for k in [5usize, 6, 12, 21, 31, 32, 33, 34, 38, 39, 40, 48, 63, 64] {
+            let want = clipped(&refs, k);
             for threads in [1usize, 3, 12] {
                 let c = Counter::new(k).unwrap().threads(threads).count_seqs(&refs).unwrap();
-                let want = naive(&refs, k);
-                let got: Vec<(u64, usize)> = c.iter().map(|(x, n)| (x.bits(), n as usize)).collect();
-                let want: Vec<(u64, usize)> = want.into_iter().map(|(x, n)| (x, n.min(32767))).collect();
-                assert_eq!(got, want, "k={k} threads={threads}");
+                assert_eq!(got(&c), want, "k={k} threads={threads}");
                 assert_eq!(c.histogram().distinct() as usize, c.len());
                 for &(x, n) in want.iter().step_by(7) {
-                    assert_eq!(c.lookup_bits(x) as usize, n);
-                    assert_eq!(c.lookup_bits(x ^ 1), want.binary_search_by_key(&(x ^ 1), |p| p.0).map_or(0, |i| want[i].1 as u16));
+                    assert_eq!(c.lookup(x) as usize, n);
+                    assert_eq!(c.lookup(x ^ 1), want.binary_search_by_key(&(x ^ 1), |p| p.0).map_or(0, |i| want[i].1 as u16));
+                    assert_eq!(c.get(Kmer::from_bits(x, k)), Some(n as u16));
+                    assert_eq!(crate::KmerCounts::count_bits(&c, x) as usize, n);
                 }
             }
         }
@@ -3346,47 +3467,32 @@ mod tests {
         let mut seed = 23;
         let data: Vec<Vec<u8>> = (0..30).map(|i| lcg_seq(2000 + i * 7919 % 30000, &mut seed)).collect();
         let refs: Vec<&[u8]> = data.iter().map(|v| v.as_slice()).collect();
-        for k in [7usize, 16, 21, 23, 24, 31] {
-            let want: Vec<(u64, usize)> = naive(&refs, k).into_iter().map(|(x, n)| (x, n.min(32767))).collect();
-            for (words, mem, rescan, hash) in [
-                (64, usize::MAX, false, None),
-                (32, usize::MAX, false, None),
-                (64, 1 << 20, false, None),
-                (32, 1 << 20, false, None),
-                (64, 1 << 20, false, Some(true)),
-                (32, 1 << 20, false, Some(true)),
-                (64, 1 << 20, true, None),
-                (32, 1 << 20, true, None),
-            ] {
-                let mode = Mode { rescan, hash };
-                let k32 = 2 * k as u32 <= 32 + 16;
-                if words == 32 && !k32 {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
+        for k in [7usize, 16, 21, 23, 24, 31, 33, 38, 39, 40, 47, 64] {
+            let want = clipped(&refs, k);
+            for words in [WordSize::W32, WordSize::W64, WordSize::W128] {
+                if !fits(words, k) {
                     continue;
                 }
-                let n = refs.iter().map(|s| s.len()).sum::<usize>() as u64;
-                let lay_words = if words == 32 { 32 } else { 64 };
-                let seqs: Sequences = refs.iter().collect();
-                let c = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap().install(|| {
+                for (mem, rescan, hash) in [(usize::MAX, false, None), (1 << 20, false, None), (1 << 20, false, Some(true)), (1 << 20, true, None)] {
+                    let mode = Mode { rescan, hash };
+                    let n = refs.iter().map(|s| s.len()).sum::<usize>();
+                    let seqs: Sequences = refs.iter().collect();
                     // a budget of ~n/7 words forces several rounds
-                    let w = if mem == usize::MAX { usize::MAX / lay_words } else { (n as usize / 7).max(64) };
-                    if words == 32 {
-                        engine::<u32, 16>(k, 3, Input::Borrowed(&seqs), Budget::words::<u32>(w), &test_tmp(), mode)
-                    } else {
-                        engine::<u64, 8>(k, 3, Input::Borrowed(&seqs), Budget::words::<u64>(w), &test_tmp(), mode)
+                    let w = if mem == usize::MAX { usize::MAX / 128 } else { (n / 7).max(64) };
+                    let c = pool.install(|| engine_as(k, words, &seqs, Budget::words(w, bytes(words)), mode));
+                    let tag = format!("k={k} words={words:?} mem={mem} rescan={rescan} hash={hash:?}");
+                    assert!(got(&c) == want, "{tag}");
+                    assert_eq!(c.histogram().distinct() as usize, c.len());
+                    for &(x, n) in want.iter().step_by(11) {
+                        assert_eq!(c.lookup(x) as usize, n, "{tag}");
                     }
-                })
-                .unwrap();
-                let got: Vec<(u64, usize)> = c.iter().map(|(x, n)| (x.bits(), n as usize)).collect();
-                assert!(got == want, "k={k} words={words} mem={mem} rescan={rescan} hash={hash:?}");
-                assert_eq!(c.histogram().distinct() as usize, c.len());
-                for &(x, n) in want.iter().step_by(11) {
-                    assert_eq!(c.lookup_bits(x) as usize, n);
+                    let (lo, hi) = (want[want.len() / 3].0, want[2 * want.len() / 3].0);
+                    let mut buf = crate::profile::SegmentBuf::<u128>::default();
+                    let (ks, _) = c.segment(lo, hi, &mut buf);
+                    let w: Vec<u128> = want.iter().map(|p| p.0).filter(|&x| x >= lo && x <= hi).collect();
+                    assert_eq!(ks, &w[..], "segment {tag}");
                 }
-                let mut buf = crate::profile::SegmentBuf::default();
-                let (lo, hi) = (want[want.len() / 3].0, want[2 * want.len() / 3].0);
-                let (ks, _) = crate::profile::Sealed::segment(&c, lo, hi, &mut buf);
-                let w: Vec<u64> = want.iter().map(|p| p.0).filter(|&x| x >= lo && x <= hi).collect();
-                assert_eq!(ks, &w[..], "segment k={k} words={words}");
             }
         }
     }
@@ -3421,31 +3527,29 @@ mod tests {
 
     #[test]
     fn fills_clip_summed_counts() {
-        // aaaaa 40,000 times, spread over two chunks of 64K k-mers that are
-        // counted in separate fills (64-word budget), so each fill sees
-        // fewer than 32,767: it is clipped only once the fills are summed
+        // the poly-A k-mer 40,000 times, spread over two chunks of 64K
+        // k-mers that are counted in separate fills (64-word budget), so
+        // each fill sees fewer than 32,767: it is clipped only once the
+        // fills are summed
         let mut seed = 3;
         let seqs: Sequences = (0..120)
-            .map(|i| if i % 3 == 0 { vec![b'A'; 1004] } else { lcg_seq(1004, &mut seed) })
+            .map(|i| if i % 3 == 0 { vec![b'A'; 1003 + 40] } else { lcg_seq(1004, &mut seed) })
             .collect();
         let refs: Vec<&[u8]> = seqs.iter().collect();
-        let want = naive(&refs, 5);
-        let total: usize = want.values().sum();
-        let big = want.values().filter(|&&n| n >= 32767).count();
-        assert_eq!(big, 1);
-        for (rescan, hash) in [(false, None), (false, Some(true)), (true, None)] {
-            let mode = Mode { rescan, hash };
-            let c = rayon::ThreadPoolBuilder::new()
-                .num_threads(2)
-                .build()
-                .unwrap()
-                .install(|| engine::<u64, 8>(5, 2, Input::Borrowed(&seqs), Budget::words::<u64>(64), &test_tmp(), mode))
-                .unwrap();
-            let got: Vec<(u64, usize)> = c.iter().map(|(x, n)| (x.bits(), n as usize)).collect();
-            let w: Vec<(u64, usize)> = want.iter().map(|(&x, &n)| (x, n.min(32767))).collect();
-            assert!(got == w, "rescan={rescan} hash={hash:?}");
-            assert_eq!(c.histogram().get(32767), 1);
-            assert_eq!(c.histogram().instances() as usize, total);
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        for k in [5usize, 40] {
+            let want = naive(&refs, k);
+            let total: usize = want.values().sum();
+            assert_eq!(want.values().filter(|&&n| n >= 32767).count(), 1);
+            let w: Vec<(u128, usize)> = want.iter().map(|(&x, &n)| (x, n.min(32767))).collect();
+            for (rescan, hash) in [(false, None), (false, Some(true)), (true, None)] {
+                let mode = Mode { rescan, hash };
+                let words = if k <= 32 { WordSize::W64 } else { WordSize::W128 };
+                let c = pool.install(|| engine_as(k, words, &seqs, Budget::words(64, bytes(words)), mode));
+                assert!(got(&c) == w, "k={k} rescan={rescan} hash={hash:?}");
+                assert_eq!(c.histogram().get(32767), 1);
+                assert_eq!(c.histogram().instances() as usize, total);
+            }
         }
     }
 
@@ -3504,20 +3608,27 @@ mod tests {
 
     #[test]
     fn sorts_pairs() {
-        let mut seed = 5u64;
-        for (n, bits) in [(0usize, 50u32), (1, 50), (1000, 50), (5000, 20), (3000, 3), (70_000, 62), (4000, 32), (2000, 1)] {
-            let ks: Vec<u64> = (0..n)
+        fn check<W: Word>(n: usize, bits: u32, seed: &mut u64) {
+            let ks: Vec<W> = (0..n)
                 .map(|_| {
-                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                    (seed >> 2) & ((1u64 << bits) - 1)
+                    *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    let x = ((*seed as u128) << 64) ^ ((*seed >> 7) as u128).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                    W::from_u128(x) & low::<W>(bits)
                 })
                 .collect();
             let cs: Vec<u32> = (0..n as u32).collect();
-            let mut want: Vec<(u64, u32)> = ks.iter().copied().zip(cs.iter().copied()).collect();
+            let mut want: Vec<(W, u32)> = ks.iter().copied().zip(cs.iter().copied()).collect();
             want.sort();
             let (sk, sc) = sort_pairs(ks, cs, bits);
-            let got: Vec<(u64, u32)> = sk.into_iter().zip(sc).collect();
-            assert!(got == want, "n={n} bits={bits}");
+            let got: Vec<(W, u32)> = sk.into_iter().zip(sc).collect();
+            assert!(got == want, "{} bits: n={n} bits={bits}", W::BITS);
+        }
+        let mut seed = 5u64;
+        for (n, bits) in [(0usize, 50u32), (1, 50), (1000, 50), (5000, 20), (3000, 3), (70_000, 62), (4000, 32), (2000, 1)] {
+            check::<u64>(n, bits, &mut seed);
+        }
+        for (n, bits) in [(1usize, 100u32), (5000, 66), (70_000, 124), (3000, 128), (4000, 64), (2000, 3)] {
+            check::<u128>(n, bits, &mut seed);
         }
     }
 
@@ -3543,28 +3654,30 @@ mod tests {
     #[test]
     fn tables_sort_out_in_place() {
         // packed tables (with carries), wide ones of u32 words (sorted in
-        // their slots) and of u64 words (in buffers): emptied for a spill
-        // and filled again, then given up for the final merge
+        // their slots) and of u64 and u128 words (in buffers): emptied for
+        // a spill and filled again, then given up for the final merge
         fn check<W: Word>(mut h: Hash<W>, bits: u32, carry: bool) {
             let mut seed = 3u64;
             let mut d = Drain::<W>::default();
+            // keys spread over all the bits (the top ones for u128 words)
+            let spread = |x: u64| W::from_u128((x as u128).rotate_right(bits.min(64)) ^ x as u128) & low::<W>(bits);
             for keep in [true, false] {
-                let mut want: BTreeMap<u64, u64> = BTreeMap::new();
+                let mut want: BTreeMap<W, u64> = BTreeMap::new();
                 let mut xs = Vec::new();
                 for i in 0..200_000u64 {
                     seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                    let x = (if i % 4 == 0 { (seed >> 40) % 7 } else { (seed >> 20) % 60_000 }) & ((1u64 << bits) - 1);
-                    xs.push(W::from_u64(x));
+                    let x = spread(if i % 4 == 0 { (seed >> 40) % 7 } else { (seed >> 20) % 60_000 });
+                    xs.push(x);
                     *want.entry(x).or_insert(0) += 1;
                 }
                 h.add_all(&xs);
                 if carry {
-                    h.add(W::from_u64(5), 300_000);
-                    *want.entry(5).or_insert(0) += 300_000;
+                    h.add(spread(5), 300_000);
+                    *want.entry(spread(5)).or_insert(0) += 300_000;
                 }
                 h.sort_out(bits, keep, &mut d);
-                let got: Vec<(u64, u64)> = h.sorted(&d).collect();
-                assert!(got == want.into_iter().collect::<Vec<_>>(), "bits {bits} keep {keep}");
+                let got: Vec<(W, u64)> = h.sorted(&d).collect();
+                assert!(got == want.into_iter().collect::<Vec<_>>(), "{} bits {bits} keep {keep}", W::BITS);
                 if keep {
                     h.clear_sorted(&d);
                     assert_eq!(h.len(), 0);
@@ -3575,59 +3688,75 @@ mod tests {
         check::<u64>(Hash::Packed(PackedAcc::with_slots(1 << 10, 30)), 34, true);
         check::<u32>(Hash::Wide(HashAcc::with_slots(1 << 10)), 20, false);
         check::<u64>(Hash::Wide(HashAcc::with_slots(1 << 10)), 60, false);
+        check::<u128>(Hash::Wide(HashAcc::with_slots(1 << 10)), 116, false);
+    }
+
+    /// Reads at 30x of a 20 kb genome (2 kb each), and the same reads after
+    /// two unrelated 150 kb sequences.
+    fn genome_reads(seed: &mut u64) -> (Vec<Vec<u8>>, [Vec<u8>; 2]) {
+        let genome = lcg_seq(20_000, seed);
+        let reads = (0..300)
+            .map(|_| {
+                *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let at = (*seed >> 33) as usize % (genome.len() - 2000);
+                genome[at..at + 2000].to_vec()
+            })
+            .collect();
+        (reads, [lcg_seq(150_000, seed), lcg_seq(150_000, seed)])
     }
 
     #[test]
     fn reads_switch_to_hash_tables() {
-        // reads at 30x of a 20 kb genome, in fills of about 24K k-mers: the
-        // second fill finds most k-mers already counted, so later fills go
-        // into hash tables; the counts must still be exact
-        let mut seed = 17;
-        let genome = lcg_seq(20_000, &mut seed);
-        let reads: Vec<Vec<u8>> = (0..300)
-            .map(|_| {
-                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                let at = (seed >> 33) as usize % (genome.len() - 2000);
-                genome[at..at + 2000].to_vec()
-            })
-            .collect();
-        // and the same reads after two unrelated 150 kb sequences, which fill
+        // in fills of about 24K k-mers, the second finds most k-mers of the
+        // reads already counted, so later fills go into hash tables; the
+        // counts must still be exact. The unrelated sequences first fill
         // the first two fills with k-mers seen once: the switch comes later
-        let other = [lcg_seq(150_000, &mut seed), lcg_seq(150_000, &mut seed)];
+        let mut seed = 17;
+        let (reads, other) = genome_reads(&mut seed);
         let late: Vec<&[u8]> = other.iter().map(|v| v.as_slice()).chain(reads.iter().map(|v| v.as_slice())).collect();
         let refs: Vec<&[u8]> = reads.iter().map(|v| v.as_slice()).collect();
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
         for (what, refs) in [("reads", &refs), ("late", &late)] {
-          let seqs: Sequences = refs.iter().collect();
-          for k in [21usize, 31] {
-            let want: Vec<(u64, usize)> = naive(refs, k).into_iter().map(|(x, n)| (x, n.min(32767))).collect();
-            for hash in [None, Some(false), Some(true)] {
-                let mode = Mode { rescan: false, hash };
-                let (c, at) = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap().install(|| {
-                    SWITCHED_AT.with(|c| c.set(0));
-                    let c = if k <= 23 {
-                        engine::<u32, 16>(k, 3, Input::Borrowed(&seqs), Budget::words::<u32>(25_000), &test_tmp(), mode)
-                    } else {
-                        engine::<u64, 8>(k, 3, Input::Borrowed(&seqs), Budget::words::<u64>(25_000), &test_tmp(), mode)
+            let seqs: Sequences = refs.iter().collect();
+            for k in [21usize, 31, 36, 40, 64] {
+                let want = clipped(refs, k);
+                for hash in [None, Some(false), Some(true)] {
+                    let mode = Mode { rescan: false, hash };
+                    let w = word_size(k);
+                    let (c, at) = pool.install(|| {
+                        SWITCHED_AT.with(|c| c.set(0));
+                        let c = engine_as(k, w, &seqs, Budget::words(25_000, bytes(w)), mode);
+                        (c, SWITCHED_AT.with(|c| c.get()))
+                    });
+                    let tag = format!("{what} k={k} hash={hash:?}");
+                    match (hash, what) {
+                        (Some(false), _) => assert_eq!(at, 0, "{tag}: switched"),
+                        (Some(true), _) => assert_eq!(at, 1, "{tag}: switch"),
+                        (None, "reads") => assert_eq!(at, 2, "{tag}: switch"),
+                        _ => assert!(at > 2, "{tag}: switched at fill {at}"),
                     }
-                    .unwrap();
-                    (c, SWITCHED_AT.with(|c| c.get()))
-                });
-                let tag = format!("{what} k={k} hash={hash:?}");
-                match (hash, what) {
-                    (Some(false), _) => assert_eq!(at, 0, "{tag}: switched"),
-                    (Some(true), _) => assert_eq!(at, 1, "{tag}: switch"),
-                    (None, "reads") => assert_eq!(at, 2, "{tag}: switch"),
-                    _ => assert!(at > 2, "{tag}: switched at fill {at}"),
-                }
-                let got: Vec<(u64, usize)> = c.iter().map(|(x, n)| (x.bits(), n as usize)).collect();
-                assert!(got == want, "{tag}");
-                assert_eq!(c.histogram().distinct() as usize, c.len());
-                for &(x, n) in want.iter().step_by(13) {
-                    assert_eq!(c.lookup_bits(x) as usize, n);
+                    assert!(got(&c) == want, "{tag}");
+                    assert_eq!(c.histogram().distinct() as usize, c.len());
+                    for &(x, n) in want.iter().step_by(13) {
+                        assert_eq!(c.lookup(x) as usize, n);
+                    }
                 }
             }
-          }
         }
+    }
+
+    /// [`count_streamed`] with the words and code [`word_size`] picks for k.
+    fn streamed_as(k: usize, mem: usize, mode: Mode, input: &Path, pool: &rayon::ThreadPool, ending: Ending) -> Ended {
+        let opts = crate::ReadOptions { threads: pool.current_num_threads(), ..Default::default() };
+        let (tmp, f) = (test_tmp(), [input]);
+        match word_size(k) {
+            WordSize::W32 => count_streamed::<u64, u32, 16, _>(k, Budget::new(mem, 4), &tmp, mode, &f, &opts, pool, ending),
+            WordSize::W64 if k <= 32 => count_streamed::<u64, u64, 8, _>(k, Budget::new(mem, 8), &tmp, mode, &f, &opts, pool, ending),
+            WordSize::W64 => count_streamed::<u128, u64, 8, _>(k, Budget::new(mem, 8), &tmp, mode, &f, &opts, pool, ending),
+            WordSize::W128 => count_streamed::<u128, u128, 4, _>(k, Budget::new(mem, 16), &tmp, mode, &f, &opts, pool, ending),
+        }
+        .unwrap()
+        .0
     }
 
     #[test]
@@ -3637,15 +3766,13 @@ mod tests {
         // write, byte for byte (index width guessed right and wrong; one
         // part and several), and the histograms the same
         let mut seed = 31;
-        let genome = lcg_seq(20_000, &mut seed);
+        let (reads, other) = genome_reads(&mut seed);
         let mut fa = String::new();
-        for (i, s) in [lcg_seq(150_000, &mut seed), lcg_seq(150_000, &mut seed)].iter().enumerate() {
+        for (i, s) in other.iter().enumerate() {
             fa += &format!(">r{i}\n{}\n", String::from_utf8_lossy(s));
         }
-        for i in 0..300 {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            let at = (seed >> 33) as usize % (genome.len() - 2000);
-            fa += &format!(">g{i}\n{}\n", String::from_utf8_lossy(&genome[at..at + 2000]));
+        for (i, r) in reads.iter().enumerate() {
+            fa += &format!(">g{i}\n{}\n", String::from_utf8_lossy(r));
         }
         for i in 0..40 {
             fa += &format!(">a{i}\n{}\n", "A".repeat(1004));
@@ -3655,25 +3782,16 @@ mod tests {
         let input = dir.join("in.fa");
         std::fs::write(&input, fa).unwrap();
         let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
-        let opts = crate::ReadOptions { threads: 3, ..Default::default() };
         let files = |p: &Path, parts: usize| -> Vec<Vec<u8>> {
             let (stub, hidden) = crate::fastk::ktab_paths(p, parts);
             let mut v = vec![std::fs::read(stub).unwrap(), std::fs::read(p.with_extension("hist")).unwrap()];
             v.extend(hidden.iter().map(|h| std::fs::read(h).unwrap()));
             v
         };
-        for k in [21usize, 31] {
+        for k in [21usize, 31, 36, 45] {
             for (mem, hash) in [(64 << 10, None), (64 << 10, Some(true)), (1 << 20, None), (4 << 20, None)] {
                 let mode = Mode { rescan: false, hash };
-                let run = |ending: Ending| {
-                    if k <= 23 {
-                        count_streamed::<u32, 16, _>(k, Budget::new(mem, 4), &test_tmp(), mode, &[&input], &opts, &pool, ending)
-                    } else {
-                        count_streamed::<u64, 8, _>(k, Budget::new(mem, 8), &test_tmp(), mode, &[&input], &opts, &pool, ending)
-                    }
-                    .unwrap()
-                    .0
-                };
+                let run = |ending: Ending| streamed_as(k, mem, mode, &input, &pool, ending);
                 let disk = |ending: Ending| match run(ending) {
                     Ended::Disk(h) => h,
                     Ended::Counts(_) => panic!("k={k} mem={mem}: counted in one batch"),
@@ -3702,48 +3820,39 @@ mod tests {
         // budgets so small that the counts are spilled many times, in every
         // mode: the merged counts must equal a naive count
         let mut seed = 29;
-        let genome = lcg_seq(20_000, &mut seed);
-        let mut data = vec![lcg_seq(150_000, &mut seed), lcg_seq(150_000, &mut seed)];
-        for _ in 0..300 {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            let at = (seed >> 33) as usize % (genome.len() - 2000);
-            data.push(genome[at..at + 2000].to_vec());
-        }
+        let (reads, other) = genome_reads(&mut seed);
+        let mut data: Vec<Vec<u8>> = other.into_iter().chain(reads).collect();
         // one k-mer past the clip, spread over runs
-        data.extend((0..40).map(|_| vec![b'A'; 1004]));
+        data.extend((0..40).map(|_| vec![b'A'; 1004 + 40]));
         let refs: Vec<&[u8]> = data.iter().map(|v| v.as_slice()).collect();
         let seqs: Sequences = refs.iter().collect();
-        for k in [21usize, 31] {
-            let want: Vec<(u64, usize)> = naive(&refs, k).into_iter().map(|(x, n)| (x, n.min(32767))).collect();
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
+        for k in [21usize, 31, 36, 45] {
+            let want = clipped(&refs, k);
+            let total: usize = naive(&refs, k).values().sum();
+            let w = word_size(k);
             for (mem, hash) in [(64 << 10, None), (64 << 10, Some(true)), (64 << 10, Some(false)), (1 << 20, None)] {
                 let mode = Mode { rescan: false, hash };
-                let (c, runs) = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap().install(|| {
-                    let c = if k <= 23 {
-                        engine::<u32, 16>(k, 3, Input::Borrowed(&seqs), Budget::new(mem, 4), &test_tmp(), mode)
-                    } else {
-                        engine::<u64, 8>(k, 3, Input::Borrowed(&seqs), Budget::new(mem, 8), &test_tmp(), mode)
-                    }
-                    .unwrap();
+                let (c, runs) = pool.install(|| {
+                    let c = engine_as(k, w, &seqs, Budget::new(mem, bytes(w)), mode);
                     (c, SPILLED.with(|c| c.get()))
                 });
                 let tag = format!("k={k} mem={mem} hash={hash:?}");
                 assert!(runs > 1, "{tag}: {runs} runs");
-                let got: Vec<(u64, usize)> = c.iter().map(|(x, n)| (x.bits(), n as usize)).collect();
-                assert!(got == want, "{tag}");
+                assert!(got(&c) == want, "{tag}");
                 assert_eq!(c.histogram().distinct() as usize, c.len(), "{tag}");
                 assert_eq!(c.histogram().get(32767), 1, "{tag}");
-                let total: usize = naive(&refs, k).values().sum();
                 assert_eq!(c.histogram().instances() as usize, total, "{tag}");
                 for &(x, n) in want.iter().step_by(17) {
-                    assert_eq!(c.lookup_bits(x) as usize, n, "{tag}");
-                    assert_eq!(c.lookup_bits(x ^ 2), want.binary_search_by_key(&(x ^ 2), |p| p.0).map_or(0, |i| want[i].1 as u16), "{tag}");
+                    assert_eq!(c.lookup(x) as usize, n, "{tag}");
+                    assert_eq!(c.lookup(x ^ 2), want.binary_search_by_key(&(x ^ 2), |p| p.0).map_or(0, |i| want[i].1 as u16), "{tag}");
                 }
-                let mut buf = crate::profile::SegmentBuf::default();
+                let mut buf = crate::profile::SegmentBuf::<u128>::default();
                 let (lo, hi) = (want[want.len() / 4].0, want[3 * want.len() / 4].0);
-                let (ks, _) = crate::profile::Sealed::segment(&c, lo, hi, &mut buf);
-                let w: Vec<u64> = want.iter().map(|p| p.0).filter(|&x| x >= lo && x <= hi).collect();
+                let (ks, _) = c.segment(lo, hi, &mut buf);
+                let w: Vec<u128> = want.iter().map(|p| p.0).filter(|&x| x >= lo && x <= hi).collect();
                 assert_eq!(ks, &w[..], "{tag}: segment");
-                let pieces: usize = c.pieces().iter().map(|p| p.counts.len()).sum();
+                let pieces: usize = c.pieces::<u128>().iter().map(|p| p.counts.len()).sum();
                 assert_eq!(pieces, want.len(), "{tag}: pieces");
             }
         }
@@ -3751,11 +3860,13 @@ mod tests {
 
     #[test]
     fn clips_at_32767() {
-        let s = vec![b'A'; 40000];
-        let c = Counter::new(5).unwrap().threads(2).count_seqs([&s]).unwrap();
-        assert_eq!(c.len(), 1);
-        assert_eq!(c.iter().next().unwrap().1, 32767);
-        assert_eq!(c.histogram().get(32767), 1);
-        assert_eq!(c.histogram().instances(), 39996);
+        for k in [5usize, 33, 64] {
+            let s = vec![b'A'; 40000];
+            let c = Counter::new(k).unwrap().threads(2).count_seqs([&s]).unwrap();
+            assert_eq!(c.len(), 1);
+            assert_eq!(c.iter().next().unwrap().1, 32767);
+            assert_eq!(c.histogram().get(32767), 1);
+            assert_eq!(c.histogram().instances(), 40000 - k as i64 + 1);
+        }
     }
 }

@@ -6,7 +6,8 @@
 //!
 //! In a run, a bucket is its (k-mer, count) pairs in increasing k-mer
 //! order, each as two LEB128 varints: the k-mer's bits below the bucket
-//! minus the previous k-mer's (the first minus 0), and the count. The file
+//! (its word) minus the previous k-mer's (the first minus 0), and the
+//! count. The file
 //! is removed as soon as it is made, so its space is freed however the
 //! count ends.
 
@@ -61,15 +62,15 @@ impl Spill {
     /// at the end of the file (from any thread), each as the gap from the
     /// last and the count, LEB128, through `buf` a piece at a time (so a big
     /// bucket takes no more memory); returns where, for [`Spill::add_run`].
-    pub(super) fn write_pairs(&self, pairs: impl Iterator<Item = (u64, u64)> + Clone, buf: &mut Vec<u8>) -> Result<Seg> {
-        let (mut bytes, mut n, mut last) = (0u64, 0u64, 0u64);
+    pub(super) fn write_pairs<W: Word>(&self, pairs: impl Iterator<Item = (W, u64)> + Clone, buf: &mut Vec<u8>) -> Result<Seg> {
+        let (mut bytes, mut n, mut last) = (0u64, 0u64, W::default());
         for (x, c) in pairs.clone() {
             bytes += (varint_len(x - last) + varint_len(c)) as u64;
             n += 1;
             last = x;
         }
         let off = self.end.fetch_add(bytes, Ordering::Relaxed);
-        let (mut at, mut last) = (off, 0u64);
+        let (mut at, mut last) = (off, W::default());
         buf.clear();
         for (x, c) in pairs {
             put(buf, x - last);
@@ -118,26 +119,42 @@ pub(super) const PIECE: usize = 1 << 16;
 
 /// Bytes of `v` as a LEB128 varint.
 #[inline]
-fn varint_len(v: u64) -> usize {
-    (64 - (v | 1).leading_zeros() as usize).div_ceil(7)
+fn varint_len<W: Word>(v: W) -> usize {
+    let bits = if W::BITS <= 64 { 64 - (v.to_u64() | 1).leading_zeros() } else { 128 - (v.to_u128() | 1).leading_zeros() };
+    (bits as usize).div_ceil(7)
 }
 
 #[inline]
-fn put(out: &mut Vec<u8>, mut v: u64) {
-    while v >= 0x80 {
-        out.push(v as u8 | 0x80);
-        v >>= 7;
+fn put<W: Word>(out: &mut Vec<u8>, mut v: W) {
+    let top = W::from_u64(0x80);
+    while v >= top {
+        out.push(v.to_u64() as u8 | 0x80);
+        v = v >> 7;
     }
-    out.push(v as u8);
+    out.push(v.to_u64() as u8);
+}
+
+/// The LEB128 varint at `b[*i]`, moving `*i` past it.
+#[inline]
+fn get<W: Word>(b: &[u8], i: &mut usize) -> W {
+    let (mut v, mut sh) = (W::default(), 0u32);
+    loop {
+        let byte = b[*i];
+        *i += 1;
+        v = v | W::from_u64((byte & 0x7f) as u64) << sh;
+        if byte < 0x80 {
+            return v;
+        }
+        sh += 7;
+    }
 }
 
 /// Appends sorted distinct k-mers `ks` and their counts `cs` to `out`, as
 /// [`Spill::write_pairs`] writes them.
 #[cfg(test)]
 fn encode<W: Word>(ks: &[W], cs: &[u32], out: &mut Vec<u8>) {
-    let mut last = 0u64;
+    let mut last = W::default();
     for (&x, &c) in ks.iter().zip(cs) {
-        let x = x.to_u64();
         put(out, x - last);
         put(out, c as u64);
         last = x;
@@ -145,47 +162,33 @@ fn encode<W: Word>(ks: &[W], cs: &[u32], out: &mut Vec<u8>) {
 }
 
 /// The (k-mer, count) pairs of an encoded bucket, in order.
-pub(super) struct Decoder<'a> {
+pub(super) struct Decoder<'a, W> {
     b: &'a [u8],
     i: usize,
-    last: u64,
+    last: W,
 }
 
-impl<'a> Decoder<'a> {
-    pub(super) fn new(b: &'a [u8]) -> Decoder<'a> {
-        Decoder { b, i: 0, last: 0 }
-    }
-
-    #[inline]
-    fn get(&mut self) -> u64 {
-        let (mut v, mut sh) = (0u64, 0u32);
-        loop {
-            let byte = self.b[self.i];
-            self.i += 1;
-            v |= ((byte & 0x7f) as u64) << sh;
-            if byte < 0x80 {
-                return v;
-            }
-            sh += 7;
-        }
+impl<'a, W: Word> Decoder<'a, W> {
+    pub(super) fn new(b: &'a [u8]) -> Decoder<'a, W> {
+        Decoder { b, i: 0, last: W::default() }
     }
 }
 
-impl Iterator for Decoder<'_> {
-    type Item = (u64, u64);
+impl<W: Word> Iterator for Decoder<'_, W> {
+    type Item = (W, u64);
     #[inline]
-    fn next(&mut self) -> Option<(u64, u64)> {
+    fn next(&mut self) -> Option<(W, u64)> {
         if self.i >= self.b.len() {
             return None;
         }
-        self.last += self.get();
-        Some((self.last, self.get()))
+        self.last = self.last + get::<W>(self.b, &mut self.i);
+        Some((self.last, get::<u64>(self.b, &mut self.i)))
     }
 }
 
 /// A bucket of a run, read [`PIECE`] bytes at a time as it is decoded, so
 /// that merging a big bucket's runs takes no more memory than a small one's.
-pub(super) struct RunReader<'a> {
+pub(super) struct RunReader<'a, W> {
     spill: &'a Spill,
     /// file offset of the next bytes to read, and the end of the bucket
     off: u64,
@@ -193,16 +196,16 @@ pub(super) struct RunReader<'a> {
     buf: Vec<u8>,
     /// next byte of `buf` to decode
     i: usize,
-    last: u64,
+    last: W,
     /// the first read error, which ends the run early
     err: Option<Error>,
 }
 
-impl<'a> RunReader<'a> {
+impl<'a, W: Word> RunReader<'a, W> {
     /// Bucket `seg` of a run, read into `buf` (its memory used again).
-    pub(super) fn new(spill: &'a Spill, seg: Seg, mut buf: Vec<u8>) -> RunReader<'a> {
+    pub(super) fn new(spill: &'a Spill, seg: Seg, mut buf: Vec<u8>) -> RunReader<'a, W> {
         buf.clear();
-        RunReader { spill, off: seg.off, end: seg.off + seg.bytes, buf, i: 0, last: 0, err: None }
+        RunReader { spill, off: seg.off, end: seg.off + seg.bytes, buf, i: 0, last: W::default(), err: None }
     }
 
     /// The buffer, for the next reader; the read error, if any.
@@ -210,11 +213,12 @@ impl<'a> RunReader<'a> {
         (self.buf, self.err)
     }
 
-    /// Keeps at least one whole pair (at most 20 bytes) ahead of `i`,
-    /// unless the bucket ends sooner.
+    /// Keeps at least one whole pair (at most 29 bytes: a gap of up to 128
+    /// bits and a count of up to 64) ahead of `i`, unless the bucket ends
+    /// sooner.
     #[inline]
     fn fill(&mut self) {
-        if self.buf.len() - self.i >= 20 || self.off == self.end || self.err.is_some() {
+        if self.buf.len() - self.i >= 32 || self.off == self.end || self.err.is_some() {
             return;
         }
         self.buf.drain(..self.i);
@@ -232,37 +236,24 @@ impl<'a> RunReader<'a> {
         }
     }
 
-    #[inline]
-    fn get(&mut self) -> u64 {
-        let (mut v, mut sh) = (0u64, 0u32);
-        loop {
-            let byte = self.buf[self.i];
-            self.i += 1;
-            v |= ((byte & 0x7f) as u64) << sh;
-            if byte < 0x80 {
-                return v;
-            }
-            sh += 7;
-        }
-    }
 }
 
-impl Iterator for RunReader<'_> {
-    type Item = (u64, u64);
+impl<W: Word> Iterator for RunReader<'_, W> {
+    type Item = (W, u64);
     #[inline]
-    fn next(&mut self) -> Option<(u64, u64)> {
+    fn next(&mut self) -> Option<(W, u64)> {
         self.fill();
         if self.i >= self.buf.len() {
             return None;
         }
-        self.last += self.get();
-        Some((self.last, self.get()))
+        self.last = self.last + get::<W>(&self.buf, &mut self.i);
+        Some((self.last, get::<u64>(&self.buf, &mut self.i)))
     }
 }
 
 /// Merges as [`merge_with`] does, from sorted (k-mer, count) pairs in
 /// memory, `mem`, and runs read as they are merged.
-pub(super) fn merge_streams(mem: impl Iterator<Item = (u64, u64)>, runs: &mut [RunReader], mut emit: impl FnMut(u64, u64)) {
+pub(super) fn merge_streams<W: Word>(mem: impl Iterator<Item = (W, u64)>, runs: &mut [RunReader<W>], mut emit: impl FnMut(W, u64)) {
     use std::cmp::Reverse;
     if runs.is_empty() {
         for (x, c) in mem {
@@ -274,7 +265,7 @@ pub(super) fn merge_streams(mem: impl Iterator<Item = (u64, u64)>, runs: &mut [R
     let src = runs.len();
     let mut mem = mem;
     let mut heap = std::collections::BinaryHeap::with_capacity(src + 1);
-    let mut advance = |i: usize, heap: &mut std::collections::BinaryHeap<Reverse<(u64, usize, u64)>>| {
+    let mut advance = |i: usize, heap: &mut std::collections::BinaryHeap<Reverse<(W, usize, u64)>>| {
         let x = if i == src { mem.next() } else { runs[i].next() };
         if let Some((x, n)) = x {
             heap.push(Reverse((x, i, n)));
@@ -304,17 +295,17 @@ pub(super) fn merge_streams(mem: impl Iterator<Item = (u64, u64)>, runs: &mut [R
 /// k-mer and clipping them as `tally` does. Returns the distinct k-mers and
 /// the true total of the clipped counts. `out_k` and `out_c` have room for
 /// every k-mer of every source.
-pub(super) fn merge<W: Word, C: Copy>(
+pub(super) fn merge<W: Word, T: Copy>(
     ks: &[W],
     cs: &[u32],
     runs: &[Vec<u8>],
     out_k: &mut [W],
-    out_c: &mut [C],
-    tally: impl Fn(usize) -> (C, u64),
+    out_c: &mut [T],
+    tally: impl Fn(usize) -> (T, u64),
 ) -> (usize, u64) {
     let (mut u, mut clipped) = (0usize, 0u64);
     merge_with(ks, cs, runs, |m, c| {
-        out_k[u] = W::from_u64(m);
+        out_k[u] = m;
         let (v, x) = tally(c.min(usize::MAX as u64) as usize);
         out_c[u] = v;
         clipped += x;
@@ -326,22 +317,22 @@ pub(super) fn merge<W: Word, C: Copy>(
 /// Merges as [`merge`] does, giving each distinct k-mer and its summed
 /// count to `emit`, in order. The sources' next k-mers are kept in a heap,
 /// so each k-mer costs a few comparisons however many runs there are.
-pub(super) fn merge_with<W: Word>(ks: &[W], cs: &[u32], runs: &[Vec<u8>], mut emit: impl FnMut(u64, u64)) {
+pub(super) fn merge_with<W: Word>(ks: &[W], cs: &[u32], runs: &[Vec<u8>], mut emit: impl FnMut(W, u64)) {
     use std::cmp::Reverse;
     if runs.is_empty() {
         for (&x, &c) in ks.iter().zip(cs) {
-            emit(x.to_u64(), c as u64);
+            emit(x, c as u64);
         }
         return;
     }
-    let mut decs: Vec<Decoder> = runs.iter().map(|r| Decoder::new(r)).collect();
+    let mut decs: Vec<Decoder<W>> = runs.iter().map(|r| Decoder::new(r)).collect();
     // source `mem` is the k-mers in memory; entries are (k-mer, source, count)
     let mem = decs.len();
     let mut heap = std::collections::BinaryHeap::with_capacity(mem + 1);
     let mut j = 0usize;
-    let mut advance = |i: usize, heap: &mut std::collections::BinaryHeap<Reverse<(u64, usize, u64)>>| {
+    let mut advance = |i: usize, heap: &mut std::collections::BinaryHeap<Reverse<(W, usize, u64)>>| {
         let x = if i == mem {
-            let x = ks.get(j).map(|&x| (x.to_u64(), cs[j] as u64));
+            let x = ks.get(j).map(|&x| (x, cs[j] as u64));
             j += 1;
             x
         } else {
@@ -473,7 +464,7 @@ mod tests {
         }
         let mut want = Vec::new();
         merge_with(&mem.0, &mem.1, &whole, |m, c| want.push((m, c)));
-        let mut readers: Vec<RunReader> = s.segments(0).zip(bufs).map(|(g, b)| RunReader::new(&s, g, b)).collect();
+        let mut readers: Vec<RunReader<u64>> = s.segments(0).zip(bufs).map(|(g, b)| RunReader::new(&s, g, b)).collect();
         let mut got = Vec::new();
         merge_streams(mem.0.iter().zip(&mem.1).map(|(&k, &c)| (k, c as u64)), &mut readers, |m, c| got.push((m, c)));
         assert_eq!(got, want);
