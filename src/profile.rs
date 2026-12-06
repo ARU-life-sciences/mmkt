@@ -211,7 +211,7 @@ fn profile_slice_as<K: KmerCounts + ?Sized, C: Code>(counts: &K, seq: &[u8], out
 ///    sequentially.
 ///
 /// Memory: 2 bytes per input base for the profile, plus 4 (k <= 23), 8
-/// (k <= 38) or 16 bytes per k-mer for the queries; rounds over ranges of
+/// (k <= 39) or 16 bytes per k-mer for the queries; rounds over ranges of
 /// buckets bound the latter. Runs on the current rayon pool (the caller
 /// installs its own).
 pub(crate) fn profile_arena<K: KmerCounts + ?Sized>(counts: &K, seqs: &Sequences) -> Buf<u16> {

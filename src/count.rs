@@ -2146,10 +2146,13 @@ fn slot_ends<W: Word>(ks: &[W], es: &mut [u32], islot_shift: u32) {
 }
 
 /// Bucket bits a word may need to hold the rest of a k-mer beyond which
-/// the next wider words are used: one round of 2^14 write streams. So k <=
-/// 23 takes `u32` words, k <= 32 `u64`, k <= 38 `u64` below a `u128` code
-/// (63 bits, [`word_bits`]), and longer k-mers `u128`.
-pub(crate) const WORD_MAX_NEED: u32 = 14;
+/// the next wider words are used: 2^15 write streams at most. So k <= 23
+/// takes `u32` words, k <= 32 `u64`, k <= 39 `u64` below a `u128` code (63
+/// bits, [`word_bits`]), and longer k-mers `u128`. Only k39 takes 2^15
+/// buckets (u32 words at k24 would need 2^16): there u64 words took a
+/// quarter less CPU than u128 words at --mem 12, and as long or less wall
+/// time at --mem 2 to 12 and with -p, on four nodes (2026-12).
+pub(crate) const WORD_MAX_NEED: u32 = 15;
 
 /// The words k-mers are stored in below their bucket.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3431,11 +3434,11 @@ mod tests {
 
     #[test]
     fn words_by_k() {
-        // u32 to k 23, u64 to k 38 (to 32 below a u64 code, then 63 bits
+        // u32 to k 23, u64 to k 39 (to 32 below a u64 code, then 63 bits
         // below a u128's bucket), u128 above
         let w: Vec<WordSize> = [5usize, 23, 24, 32, 33, 38, 39, 40, 64].iter().map(|&k| word_size(k)).collect();
         use WordSize::*;
-        assert_eq!(w, [W32, W32, W64, W64, W64, W64, W128, W128, W128]);
+        assert_eq!(w, [W32, W32, W64, W64, W64, W64, W64, W128, W128]);
         assert_eq!((word_bits::<u64, u32>(), word_bits::<u64, u64>(), word_bits::<u128, u64>(), word_bits::<u128, u128>()), (32, 64, 63, 128));
     }
 
