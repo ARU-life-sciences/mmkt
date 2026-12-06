@@ -429,6 +429,35 @@ See bottom of this file and `~/hub/projects/mmkt.md`.
   - Left: -p lookups on Intel (random reads, ~300 s of 760); -p small
     inputs on EPYC ~3% slower (96.6 -> 99.4 s subset).
 
+- 2026-12-06: k 5 to 64 (1cb68c3, c9edbf1, b578f9f).
+  - Codes are u64 to k32 and u128 above (sealed `Code`, chosen once by
+    k); words below the bucket u32 to k23, u64 to k39 (63 bits under a
+    u128 code), u128 from k40. Every command reads and writes k <= 64.
+  - FastK the same at every k compared: bench/validate/long_k.sh (count
+    at k 5-64 in memory and spilled, -T1/-T3, -t1/-t3; profiles, Logex,
+    Fastmerge, -c/-bc at k 33/40/64; shared/windows at k40), fuzzing with
+    k up to 64. Found: Logex binned |+/&+ sums past 32767 at 32768 (old,
+    fixed); prefix_range("") at k64 (fixed). 167 tests.
+  - Full set, 1cb68c3: k31 same .hist, table and profiles as 4f01e0c;
+    k40 .hist = FastK's, EPYC node-13-12: --mem 12 539 s 12.6 GiB (FastK
+    560 s 11.2), --mem 4 926 s 4.25, -p --mem 12 1546 s (lookup 462 s).
+  - k39 in u64 words (c9edbf1, 2^15 buckets): subset, same node, against
+    u128 words: --mem 12 -10% wall, -24% CPU, peak 12.1 vs 12.6 GiB; -p
+    -5%; --mem 4 level on four nodes (a +20% seen first was node noise);
+    --mem 2 10-26% faster. Spills there were more (18 vs 14) because a
+    table needing to grow spills all while most are near empty (loads
+    0.03-0.4); resizing tables after a spill (bench/out patch) cut spills
+    2-4x but the doubling cost more than it saved: dropped.
+  - 16-byte packed u128 slots at k >= 40 (b578f9f): key << cb | count
+    in one u128, sorted in place for a spill (the 20-byte slots were
+    copied out, uncounted, which put peaks ~5% over --mem). Subset,
+    k40/48/64, ABBA on one node: wall -3 to -32%, CPU -6 to -29%, peak
+    12.05 at --mem 12; full set k40: wall level, CPU -6 to -12%, spills
+    15 -> 9, peak 12.04 GiB (hashadd 10-20% higher at full scale,
+    unexplained).
+  - Not verified: full set at k48/k64 (carries to the HashMap at k64,
+    cb 8-14); k >= 40 -p still ~1.6x FastK's (agent on lookups).
+
 ## Deliberate differences from FastK
 
 From the review in notes/fastk_review.md (FK-nn / M-n there); results are
