@@ -419,7 +419,7 @@ impl FastkTable {
     /// stored per entry is 1 byte to a whole `C`: the k-mers whose codes
     /// agree above these bits are entries
     /// [`prefix_entries`](Self::prefix_entries)`(code >> bits)`, and
-    /// [`search_raw`](Self::search_raw) finds one among them.
+    /// [`search_keys`](Self::search_keys) finds one among them.
     pub(crate) fn prefix_shift<C: Code>(&self) -> Option<u32> {
         let g = (2 * self.k).checked_sub(8 * self.ibyte)?;
         (1..=C::BYTES).contains(&self.hbyte).then_some(g as u32)
@@ -467,7 +467,7 @@ impl FastkTable {
     /// The count of the k-mer with code `x` among `raw`, the bytes of the
     /// entries of its index prefix (sorted), followed by [`TAIL`] more
     /// readable bytes; 0 if absent. Needs [`prefix_shift`](Self::prefix_shift).
-    #[inline]
+    #[cfg(test)]
     pub(crate) fn search_raw<C: Code>(&self, raw: &[u8], x: C) -> u16 {
         self.search_raw_many(raw, [x])[0]
     }
@@ -476,19 +476,47 @@ impl FastkTable {
     /// prefix at once: their binary searches take the same steps, so they
     /// run in lockstep and their loads overlap (a search is a chain of
     /// dependent loads).
-    #[inline]
+    #[cfg(test)]
     pub(crate) fn search_raw_many<C: Code, const L: usize>(&self, raw: &[u8], xs: [C; L]) -> [u16; L] {
+        let rsh = C::BITS - 8 * self.hbyte as u32;
+        let pad = self.pad();
+        self.search_keys(raw, xs.map(|x| (x << pad) & (!C::default() >> rsh)))
+    }
+
+    /// The search key of a k-mer whose code's bits below its index prefix
+    /// ([`prefix_shift`](Self::prefix_shift)) are `x`: those bits as its
+    /// entry stores them, for [`search_keys`](Self::search_keys). `K` is
+    /// `u64` where the stored bits fit one ([`keys_fit_u64`](Self::keys_fit_u64)),
+    /// else the code's type.
+    #[inline(always)]
+    pub(crate) fn key<K: Code>(&self, x: K) -> K {
+        x << self.pad()
+    }
+
+    /// Whether the k-mer bytes an entry stores fit a `u64` (k <= 44 in a
+    /// big table): its search keys may then be `u64`s whatever the code.
+    pub(crate) fn keys_fit_u64(&self) -> bool {
+        self.hbyte <= 8
+    }
+
+    /// The counts of `L` k-mers of one index prefix, given as their
+    /// [`key`](Self::key)s, among `raw`, the bytes of the prefix's entries
+    /// (sorted), followed by [`TAIL`] more readable bytes; 0 if absent.
+    /// `K` holds at least the bytes an entry stores of a k-mer. The
+    /// binary searches take the same steps, so they run in lockstep and
+    /// their loads overlap (a search is a chain of dependent loads).
+    #[inline]
+    pub(crate) fn search_keys<K: Code, const L: usize>(&self, raw: &[u8], s: [K; L]) -> [u16; L] {
         let (hb, eb) = (self.hbyte, self.ebyte);
+        debug_assert!(hb <= K::BYTES);
         let n = (raw.len() - TAIL) / eb;
         if n == 0 {
             return [0; L];
         }
-        let rsh = C::BITS - 8 * hb as u32;
-        let pad = self.pad();
-        let s = xs.map(|x| (x << pad) & (!C::default() >> rsh));
-        // SAFETY: entry i < n starts at i * eb, and C::BYTES bytes from
+        let rsh = K::BITS - 8 * hb as u32;
+        // SAFETY: entry i < n starts at i * eb, and K::BYTES bytes from
         // there are inside `raw` (the TAIL bytes past the entries).
-        let sfx = |i: usize| unsafe { C::load_be(raw.as_ptr().add(i * eb)) >> rsh };
+        let sfx = |i: usize| unsafe { K::load_be(raw.as_ptr().add(i * eb)) >> rsh };
         // branch-free lower bounds
         let (mut base, mut len) = ([0usize; L], n);
         while len > 1 {
@@ -525,7 +553,7 @@ impl FastkTable {
             let end = self.index.get()[p].min(to);
             let high = if shift >= C::BITS { C::default() } else { C::from_u64(p as u64) << shift };
             for e in (i - from) as usize..(end - from) as usize {
-                // SAFETY: as in search_raw.
+                // SAFETY: as in search_keys.
                 let s = unsafe { C::load_be(raw.as_ptr().add(e * eb)) >> rsh };
                 ks.push((high | s) >> pad);
                 cs.push(u16::from_le_bytes([raw[e * eb + hb], raw[e * eb + hb + 1]]));
@@ -1700,6 +1728,14 @@ mod tests {
                 let y = x ^ C::from_u64(2);
                 let want = ks.binary_search(&y).map_or(0, |j| cs[j]);
                 assert_eq!(t.search_raw_many(raw, [x, y, x]), [c, want, c], "{tag} search_raw_many");
+                // as the profile engine searches: keys of the bits below
+                // the prefix, as u64s where they fit
+                let below = |z: C| z & crate::radix::low::<C>(g);
+                if t.keys_fit_u64() {
+                    let key = |z: C| t.key(below(z).to_u64());
+                    assert_eq!(t.search_keys(raw, [key(x), key(y), key(x)]), [c, want, c], "{tag} search_keys u64");
+                }
+                assert_eq!(t.search_keys(raw, [t.key(below(x)), t.key(below(y))]), [c, want], "{tag} search_keys");
             }
         }
     }

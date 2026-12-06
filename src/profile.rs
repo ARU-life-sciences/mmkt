@@ -481,9 +481,10 @@ struct LookupBuf<C> {
     raw: Vec<u8>,
     /// per index prefix of the bucket: queries, then where they go
     cnt: Vec<u32>,
-    /// the queries (bits below the bucket) grouped by index prefix, and
-    /// their places in the bucket
+    /// the queries' search keys grouped by index prefix (as codes, or as
+    /// u64s where they fit one), and their places in the bucket
     xs: Vec<C>,
+    keys: Vec<u64>,
     ix: Vec<u32>,
     /// entry ranges to read
     runs: Vec<(u64, u64)>,
@@ -654,28 +655,67 @@ impl<'a> TableLookup<'a> {
             t[4].fetch_add(read, Relaxed);
         }
         tick(1);
-        // group the queries by prefix (cnt[r]: first place of group r)
-        let cnt = &mut lb.cnt;
+        // group the queries by prefix, as their search keys: u64s where the
+        // k-mer bytes of an entry fit one (k <= 44 in a big table), else
+        // codes (u128s at k > 32 take twice the memory and time)
+        // SAFETY: as for this function
+        unsafe {
+            if t.keys_fit_u64() {
+                self.group_search::<u64, W>(q, len, g, (i, p0, np, pm), &mut lb.cnt, &mut lb.keys, &mut lb.ix, &lb.raw, out, &mut tick);
+            } else {
+                self.group_search::<C, W>(q, len, g, (i, p0, np, pm), &mut lb.cnt, &mut lb.xs, &mut lb.ix, &lb.raw, out, &mut tick);
+            }
+        }
+    }
+
+    /// Groups a bucket's `len` queries at `q` by index prefix (`cnt[r +
+    /// 1]` holds the queries of prefix `p0 + r`, of `np`), each as its
+    /// search key of type `K` with its place, then answers them group by
+    /// group from the bucket's raw entries (`raw`, from entry `i`),
+    /// writing answer `d` to `out[d]`. Calls `tick(2)` once grouped and
+    /// `tick(3)` once answered.
+    ///
+    /// # Safety
+    /// `q` must be valid for reads of `len` words, and `out` for writes of
+    /// `len` u16s; the answers may overwrite the queries.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    unsafe fn group_search<K: Code, W: Word>(
+        &self,
+        q: *const W,
+        len: usize,
+        g: u32,
+        (i, p0, np, pm): (u64, usize, usize, u64),
+        cnt: &mut [u32],
+        xs: &mut Vec<K>,
+        ix: &mut Vec<u32>,
+        raw: &[u8],
+        out: *mut u16,
+        tick: &mut impl FnMut(usize),
+    ) {
+        let t = self.rd.table();
+        let eb = t.entry_bytes();
+        // cnt[r]: first place of group r
         for r in 0..np {
             cnt[r + 1] += cnt[r];
         }
-        let (xs, ix) = (&mut lb.xs, &mut lb.ix);
         if xs.len() < len {
-            xs.resize(len, C::default());
+            xs.resize(len, K::default());
             ix.resize(len, 0);
         }
+        // the bits below the prefix (the bucket is whole prefixes)
+        let km = low::<K>(g);
         for qi in 0..len {
             let w = unsafe { q.add(qi).read() };
             let r = (w.digit(g) & pm) as usize;
             let d = cnt[r] as usize;
             cnt[r] += 1;
-            xs[d] = C::of_word(w);
+            xs[d] = t.key(K::of_word(w) & km);
             ix[d] = qi as u32;
         }
         tick(2);
         // cnt[r] is now the end of group r; every query is copied, so the
         // answers may overwrite them in any order
-        let raw = &lb.raw[..];
         let mut s = 0usize;
         for (r, &e) in cnt[..np].iter().enumerate() {
             let e = e as usize;
@@ -686,10 +726,10 @@ impl<'a> TableLookup<'a> {
                 // SAFETY: every ix < len
                 unsafe {
                     match self.how.lanes {
-                        8 => search_group::<C, 8>(t, raw, lo, xs, ix, out),
-                        4 => search_group::<C, 4>(t, raw, lo, xs, ix, out),
-                        2 => search_group::<C, 2>(t, raw, lo, xs, ix, out),
-                        _ => search_group::<C, 1>(t, raw, lo, xs, ix, out),
+                        8 => search_group::<K, 8>(t, raw, xs, ix, out),
+                        4 => search_group::<K, 4>(t, raw, xs, ix, out),
+                        2 => search_group::<K, 2>(t, raw, xs, ix, out),
+                        _ => search_group::<K, 1>(t, raw, xs, ix, out),
                     }
                 }
             }
@@ -699,23 +739,23 @@ impl<'a> TableLookup<'a> {
     }
 }
 
-/// Answers the queries `lo | xs[d]` of one index prefix (its raw entries),
-/// `L` at a time, writing the answer of each to `out[ix[d]]`.
+/// Answers the queries with search keys `xs` of one index prefix (its raw
+/// entries), `L` at a time, writing the answer of each to `out[ix[d]]`.
 ///
 /// # Safety
 /// `out` must be valid for writes at every `ix[d]`.
 #[inline]
-unsafe fn search_group<C: Code, const L: usize>(t: &FastkTable, raw: &[u8], lo: C, xs: &[C], ix: &[u32], out: *mut u16) {
+unsafe fn search_group<K: Code, const L: usize>(t: &FastkTable, raw: &[u8], xs: &[K], ix: &[u32], out: *mut u16) {
     let (xc, ic) = (xs.chunks_exact(L), ix.chunks_exact(L));
     let (xr, ir) = (xc.remainder(), ic.remainder());
     for (x, i) in xc.zip(ic) {
-        let v = t.search_raw_many::<C, L>(raw, std::array::from_fn(|l| lo | x[l]));
+        let v = t.search_keys::<K, L>(raw, std::array::from_fn(|l| x[l]));
         for l in 0..L {
             unsafe { out.add(i[l] as usize).write(v[l]) };
         }
     }
     for (&x, &i) in xr.iter().zip(ir) {
-        unsafe { out.add(i as usize).write(t.search_raw(raw, lo | x)) };
+        unsafe { out.add(i as usize).write(t.search_keys::<K, 1>(raw, [x])[0]) };
     }
 }
 
