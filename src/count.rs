@@ -520,21 +520,57 @@ macro_rules! with_words {
 
 /// A word type the engine can store k-mers in.
 trait Storable: Word {
+    /// The word of a hash-table slot that packs such a key and its count
+    /// ([`PackedAcc`]; where the key leaves room, see [`Hash::packs`]), and
+    /// that a table's k-mers are sorted in ([`Hash::sort_out`]): `u64` for
+    /// `u32` and `u64` keys, `u128` for `u128` keys (k >= 40).
+    type Slot: Word;
     fn wrap(b: Buf<Self>) -> Words;
+    /// The key as a slot word (zero-extended).
+    fn to_slot(self) -> Self::Slot;
+    /// A key from a slot word below 2^`Self::BITS`.
+    fn from_slot(s: Self::Slot) -> Self;
 }
 impl Storable for u32 {
+    type Slot = u64;
     fn wrap(b: Buf<u32>) -> Words {
         Words::U32(b)
     }
+    #[inline(always)]
+    fn to_slot(self) -> u64 {
+        self as u64
+    }
+    #[inline(always)]
+    fn from_slot(s: u64) -> u32 {
+        s as u32
+    }
 }
 impl Storable for u64 {
+    type Slot = u64;
     fn wrap(b: Buf<u64>) -> Words {
         Words::U64(b)
     }
+    #[inline(always)]
+    fn to_slot(self) -> u64 {
+        self
+    }
+    #[inline(always)]
+    fn from_slot(s: u64) -> u64 {
+        s
+    }
 }
 impl Storable for u128 {
+    type Slot = u128;
     fn wrap(b: Buf<u128>) -> Words {
         Words::U128(b)
+    }
+    #[inline(always)]
+    fn to_slot(self) -> u128 {
+        self
+    }
+    #[inline(always)]
+    fn from_slot(s: u128) -> u128 {
+        s
     }
 }
 
@@ -1191,7 +1227,7 @@ impl Layout {
     /// to the bucket's accumulator: into its hash table, or sorted and
     /// counted, then merged in while in cache. Returns the k-mers the merges
     /// found already present and the distinct k-mers they merged.
-    fn add_fill<W: Word>(&self, buf: &mut [W], cs: &mut [u32], starts: &[usize], acc: &mut [Acc<W>], scratch: &[Mutex<Vec<W>>]) -> (usize, usize) {
+    fn add_fill<W: Storable>(&self, buf: &mut [W], cs: &mut [u32], starts: &[usize], acc: &mut [Acc<W>], scratch: &[Mutex<Vec<W>>]) -> (usize, usize) {
         let nb = starts.len() - 1;
         let mut work = Vec::with_capacity(nb);
         {
@@ -1299,18 +1335,20 @@ fn drop_later<T: Send + 'static>(x: T) {
 /// A bucket's distinct k-mers so far and their exact counts, while the
 /// input is counted in fills: sorted (`ks`, `cs`), or, for data with many
 /// repeats, in a hash table that a fill's k-mers are added to unsorted.
-struct Acc<W: Copy> {
+struct Acc<W: Storable> {
     ks: Vec<W>,
     cs: Vec<u32>,
     hash: Option<Hash<W>>,
 }
 
-/// A bucket's hash table: 8-byte slots packing the key and a count when
-/// the key leaves room for at least [`PACK_MIN`] count bits (u64 k-mers
-/// below the bucket's prefix), else a key and a u32 count side by side.
-enum Hash<W: Copy> {
+/// A bucket's hash table: slots packing the key and a count into one
+/// [`Storable::Slot`] word when the key leaves room for at least
+/// [`PACK_MIN`] count bits (8-byte slots for u64 k-mers below the bucket's
+/// prefix, 16-byte ones for u128 k-mers), else a key and a u32 count side
+/// by side.
+enum Hash<W: Storable> {
     Wide(HashAcc<W>),
-    Packed(PackedAcc),
+    Packed(PackedAcc<W::Slot>),
 }
 
 /// Eighths of a hash table's slots that may be full before it doubles
@@ -1359,19 +1397,30 @@ thread_local! {
 /// to a side table every 2^bits - 2 adds).
 const PACK_MIN: u32 = 8;
 
-impl<W: Word> Hash<W> {
+impl<W: Storable> Hash<W> {
+    /// Count bits of a packed slot for k-mers below 2^`bits`: what the key
+    /// leaves of the slot word, at most 32.
+    fn count_bits(bits: u32) -> u32 {
+        W::Slot::BITS.saturating_sub(bits).min(32)
+    }
+
     /// Whether a table for k-mers below 2^`bits` packs a count into each
-    /// key's slot.
+    /// key's slot (u64 and u128 words; `MMKT_PACK=0` turns it off).
     fn packs(bits: u32) -> bool {
-        // count bits: what the key leaves of 64, at most 32
-        let cb = 64u32.saturating_sub(bits).min(32);
-        W::BITS == 64 && cb >= PACK_MIN && std::env::var_os("MMKT_PACK").is_none_or(|v| v != "0")
+        W::BITS >= 64 && Self::count_bits(bits) >= PACK_MIN && std::env::var_os("MMKT_PACK").is_none_or(|v| v != "0")
+    }
+
+    /// Whether a table for k-mers below 2^`bits` is sorted in its own slots
+    /// for a drain ([`Hash::sort_out`]): packed ones, and wide ones whose
+    /// slot is a slot word (u32 words); else in buffers as big as it is.
+    fn sorts_in_place(bits: u32) -> bool {
+        Self::packs(bits) || std::mem::size_of::<Slot<W>>() == std::mem::size_of::<W::Slot>()
     }
 
     /// A table for k-mers below 2^`bits` of `slots` slots.
     fn with_slots(slots: usize, bits: u32) -> Hash<W> {
         if Self::packs(bits) {
-            Hash::Packed(PackedAcc::with_slots(slots, 64u32.saturating_sub(bits).min(32)))
+            Hash::Packed(PackedAcc::with_slots(slots, Self::count_bits(bits)))
         } else {
             Hash::Wide(HashAcc::with_slots(slots))
         }
@@ -1396,21 +1445,22 @@ impl<W: Word> Hash<W> {
 
     /// Bytes per slot of a table for k-mers below 2^`bits`.
     fn slot_bytes(bits: u32) -> usize {
-        if Self::packs(bits) { 8 } else { std::mem::size_of::<Slot<W>>() }
+        if Self::packs(bits) { std::mem::size_of::<W::Slot>() } else { std::mem::size_of::<Slot<W>>() }
     }
 
     /// Slots and bytes per slot.
     fn slots(&self) -> (usize, usize) {
         match self {
             Hash::Wide(h) => (h.slots.len(), std::mem::size_of::<Slot<W>>()),
-            Hash::Packed(h) => (h.slots.len(), 8),
+            Hash::Packed(h) => (h.slots.len(), std::mem::size_of::<W::Slot>()),
         }
     }
 
-    /// Bytes held (the side table of a packed one at about 48 per entry).
+    /// Bytes held (the side table of a packed one at about 48 per entry,
+    /// 64 for u128 keys).
     fn bytes(&self) -> usize {
         let (n, s) = self.slots();
-        n * s + if let Hash::Packed(h) = self { h.big.len() * 48 } else { 0 }
+        n * s + if let Hash::Packed(h) = self { h.big.len() * if W::Slot::BITS > 64 { 64 } else { 48 } } else { 0 }
     }
 
     fn len(&self) -> usize {
@@ -1423,7 +1473,7 @@ impl<W: Word> Hash<W> {
     fn add(&mut self, x: W, c: u32) {
         match self {
             Hash::Wide(h) => h.add(x, c),
-            Hash::Packed(h) => h.add(x.to_u64(), c as u64),
+            Hash::Packed(h) => h.add(x.to_slot(), c as u64),
         }
     }
 
@@ -1441,26 +1491,29 @@ impl<W: Word> Hash<W> {
         }
     }
 
-    /// The slots as `u64`s, where a slot is 8 bytes (packed ones, and wide
-    /// ones of `u32` words); `None` for wide ones of `u64` words.
-    fn slots_u64(&mut self) -> Option<&mut [u64]> {
+    /// The slots as slot words, where a slot is one (packed ones, and wide
+    /// ones of `u32` words, 8 bytes); `None` for wide ones of `u64` and
+    /// `u128` words.
+    fn slot_words(&mut self) -> Option<&mut [W::Slot]> {
         match self {
             Hash::Packed(h) => Some(&mut h.slots[..]),
-            Hash::Wide(h) if std::mem::size_of::<Slot<W>>() == 8 && !h.slots.is_empty() => {
-                // SAFETY: 8-byte slots of plain integers, in a mapping of
-                // their own (so aligned for u64), viewed as as many u64s
-                Some(unsafe { std::slice::from_raw_parts_mut(h.slots.as_mut_ptr() as *mut u64, h.slots.len()) })
+            Hash::Wide(h) if std::mem::size_of::<Slot<W>>() == std::mem::size_of::<W::Slot>() && !h.slots.is_empty() => {
+                // SAFETY: slots of plain integers as big as a slot word, in
+                // a mapping of their own (so aligned for it), viewed as as
+                // many slot words
+                Some(unsafe { std::slice::from_raw_parts_mut(h.slots.as_mut_ptr() as *mut W::Slot, h.slots.len()) })
             }
             Hash::Wide(_) => None,
         }
     }
 
     /// Sorts the k-mers for a drain, then [`Hash::sorted`] gives them: in
-    /// the table's own slots where a slot holds one as a `u64`, moved to the
-    /// front in order (a wide slot's key and count swapped to `key << 32 |
-    /// count`, so that the value orders it); else in `d`'s buffers, the
-    /// table emptied (its memory kept if `keep`, for a spill). In-place
-    /// slots are no table until [`Hash::clear_sorted`] (or dropped).
+    /// the table's own slots where a slot is a slot word (packed slots
+    /// `key << cb | count`; a wide `u32` slot's key and count swapped to
+    /// `key << 32 | count`, so that the value orders it), moved to the
+    /// front in order; else in `d`'s buffers, the table emptied (its memory
+    /// kept if `keep`, for a spill). In-place slots are no table until
+    /// [`Hash::clear_sorted`] (or dropped).
     fn sort_out(&mut self, bits: u32, keep: bool, d: &mut Drain<W>) {
         d.carry.clear();
         let lo = match self {
@@ -1473,20 +1526,22 @@ impl<W: Word> Hash<W> {
         };
         let wide = matches!(self, Hash::Wide(_));
         let tmp = &mut d.tmp;
-        match self.slots_u64() {
+        match self.slot_words() {
             Some(s) => {
+                let zero = W::Slot::default();
                 let mut n = 0;
                 for r in 0..s.len() {
                     let v = s[r];
-                    if v != 0 {
+                    if v != zero {
                         // an empty slot is 0, and so is every one past n
-                        s[r] = 0;
-                        s[n] = if wide { v.rotate_left(32) } else { v };
+                        s[r] = zero;
+                        // (wide: a u32 slot read as a u64, rotated by 32)
+                        s[n] = if wide { v << 32 | v >> (W::Slot::BITS - 32) } else { v };
                         n += 1;
                     }
                 }
                 // keys below 2^bits, shifted past the counts' bits
-                sort_in_place(&mut s[..n], tmp, (bits + lo).min(64));
+                sort_in_place(&mut s[..n], tmp, (bits + lo).min(W::Slot::BITS));
                 (d.slots, d.lo) = (Some(n), lo);
             }
             None => {
@@ -1501,7 +1556,7 @@ impl<W: Word> Hash<W> {
     /// The k-mers in order and their counts, after [`Hash::sort_out`] with
     /// `d`.
     fn sorted<'a>(&'a mut self, d: &'a Drain<W>) -> Sorted<'a, W> {
-        match (d.slots, self.slots_u64()) {
+        match (d.slots, self.slot_words()) {
             (Some(n), Some(s)) => Sorted::Slots { s: &s[..n], lo: d.lo, carry: &d.carry, j: 0 },
             _ => Sorted::Pairs { ks: &d.ks, cs: &d.cs },
         }
@@ -1510,8 +1565,8 @@ impl<W: Word> Hash<W> {
     /// Empties a table after [`Hash::sort_out`] with `d`, keeping its
     /// memory.
     fn clear_sorted(&mut self, d: &Drain<W>) {
-        if let (Some(n), Some(s)) = (d.slots, self.slots_u64()) {
-            s[..n].fill(0);
+        if let (Some(n), Some(s)) = (d.slots, self.slot_words()) {
+            s[..n].fill(W::Slot::default());
         }
         match self {
             Hash::Wide(h) => h.len = 0,
@@ -1524,14 +1579,14 @@ impl<W: Word> Hash<W> {
 /// as the tables' own): from a table's slots sorted in place
 /// ([`Hash::sort_out`]), or from sorted vectors.
 #[derive(Clone)]
-enum Sorted<'a, W> {
+enum Sorted<'a, W: Storable> {
     /// Slots `key << lo | count`, and the counts carried past a slot's
     /// bits, (k-mer, more) in order; `j`: the next carry.
-    Slots { s: &'a [u64], lo: u32, carry: &'a [(u64, u64)], j: usize },
+    Slots { s: &'a [W::Slot], lo: u32, carry: &'a [(W::Slot, u64)], j: usize },
     Pairs { ks: &'a [W], cs: &'a [u32] },
 }
 
-impl<W: Word> Iterator for Sorted<'_, W> {
+impl<W: Storable> Iterator for Sorted<'_, W> {
     type Item = (W, u64);
     #[inline]
     fn next(&mut self) -> Option<(W, u64)> {
@@ -1539,14 +1594,15 @@ impl<W: Word> Iterator for Sorted<'_, W> {
             Sorted::Slots { s, lo, carry, j } => {
                 let (&v, rest) = s.split_first()?;
                 *s = rest;
-                let (x, mut c) = (v >> *lo, v & ((1u64 << *lo) - 1));
+                // (lo <= 32: the count is in the low 64 bits)
+                let (x, mut c) = (v >> *lo, v.to_u64() & ((1u64 << *lo) - 1));
                 if let Some(&(y, more)) = carry.get(*j)
                     && y == x
                 {
                     c = (c + more).min(u32::MAX as u64);
                     *j += 1;
                 }
-                Some((W::from_u64(x), c))
+                Some((W::from_slot(x), c))
             }
             Sorted::Pairs { ks, cs } => {
                 let ((&x, rk), (&c, rc)) = (ks.split_first()?, cs.split_first()?);
@@ -1564,11 +1620,11 @@ const IN_PLACE_SMALL: usize = 1 << 14;
 /// grows to for [`IN_PLACE_SMALL`] keys: a bigger group is first split in
 /// place by its top 8 bits (an American flag sort pass), and its parts
 /// sorted the same way.
-fn sort_in_place(v: &mut [u64], tmp: &mut Vec<u64>, bits: u32) {
+fn sort_in_place<S: Word>(v: &mut [S], tmp: &mut Vec<S>, bits: u32) {
     let n = v.len();
     if n <= IN_PLACE_SMALL {
         if tmp.len() < n {
-            tmp.resize(n, 0);
+            tmp.resize(n, S::default());
         }
         msd_sort(v, &mut tmp[..n], bits);
         return;
@@ -1579,7 +1635,7 @@ fn sort_in_place(v: &mut [u64], tmp: &mut Vec<u64>, bits: u32) {
     let d = bits.min(8);
     let shift = bits - d;
     let mask = (1u64 << d) - 1;
-    let digit = |x: u64| ((x >> shift) & mask) as usize;
+    let digit = |x: S| (x.digit(shift) & mask) as usize;
     let mut cnt = [0usize; 256];
     for &x in v.iter() {
         cnt[digit(x)] += 1;
@@ -1624,7 +1680,7 @@ fn sort_in_place(v: &mut [u64], tmp: &mut Vec<u64>, bits: u32) {
 /// would land in heap pages the last [`trim_heap`](crate::util::trim_heap)
 /// gave back, which the allocator then keeps resident.
 #[derive(Default)]
-struct Drain<W> {
+struct Drain<W: Storable> {
     /// The k-mers and their counts, for tables whose slots cannot hold
     /// them sorted.
     ks: Vec<W>,
@@ -1634,16 +1690,16 @@ struct Drain<W> {
     /// Bytes encoded (a spilled run), a piece at a time.
     out: Vec<u8>,
     /// For [`sort_in_place`]'s small groups.
-    tmp: Vec<u64>,
+    tmp: Vec<W::Slot>,
     /// After [`Hash::sort_out`]: the k-mers are the table's first `slots`
     /// slots (`Some`), each `key << lo | count`, with the counts carried
     /// past a slot's bits in `carry` (sorted); else in `ks` and `cs`.
     slots: Option<usize>,
     lo: u32,
-    carry: Vec<(u64, u64)>,
+    carry: Vec<(W::Slot, u64)>,
 }
 
-impl<W: Word> Drain<W> {
+impl<W: Storable> Drain<W> {
     /// Sorts `ks` (below 2^`bits`) with `cs`.
     fn sort(&mut self, bits: u32) {
         let a = (std::mem::take(&mut self.ks), std::mem::take(&mut self.cs));
@@ -1662,13 +1718,13 @@ impl<W: Word> Drain<W> {
     }
 }
 
-impl<W: Copy> Default for Acc<W> {
+impl<W: Storable> Default for Acc<W> {
     fn default() -> Self {
         Acc { ks: Vec::new(), cs: Vec::new(), hash: None }
     }
 }
 
-impl<W: Word> Acc<W> {
+impl<W: Storable> Acc<W> {
     /// Distinct k-mers so far.
     fn len(&self) -> usize {
         self.hash.as_ref().map_or(self.ks.len(), |h| h.len())
@@ -1813,7 +1869,7 @@ struct HashAcc<W: Copy> {
     len: usize,
 }
 
-impl<W: Word> HashAcc<W> {
+impl<W: Storable> HashAcc<W> {
     /// A table of `slots` slots.
     fn with_slots(slots: usize) -> HashAcc<W> {
         HashAcc { slots: Buf::zeroed(slots.max(8)), len: 0 }
@@ -1931,41 +1987,47 @@ impl<W: Word> HashAcc<W> {
     }
 }
 
-/// An open-addressing hash table like [`HashAcc`] in 8-byte slots: a slot
-/// is `key << cb | f`, with `f` (`cb` bits) the count kept in the slot and
-/// 0 for an empty slot. When `f` would pass 2^cb - 1, all but 1 of it is
-/// carried to `big`, so a k-mer's count is `f` plus its carries.
-struct PackedAcc {
+/// An open-addressing hash table like [`HashAcc`] in slots of one word `S`
+/// (8 bytes for u64 k-mers, 16 for u128 ones, so that no slot spans two
+/// cache lines): a slot is `key << cb | f`, with `f` (`cb` bits) the count
+/// kept in the slot and 0 for an empty slot. When `f` would pass 2^cb - 1,
+/// all but 1 of it is carried to `big`, so a k-mer's count is `f` plus its
+/// carries.
+struct PackedAcc<S: Word> {
     /// (in a mapping of its own, as [`HashAcc`]'s)
-    slots: Buf<u64>,
+    slots: Buf<S>,
     len: usize,
     cb: u32,
-    big: std::collections::HashMap<u64, u64>,
+    big: std::collections::HashMap<S, u64>,
 }
 
-impl PackedAcc {
+impl<S: Word> PackedAcc<S> {
     /// A table of `slots` slots, `cb` count bits per slot.
-    fn with_slots(slots: usize, cb: u32) -> PackedAcc {
+    fn with_slots(slots: usize, cb: u32) -> PackedAcc<S> {
         debug_assert!((PACK_MIN..=32).contains(&cb));
         PackedAcc { slots: Buf::zeroed(slots.max(8)), len: 0, cb, big: Default::default() }
     }
 
+    /// The home slot of key `x`: as [`HashAcc`]'s for the same key (a u64
+    /// key is its own hash).
     #[inline(always)]
-    fn home(&self, x: u64) -> usize {
-        home(x, self.slots.len())
+    fn home(&self, x: S) -> usize {
+        home(x.hash64(), self.slots.len())
     }
 
-    /// Adds `c` (> 0) to the count of `x` (below 2^(64 - cb)).
+    /// Adds `c` (> 0) to the count of `x` (below 2^(S::BITS - cb)).
     #[inline]
-    fn add(&mut self, x: u64, c: u64) {
+    fn add(&mut self, x: S, c: u64) {
         let (cb, n) = (self.cb, self.slots.len());
+        // (cb <= 32: a slot's count is in its low 64 bits)
         let full = (1u64 << cb) - 1;
+        let zero = S::default();
         let mut i = self.home(x);
         loop {
             // SAFETY: i < n.
             let s = unsafe { self.slots.get_unchecked_mut(i) };
-            if *s == 0 {
-                *s = x << cb | c.min(full);
+            if *s == zero {
+                *s = x << cb | S::from_u64(c.min(full));
                 if c > full {
                     *self.big.entry(x).or_insert(0) += c - full;
                 }
@@ -1976,12 +2038,12 @@ impl PackedAcc {
                 return;
             }
             if *s >> cb == x {
-                let f = (*s & full) + c;
+                let f = (s.to_u64() & full) + c;
                 if f <= full {
-                    *s += c;
+                    *s = *s + S::from_u64(c);
                 } else {
                     // keep 1 in the slot (0 would mark it empty)
-                    *s = x << cb | 1;
+                    *s = x << cb | S::from_u64(1);
                     *self.big.entry(x).or_insert(0) += f - 1;
                 }
                 return;
@@ -1997,12 +2059,12 @@ impl PackedAcc {
     /// `big`).
     fn grow_to(&mut self, slots: usize) {
         let old = std::mem::replace(&mut self.slots, Buf::zeroed(slots));
-        let (cb, n) = (self.cb, self.slots.len());
+        let (cb, n, zero) = (self.cb, self.slots.len(), S::default());
         for &s in old.iter() {
-            if s != 0 {
+            if s != zero {
                 let mut i = self.home(s >> cb);
                 // SAFETY: i < n.
-                while unsafe { *self.slots.get_unchecked(i) } != 0 {
+                while unsafe { *self.slots.get_unchecked(i) } != zero {
                     i += 1;
                     if i == n {
                         i = 0;
@@ -2015,38 +2077,38 @@ impl PackedAcc {
 
     /// Counts every k-mer of `xs` once more, prefetching as
     /// [`HashAcc::add_all`] does.
-    fn add_all<W: Word>(&mut self, xs: &[W]) {
+    fn add_all<W: Storable<Slot = S>>(&mut self, xs: &[W]) {
         const D: usize = 24;
         for &x in xs.iter().take(D) {
-            prefetch(self.slots.as_ptr().wrapping_add(self.home(x.to_u64())));
+            prefetch(self.slots.as_ptr().wrapping_add(self.home(x.to_slot())));
         }
         for (i, &x) in xs.iter().enumerate() {
             if let Some(&y) = xs.get(i + D) {
-                prefetch(self.slots.as_ptr().wrapping_add(self.home(y.to_u64())));
+                prefetch(self.slots.as_ptr().wrapping_add(self.home(y.to_slot())));
             }
-            self.add(x.to_u64(), 1);
+            self.add(x.to_slot(), 1);
         }
     }
 
     /// The k-mers and the counts in their slots, unsorted.
-    fn entries<W: Word>(&self) -> (Vec<W>, Vec<u32>) {
-        let (cb, full) = (self.cb, (1u64 << self.cb) - 1);
+    fn entries<W: Storable<Slot = S>>(&self) -> (Vec<W>, Vec<u32>) {
+        let (cb, full, zero) = (self.cb, (1u64 << self.cb) - 1, S::default());
         let mut ks = Vec::with_capacity(self.len);
         let mut cs = Vec::with_capacity(self.len);
         for &s in self.slots.iter() {
-            if s != 0 {
-                ks.push(W::from_u64(s >> cb));
-                cs.push((s & full) as u32);
+            if s != zero {
+                ks.push(W::from_slot(s >> cb));
+                cs.push((s.to_u64() & full) as u32);
             }
         }
         (ks, cs)
     }
 
     /// Sorts `entries` and adds the carries in `big`.
-    fn finish<W: Word>((ks, cs): (Vec<W>, Vec<u32>), big: std::collections::HashMap<u64, u64>, bits: u32) -> (Vec<W>, Vec<u32>) {
+    fn finish<W: Storable<Slot = S>>((ks, cs): (Vec<W>, Vec<u32>), big: std::collections::HashMap<S, u64>, bits: u32) -> (Vec<W>, Vec<u32>) {
         let (ks, mut cs) = sort_pairs(ks, cs, bits);
         for (x, more) in big {
-            let i = ks.binary_search(&W::from_u64(x)).expect("a carried k-mer has a slot");
+            let i = ks.binary_search(&W::from_slot(x)).expect("a carried k-mer has a slot");
             cs[i] = (cs[i] as u64 + more).min(u32::MAX as u64) as u32;
         }
         (ks, cs)
@@ -2054,16 +2116,16 @@ impl PackedAcc {
 
     /// The k-mers in order (keys below 2^`bits`) and their exact counts
     /// (saturating at u32::MAX, as the wide table's).
-    fn into_sorted<W: Word>(self, bits: u32) -> (Vec<W>, Vec<u32>) {
+    fn into_sorted<W: Storable<Slot = S>>(self, bits: u32) -> (Vec<W>, Vec<u32>) {
         let e = self.entries();
         drop(self.slots);
         Self::finish(e, self.big, bits)
     }
 
     /// As [`PackedAcc::into_sorted`], leaving the table empty.
-    fn drain_sorted<W: Word>(&mut self, bits: u32) -> (Vec<W>, Vec<u32>) {
+    fn drain_sorted<W: Storable<Slot = S>>(&mut self, bits: u32) -> (Vec<W>, Vec<u32>) {
         let e = self.entries();
-        self.slots.fill(0);
+        self.slots.fill(S::default());
         self.len = 0;
         Self::finish(e, std::mem::take(&mut self.big), bits)
     }
@@ -2544,7 +2606,7 @@ impl<W: Storable> Gathered<W> {
 /// to its hash table once the data show repeats (see [`Filler::count`]).
 /// Fills may come from one [`Layout`] or from many with the same buckets
 /// (batches of a stream). The k-mers are `C` codes, stored as `W` words.
-struct Filler<C, W: Copy> {
+struct Filler<C, W: Storable> {
     /// K-mers per fill.
     words: u64,
     budget: Budget,
@@ -2976,13 +3038,13 @@ impl<C: Code, W: Storable> Filler<C, W> {
         // Memory beside the windows: the tables not yet merged (each sorted
         // in its own slots), the table stream's counts, and each thread's
         // buffers: a piece of each run, a group of merged k-mers, its
-        // histogram, the sort's scratch (wide tables of u64 words, rare,
-        // are sorted in buffers as big as they are).
+        // histogram, the sort's scratch (wide tables of u64 or u128 words,
+        // rare, are sorted in buffers as big as they are).
         let abytes: Vec<usize> = acc.iter().map(|a| a.bytes()).collect();
         let mut left: usize = abytes.iter().sum();
         let nruns = spill.map_or(0, |s| s.segments(0).count());
-        let mut per_thread = nruns * (spill::PIECE + 64) + MERGE_GROUP * (std::mem::size_of::<C>() + 2) + (MAX_COUNT as usize + 1) * 8 + IN_PLACE_SMALL * 8;
-        if Hash::<W>::slot_bytes(shift) != 8 {
+        let mut per_thread = nruns * (spill::PIECE + 64) + MERGE_GROUP * (std::mem::size_of::<C>() + 2) + (MAX_COUNT as usize + 1) * 8 + IN_PLACE_SMALL * std::mem::size_of::<W::Slot>();
+        if !Hash::<W>::sorts_in_place(shift) {
             per_thread += acc.iter().map(|a| a.len()).max().unwrap_or(0) * 2 * (std::mem::size_of::<W>() + 4);
         }
         let fixed = out.as_ref().map_or(0, |o| o.bytes()) + threads * per_thread;
@@ -3127,7 +3189,7 @@ const MERGE_GROUP: usize = 1 << 16;
 /// A thread's buffers in [`Filler::merge_out`], used for bucket after
 /// bucket: its histogram, a bucket's table in order ([`Drain`]), a buffer
 /// per spilled run, and a group of merged k-mers.
-struct MergeScratch<C, W> {
+struct MergeScratch<C, W: Storable> {
     hist: Vec<u64>,
     drain: Drain<W>,
     runs: Vec<Vec<u8>>,
@@ -3135,7 +3197,7 @@ struct MergeScratch<C, W> {
     cs: Vec<u16>,
 }
 
-impl<C, W: Word> Default for MergeScratch<C, W> {
+impl<C, W: Storable> Default for MergeScratch<C, W> {
     fn default() -> Self {
         MergeScratch { hist: vec![0u64; MAX_COUNT as usize + 1], drain: Drain::default(), runs: Vec::new(), ks: Vec::new(), cs: Vec::new() }
     }
@@ -3610,6 +3672,79 @@ mod tests {
     }
 
     #[test]
+    fn packed_u128_tables_count_exactly() {
+        // 16-byte slots (k >= 40): keys below 2^bits for k 40, 48 and 64
+        // below 12 bucket bits (68, 84 and 116 bits: 32, 32 and 12 count
+        // bits) and k64 below 8 (120 bits: the fewest count bits, 8), spread
+        // over every bit (the all-ones key and the top bit alone among them),
+        // a few very common among many rare, growing from a tiny table;
+        // counts added whole past the count bits and past u32::MAX
+        // (saturating, as the wide table's); drained (a spill), grown to a
+        // size of no particular form and filled again, then given up
+        let mut r = 7u64;
+        let mut next = move || {
+            r ^= r << 13;
+            r ^= r >> 7;
+            r ^= r << 17;
+            r
+        };
+        for (k, bbits, cb) in [(40u32, 12u32, 32u32), (48, 12, 32), (64, 12, 12), (64, 8, 8)] {
+            let bits = 2 * k - bbits;
+            assert_eq!(Hash::<u128>::count_bits(bits), cb, "k{k}");
+            assert!(Hash::<u128>::packs(bits) && Hash::<u128>::slot_bytes(bits) == 16, "k{k} bits {bits}: packs");
+            let keymask = low::<u128>(bits);
+            let mut rand = || ((next() as u128) << 64 | next() as u128) & keymask;
+            let rare: Vec<u128> = (0..50_000).map(|_| rand()).collect();
+            let common: Vec<u128> = (0..20).map(|_| rand()).chain([0, keymask, 1 << (bits - 1), keymask >> 1]).collect();
+            let full = (1u64 << cb) - 1;
+            let mut packed = PackedAcc::<u128>::with_slots(5, cb);
+            let mut wide = HashAcc::<u128>::with_slots(5);
+            for round in 0..2 {
+                let mut want: BTreeMap<u128, u64> = BTreeMap::new();
+                let mut xs = Vec::new();
+                for i in 0..300_000 {
+                    let x = if i % 3 == 0 { common[(next() % common.len() as u64) as usize] } else { rare[(next() % rare.len() as u64) as usize] };
+                    xs.push(x);
+                    *want.entry(x).or_insert(0) += 1;
+                }
+                packed.add_all(&xs);
+                wide.add_all(&xs);
+                let whole = [(common[0], full), (common[1], full + 1), (keymask, 70_000), (common[2], u32::MAX as u64), (common[2], u32::MAX as u64), (1 << (bits - 1), 300_000_000), (rare[0], full - 1)];
+                for &(x, c) in &whole {
+                    let c = c.min(u32::MAX as u64);
+                    packed.add(x, c);
+                    wide.add(x, c as u32);
+                    *want.entry(x).or_insert(0) += c;
+                }
+                assert!(!packed.big.is_empty(), "k{k} cb {cb}: no carries tested");
+                let ((pk, pc), (wk, wc)) = if round == 0 {
+                    let got = (packed.drain_sorted::<u128>(bits), wide.drain_sorted(bits));
+                    assert!(packed.len == 0 && packed.big.is_empty() && wide.len == 0, "k{k} cb {cb}: drained");
+                    packed.grow_to(packed.slots.len() + 12_347);
+                    wide.grow_to(wide.slots.len() + 12_347);
+                    got
+                } else {
+                    (std::mem::replace(&mut packed, PackedAcc::with_slots(8, cb)).into_sorted::<u128>(bits), std::mem::replace(&mut wide, HashAcc::with_slots(8)).into_sorted(bits))
+                };
+                let wk2: Vec<u128> = want.keys().copied().collect();
+                let wc2: Vec<u32> = want.values().map(|&c| c.min(u32::MAX as u64) as u32).collect();
+                let tag = format!("k{k} bits {bits} cb {cb} round {round}");
+                assert!(pk == wk2, "{tag}: keys");
+                assert!(pc == wc2, "{tag}: counts");
+                assert!((pk, pc) == (wk, wc), "{tag}: packed vs wide");
+            }
+        }
+        // k <= 39 keeps its slots: 8-byte packed u64 ones where they fit,
+        // 12-byte wide ones where not (k39: 63 bits below 15 bucket bits)
+        assert!(Hash::<u64>::packs(50) && Hash::<u64>::slot_bytes(50) == 8);
+        assert!(!Hash::<u64>::packs(63) && Hash::<u64>::slot_bytes(63) == 12);
+        assert!(!Hash::<u32>::packs(20) && Hash::<u32>::slot_bytes(20) == 8 && Hash::<u32>::sorts_in_place(20));
+        // too few count bits left (k64 below 4 bucket bits): 20-byte wide
+        // slots, sorted in buffers
+        assert!(!Hash::<u128>::packs(124) && Hash::<u128>::slot_bytes(124) == 20 && !Hash::<u128>::sorts_in_place(124));
+    }
+
+    #[test]
     fn sorts_pairs() {
         fn check<W: Word>(n: usize, bits: u32, seed: &mut u64) {
             let ks: Vec<W> = (0..n)
@@ -3652,39 +3787,68 @@ mod tests {
             assert!(v == want, "n={n} bits={bits}");
         }
         assert!(tmp.len() <= IN_PLACE_SMALL);
+        // u128 slots (k >= 40): keys and counts up to every bit
+        let mut tmp = Vec::new();
+        for (n, bits) in [(1usize, 100u32), (IN_PLACE_SMALL + 1, 128), (100_000, 100), (70_000, 72), (60_000, 65), (50_000, 3)] {
+            let mut v: Vec<u128> = (0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    let hi = seed;
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    ((hi as u128) << 64 | seed as u128) & low::<u128>(bits)
+                })
+                .collect();
+            let mut want = v.clone();
+            want.sort_unstable();
+            sort_in_place(&mut v, &mut tmp, bits);
+            assert!(v == want, "u128 n={n} bits={bits}");
+        }
+        assert!(tmp.len() <= IN_PLACE_SMALL);
     }
 
     #[test]
     fn tables_sort_out_in_place() {
-        // packed tables (with carries), wide ones of u32 words (sorted in
-        // their slots) and of u64 and u128 words (in buffers): emptied for
-        // a spill and filled again, then given up for the final merge
-        fn check<W: Word>(mut h: Hash<W>, bits: u32, carry: bool) {
+        // packed tables (with carries; u64 slots, and u128 ones for k 40,
+        // 48 and 64), wide ones of u32 words (sorted in their slots) and of
+        // u64 and u128 words (in buffers): emptied for a spill and filled
+        // again, then given up for the final merge
+        fn check<W: Storable>(mut h: Hash<W>, bits: u32, carry: bool) {
             let mut seed = 3u64;
             let mut d = Drain::<W>::default();
-            // keys spread over all the bits (the top ones for u128 words)
+            let in_place = matches!(h, Hash::Packed(_)) || W::BITS == 32;
+            // keys spread over all the bits (the top ones for u128 words),
+            // the all-ones key among them
             let spread = |x: u64| W::from_u128((x as u128).rotate_right(bits.min(64)) ^ x as u128) & low::<W>(bits);
             for keep in [true, false] {
                 let mut want: BTreeMap<W, u64> = BTreeMap::new();
                 let mut xs = Vec::new();
                 for i in 0..200_000u64 {
                     seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                    let x = spread(if i % 4 == 0 { (seed >> 40) % 7 } else { (seed >> 20) % 60_000 });
+                    let x = if i % 1000 == 1 { low::<W>(bits) } else { spread(if i % 4 == 0 { (seed >> 40) % 7 } else { (seed >> 20) % 60_000 }) };
                     xs.push(x);
                     *want.entry(x).or_insert(0) += 1;
                 }
                 h.add_all(&xs);
                 if carry {
-                    h.add(spread(5), 300_000);
-                    *want.entry(spread(5)).or_insert(0) += 300_000;
+                    // past 8 count bits, and past 32 (and u32::MAX) twice
+                    for (x, c) in [(spread(5), 300_000u32), (spread(6), u32::MAX), (spread(6), u32::MAX), (low::<W>(bits), u32::MAX)] {
+                        h.add(x, c);
+                        *want.entry(x).or_insert(0) += c as u64;
+                    }
                 }
+                let want: Vec<(W, u64)> = want.into_iter().map(|(x, c)| (x, c.min(u32::MAX as u64))).collect();
                 h.sort_out(bits, keep, &mut d);
+                assert_eq!(d.slots.is_some(), in_place, "{} bits {bits} keep {keep}: sorted in place", W::BITS);
                 let got: Vec<(W, u64)> = h.sorted(&d).collect();
-                assert!(got == want.into_iter().collect::<Vec<_>>(), "{} bits {bits} keep {keep}", W::BITS);
+                assert!(got == want, "{} bits {bits} keep {keep}", W::BITS);
                 if keep {
                     h.clear_sorted(&d);
                     assert_eq!(h.len(), 0);
                 }
+            }
+            if in_place {
+                // the small groups' scratch only
+                assert!(d.tmp.len() <= IN_PLACE_SMALL && d.ks.capacity() == 0, "{} bits {bits}: buffers", W::BITS);
             }
         }
         check::<u64>(Hash::Packed(PackedAcc::with_slots(1 << 10, 8)), 56, true);
@@ -3692,6 +3856,16 @@ mod tests {
         check::<u32>(Hash::Wide(HashAcc::with_slots(1 << 10)), 20, false);
         check::<u64>(Hash::Wide(HashAcc::with_slots(1 << 10)), 60, false);
         check::<u128>(Hash::Wide(HashAcc::with_slots(1 << 10)), 116, false);
+        // as made for k64 below 4 bucket bits (4 count bits left: wide)
+        let h = Hash::<u128>::with_slots(1 << 10, 124);
+        assert!(matches!(h, Hash::Wide(_)));
+        check::<u128>(h, 124, true);
+        // 16-byte slots: k40, k48 and k64 below 12 bucket bits, k64 below 8
+        for bits in [68u32, 84, 116, 120] {
+            let h = Hash::<u128>::with_slots(1 << 10, bits);
+            assert!(matches!(&h, Hash::Packed(p) if p.cb == Hash::<u128>::count_bits(bits)), "bits {bits}");
+            check::<u128>(h, bits, true);
+        }
     }
 
     /// Reads at 30x of a 20 kb genome (2 kb each), and the same reads after
@@ -3791,7 +3965,9 @@ mod tests {
             v.extend(hidden.iter().map(|h| std::fs::read(h).unwrap()));
             v
         };
-        for k in [21usize, 31, 36, 45] {
+        // (k 40, 45 and 64 in 16-byte packed slots, but k64 in wide ones at
+        // the smallest budget: 4 bucket bits leave 4 count bits)
+        for k in [21usize, 31, 36, 40, 45, 64] {
             for (mem, hash) in [(64 << 10, None), (64 << 10, Some(true)), (1 << 20, None), (4 << 20, None)] {
                 let mode = Mode { rescan: false, hash };
                 let run = |ending: Ending| streamed_as(k, mem, mode, &input, &pool, ending);
@@ -3830,7 +4006,7 @@ mod tests {
         let refs: Vec<&[u8]> = data.iter().map(|v| v.as_slice()).collect();
         let seqs: Sequences = refs.iter().collect();
         let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
-        for k in [21usize, 31, 36, 45] {
+        for k in [21usize, 31, 36, 40, 45, 48, 64] {
             let want = clipped(&refs, k);
             let total: usize = naive(&refs, k).values().sum();
             let w = word_size(k);
@@ -3841,6 +4017,12 @@ mod tests {
                     (c, SPILLED.with(|c| c.get()))
                 });
                 let tag = format!("k={k} mem={mem} hash={hash:?}");
+                if k >= 40 {
+                    // 8 bucket bits: u128 k-mers in 16-byte packed slots
+                    // (k64: the fewest count bits, the poly-A k-mer carried)
+                    let bits = 2 * k as u32 - c.bbits;
+                    assert!(c.bbits == 8 && Hash::<u128>::packs(bits) && Hash::<u128>::count_bits(bits) == if k == 64 { 8 } else { 32 }, "{tag}: bucket bits {}", c.bbits);
+                }
                 assert!(runs > 1, "{tag}: {runs} runs");
                 assert!(got(&c) == want, "{tag}");
                 assert_eq!(c.histogram().distinct() as usize, c.len(), "{tag}");
