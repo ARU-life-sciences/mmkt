@@ -345,9 +345,9 @@ dependencies = [
 
 [[package]]
 name = "mmft"
-version = "0.6.2"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12ac41456e03eeda7943713bab732352f67521f036883376dce64b5439b0a622"
+checksum = "e6809a10517c97c93a3b827f8e451b144f2f701a25d3992512b6ddd6bf810966"
 dependencies = [
  "anyhow",
  "flate2",

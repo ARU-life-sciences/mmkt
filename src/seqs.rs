@@ -308,16 +308,6 @@ impl Sequences {
     /// Appends the rest of `r`'s records, one at a time on this thread,
     /// each changed by `xf`.
     fn append(&mut self, r: &mut mmft::Reader, xf: Xform) -> anyhow::Result<()> {
-        self.append_skipping(r, 0, xf)
-    }
-
-    /// [`append`](Sequences::append) after passing over `skip` records.
-    fn append_skipping(&mut self, r: &mut mmft::Reader, skip: usize, xf: Xform) -> anyhow::Result<()> {
-        for _ in 0..skip {
-            if r.next()?.is_none() {
-                return Ok(());
-            }
-        }
         while let Some(rec) = r.next()? {
             let at = self.bases.len();
             push_bases(&rec, &mut self.bases);
@@ -374,7 +364,7 @@ impl Sequences {
 /// as samtools does). FASTQ sequences are one line already; GenBank/EMBL
 /// reach here converted to FASTA.
 pub(crate) fn push_bases(rec: &mmft::Record, out: &mut Vec<u8>) {
-    let raw = rec.seq;
+    let raw = rec.raw;
     if rec.qual.is_some() {
         out.extend_from_slice(raw);
         return;

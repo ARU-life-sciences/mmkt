@@ -104,9 +104,8 @@ pub(super) fn read_file(
     let Some(format) = r.peek_format()? else {
         return Ok(());
     };
-    if r.flat_file().is_some() || (format == Format::Fastq && stdin) {
-        // GenBank/EMBL (converted to FASTA on one thread anyway), and FASTQ
-        // from stdin, which can't be read again (see below)
+    if r.flat_file().is_some() {
+        // GenBank/EMBL, converted to FASTA on one thread anyway
         return seqs.append(&mut r, xf);
     }
     if let (Some(n), Some(c)) = (size, comp) {
@@ -118,54 +117,28 @@ pub(super) fn read_file(
         seqs.bases.reserve(batch.as_ref().map_or(n, |b| n.min(b.target + 2 * CHUNK)));
     }
     let (bases, ends) = (seqs.bases.len(), seqs.ends.len());
-    let handed = batch.as_ref().map_or(0, |b| b.handed);
     let mut pending = Pending::new(xf, seqs, threads);
-    match format {
+    let res = match format {
         Format::Fasta => {
             let (rest, base) = r.take_rest();
-            let res = fasta(seqs, rest, base, threads, &mut batch, &mut pending);
-            if res.is_err() {
-                // keep the records read whole, as when reading in turn
-                let keep = if seqs.ends.len() > ends { seqs.ends[seqs.ends.len() - 1] } else { bases };
-                seqs.bases.truncate(keep);
-                return res;
-            }
-            if let Some(p) = &mut pending {
-                p.catch_up(&mut seqs.bases, &mut seqs.ends);
-            }
-            Ok(())
+            fasta(seqs, rest, base, threads, &mut batch, &mut pending)
         }
-        Format::Fastq => {
-            if fastq(seqs, &mut r, threads, &mut batch, &mut pending).is_ok() {
-                if let Some(p) = &mut pending {
-                    p.catch_up(&mut seqs.bases, &mut seqs.ends);
-                }
-                return Ok(());
-            }
-            // mmft's parallel FASTQ parse checks a `\r` inside a line
-            // differently; the reader that takes one record at a time
-            // decides what is malformed (and says where)
-            let mut again = mmft::open_with_threads(path, threads.clamp(1, 8))?;
-            match batch {
-                Some(b) if b.handed > handed => {
-                    // batches went out: they hold this file's first records
-                    // (FASTQ records are never cut), and the set the
-                    // records after them, which are changed now; read on
-                    // from there
-                    if let Some(p) = &mut pending {
-                        p.catch_up(&mut seqs.bases, &mut seqs.ends);
-                    }
-                    let taken = b.handed - handed - ends + seqs.ends.len();
-                    seqs.append_skipping(&mut again, taken, xf)
-                }
-                _ => {
-                    seqs.bases.truncate(bases);
-                    seqs.ends.truncate(ends);
-                    seqs.append(&mut again, xf)
-                }
-            }
-        }
+        // mmft's parallel parse judges a record as its reader does, and
+        // says where a malformed one starts (since mmft 0.7)
+        Format::Fastq => fastq(seqs, &mut r, threads, &mut batch, &mut pending),
+        // a format mmft adds later: one record at a time
+        _ => return seqs.append(&mut r, xf),
+    };
+    if res.is_err() {
+        // keep the records read whole, as when reading in turn
+        let keep = if seqs.ends.len() > ends { seqs.ends[seqs.ends.len() - 1] } else { bases };
+        seqs.bases.truncate(keep);
+        return res;
     }
+    if let Some(p) = &mut pending {
+        p.catch_up(&mut seqs.bases, &mut seqs.ends);
+    }
+    Ok(())
 }
 
 /// Appends the FASTA records of `rest` (whose records start at stream
@@ -243,8 +216,6 @@ fn fasta(
 struct Reads {
     bases: Vec<u8>,
     ends: Vec<usize>,
-    /// a read's sequence and quality differ in length but for `\r`s
-    odd: bool,
 }
 
 /// Appends the rest of `r`'s FASTQ records, parsed by mmft on `threads`
@@ -256,17 +227,12 @@ fn fastq(seqs: &mut Sequences, r: &mut Reader, threads: usize, batch: &mut Optio
             r,
             threads,
             || (),
-            || Reads { bases: pool.take(), ends: Vec::new(), odd: false },
+            || Reads { bases: pool.take(), ends: Vec::new() },
             |_, o: &mut Reads, rec| {
-                // the reader that takes one record at a time compares the
-                // lines' lengths as they are (less a final `\r`), which is
-                // what `rec` holds
-                o.odd |= rec.seq.len() != rec.qual.len();
                 o.bases.extend_from_slice(rec.seq);
                 o.ends.push(o.bases.len());
             },
             |o| {
-                anyhow::ensure!(!o.odd, "a FASTQ read's sequence and quality lengths differ");
                 ends.extend(o.ends.iter().map(|&e| pl.len + e));
                 pl.put(o.bases, 0);
                 flush(pl, ends, false, batch, pending)?;
@@ -905,7 +871,7 @@ mod tests {
         let (plain, gz, bgz) = (d.join(name), d.join(format!("{name}.gz")), d.join(format!("{name}.bgz.gz")));
         std::fs::write(&plain, text).unwrap();
         std::fs::write(&gz, gzip(text)).unwrap();
-        let mut out = mmft::Out::open(Some(&bgz), 2).unwrap();
+        let mut out = mmft::Out::open(&bgz, 2).unwrap();
         out.put(text).unwrap();
         out.finish().unwrap();
         vec![plain, gz, bgz]
@@ -1056,8 +1022,9 @@ mod tests {
         }
         // several files in order, of any kinds
         compare(&[fa[2].clone(), fq[0].clone(), fa[1].clone(), fq[2].clone()], "four files");
-        // FASTQ the parallel parse and the one-record reader judge apart:
-        // a `\r` inside a sequence line (an error), and two at its end (not)
+        // FASTQ that mmft's parallel parse and its one-record reader judged
+        // apart before mmft 0.7: a `\r` inside a sequence line (an error),
+        // and two at its end (not)
         let mut odd = fastq_text(s, 1 << 20);
         odd.extend_from_slice(b"@x\nAC\rGT\n+\nIIII\n");
         compare(&write_all(&d, "odd1.fq", &odd), "\\r inside a line");

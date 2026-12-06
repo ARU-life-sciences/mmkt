@@ -54,7 +54,7 @@ pub(crate) fn sniff(path: &Path) -> anyhow::Result<Option<Kind>> {
     }
     drop(f);
     // the first bytes of the (decompressed) stream
-    let (mut src, _) = mmft::io::input::open(Some(path), 1)?;
+    let (mut src, _) = mmft::io::input::open(path, 1)?;
     let mut buf = vec![0u8; 64 << 10];
     let n = read_up_to(&mut src, &mut buf)?;
     Ok(kind_of_text(&buf[..n]))
@@ -372,7 +372,7 @@ pub(super) fn read(
 fn open(path: &Path, kind: Kind) -> anyhow::Result<mmst::AnyReader> {
     Ok(match kind {
         Kind::Sam => {
-            let (src, _) = mmft::io::input::open(Some(path), rayon::current_num_threads().clamp(1, 8))?;
+            let (src, _) = mmft::io::input::open(path, rayon::current_num_threads().clamp(1, 8))?;
             let src: Box<dyn std::io::BufRead + Send> = Box::new(std::io::BufReader::with_capacity(1 << 20, src));
             mmst::AnyReader::Sam(mmst::sam::Reader::new(src)?)
         }

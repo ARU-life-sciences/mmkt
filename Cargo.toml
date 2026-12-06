@@ -12,12 +12,12 @@ categories = ["science", "command-line-utilities"]
 exclude = ["ref/", "bench/", "logs/", "target/"]
 
 [dependencies]
-mmft = { version = "0.6", default-features = false, features = ["zstd"] }
+mmft = { version = "0.7", default-features = false, features = ["zstd"] }
 rayon = "1.10"
 memmap2 = "0.9"
 # SAM, BAM and CRAM input. 0.2.2 reads BAM about twice as fast, and turns
-# on flate2's runtime_detection, which zlib-rs needs for AVX2 inflate (also
-# for mmft's gzip reading)
+# on flate2's runtime_detection, which zlib-rs needs for AVX2 inflate (mmft
+# turns it on too since 0.7)
 mmst = "0.2.2"
 thiserror = "2"
 anyhow = "1"
