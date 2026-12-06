@@ -12,7 +12,7 @@ categories = ["science", "command-line-utilities"]
 exclude = ["ref/", "bench/", "logs/", "target/"]
 
 [dependencies]
-mmft = { version = "0.7", default-features = false, features = ["zstd"] }
+mmft = { version = "0.7.1", default-features = false, features = ["zstd"] }
 rayon = "1.10"
 memmap2 = "0.9"
 # SAM, BAM and CRAM input. 0.2.2 reads BAM about twice as fast, and turns

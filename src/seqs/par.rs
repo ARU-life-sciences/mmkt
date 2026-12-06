@@ -1,19 +1,19 @@
 //! Reading one file's records on several threads.
 //!
-//! The decompressed input is cut into chunks at arbitrary bytes: BGZF
-//! jobs, each inflated by the worker that then parses it; pieces of a
-//! mapped plain file; or reads of a stream (plain gzip, which mmft inflates
-//! on several threads; stdin). A worker turns its chunk into the bytes the
-//! chunk adds to the arena, by FastK's rules (see [`super::push_bases`]),
-//! and notes where records end in them ([`Part`]). The calling thread
-//! stitches the chunks together in order ([`Stitch`]), settling what a
-//! chunk can't know alone: whether it starts inside a header line, a `\r`
-//! before a `\n` across the cut, and the `\r`s dropped from the end of a
-//! record that ends in a later chunk. It then hands each chunk's bytes to a
-//! copier thread, which writes them at their place in the arena
-//! ([`Placer`]), so that the arena's pages are faulted in on every thread.
-//! FASTQ is cut and parsed by [`mmft::fastq_records`] and placed the same
-//! way.
+//! mmft cuts the decompressed input into chunks at arbitrary bytes (BGZF
+//! jobs, each inflated by the worker that then reads it; pieces of a
+//! mapped plain file; reads of a stream: plain gzip, which mmft inflates on
+//! several threads, or stdin) and hands each worker the pieces of the FASTA
+//! records in its chunk ([`mmft::fasta_pieces`]), settling the headers a
+//! cut splits. A worker turns its pieces into the bytes they add to the
+//! arena, by FastK's rules (see [`super::push_bases`]; [`Pieces`]). The
+//! calling thread joins them in order ([`Join`]), settling what a piece
+//! can't know alone: a `\r` before a `\n` across a cut, and the `\r`s
+//! dropped from the end of a record that ends in a later piece. It then
+//! hands each chunk's bytes to a copier thread, which writes them at their
+//! place in the arena ([`Placer`]), so that the arena's pages are faulted
+//! in on every thread. FASTQ is cut and parsed by [`mmft::fastq_records`]
+//! and placed the same way.
 //!
 //! FastK's `-c` and `-bc` ([`Xform`]) are applied to the arena's bytes
 //! once they are placed ([`Pending`]): before a batch is handed over, and
@@ -22,14 +22,11 @@
 //! batches hold pieces of the changed record (whose last k - 1 bases start
 //! the next batch).
 
-use std::fs::File;
-use std::io::Read;
 use std::path::Path;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Condvar, Mutex};
 
-use anyhow::{Context, Result};
-use mmft::io::fasta::Rest;
+use anyhow::Result;
 use mmft::io::input::Compression;
 use mmft::{Format, Reader};
 
@@ -74,13 +71,10 @@ pub(super) const MIN_SIZE: u64 = 1 << 20;
 #[cfg(test)]
 pub(super) const MIN_SIZE: u64 = 1;
 
-/// Bytes per chunk of a mapped file or a stream (BGZF is cut where mmft
-/// cuts it into inflate jobs, about 2 MiB). Small in unit tests, so that
-/// small files have many chunks.
-#[cfg(not(test))]
+/// Bytes per chunk of a mapped file or a stream as mmft cuts them (BGZF is
+/// cut into its inflate jobs, about 2 MiB): what a batch may run past its
+/// target by.
 const CHUNK: usize = 4 << 20;
-#[cfg(test)]
-const CHUNK: usize = 1000;
 
 /// Appends the records of `path` (`stdin`: standard input; `size`: the
 /// file's size) to `seqs` on `threads` (> 1) threads, each changed by `xf`;
@@ -119,10 +113,7 @@ pub(super) fn read_file(
     let (bases, ends) = (seqs.bases.len(), seqs.ends.len());
     let mut pending = Pending::new(xf, seqs, threads);
     let res = match format {
-        Format::Fasta => {
-            let (rest, base) = r.take_rest();
-            fasta(seqs, rest, base, threads, &mut batch, &mut pending)
-        }
+        Format::Fasta => fasta(seqs, &mut r, threads, &mut batch, &mut pending),
         // mmft's parallel parse judges a record as its reader does, and
         // says where a malformed one starts (since mmft 0.7)
         Format::Fastq => fastq(seqs, &mut r, threads, &mut batch, &mut pending),
@@ -141,75 +132,66 @@ pub(super) fn read_file(
     Ok(())
 }
 
-/// Appends the FASTA records of `rest` (whose records start at stream
-/// offset `base`; see [`Reader::take_rest`]).
-fn fasta(
-    seqs: &mut Sequences,
-    rest: Rest,
-    base: u64,
-    threads: usize,
-    batch: &mut Option<&mut Batcher>,
-    pending: &mut Option<Pending>,
-) -> Result<()> {
+/// Appends the rest of `r`'s FASTA records, cut into pieces and read by
+/// mmft on `threads` threads ([`mmft::fasta_pieces`]).
+fn fasta(seqs: &mut Sequences, r: &mut Reader, threads: usize, batch: &mut Option<&mut Batcher>, pending: &mut Option<Pending>) -> Result<()> {
     let Sequences { bases, ends } = seqs;
     placing(bases, threads, |pl, pool| {
-        let mut st = Stitch::new();
-        match rest {
-            Rest::Mapped(map, from) => {
-                let (map, n) = (&*map, map.len());
-                let mut s = from;
-                mmft::par::ordered(
-                    threads,
-                    move || {
-                        let r = (s < n).then(|| (s, (s + CHUNK).min(n)));
-                        s += CHUNK;
-                        Ok(r)
-                    },
-                    || (),
-                    |_, (s, e)| {
-                        let p = Part::of(&map[s..e], pool.take());
-                        release(map, s, e);
-                        p
-                    },
-                    |p| {
-                        st.take(p, pl, ends);
-                        flush(pl, ends, st.open, batch, pending)
-                    },
-                )?;
-            }
-            Rest::Stream(first, src) => stream(first, src, threads, |d| Part::of(d, pool.take()), |p| {
-                st.take(p, pl, ends);
-                flush(pl, ends, st.open, batch, pending)
-            })?,
-            Rest::Bgzf(path) => {
-                let file = File::open(&path).with_context(|| format!("cannot open {}", path.display()))?;
-                // the reader had read up to `base` (blank lines), where the
-                // records start
-                let mut at = 0u64;
-                mmft::io::bgzf::par_map(
-                    Box::new(file),
-                    threads,
-                    || (),
-                    |_, d| Part::of(d, pool.take()),
-                    |d, p| {
-                        let s = at;
-                        at += d.len() as u64;
-                        if s < base {
-                            pool.give(p.out);
-                            if at > base {
-                                st.take(Part::of(&d[(base - s) as usize..], pool.take()), pl, ends);
-                            }
-                        } else {
-                            st.take(p, pl, ends);
-                        }
-                        flush(pl, ends, st.open, batch, pending)
-                    },
-                )?;
-            }
-        }
-        st.finish(pl, ends);
-        Ok(())
+        let mut j = Join::default();
+        mmft::fasta_pieces(
+            r,
+            threads,
+            || (),
+            || Pieces { out: pool.take(), marks: Vec::new() },
+            |_, o: &mut Pieces, p| o.add(p.head.is_some(), p.raw, p.last),
+            |o| {
+                for o in small(o) {
+                    j.take(o, pl, ends);
+                    flush(pl, ends, j.open, batch, pending)?;
+                }
+                Ok(true)
+            },
+        )
     })
+}
+
+/// A worker's output as it is joined: whole, but for unit tests.
+#[cfg(not(test))]
+#[inline(always)]
+fn small(o: Pieces) -> [Pieces; 1] {
+    [o]
+}
+
+/// In unit tests, a worker's output in outputs of 1000 bytes at most, each
+/// joined and handed over on its own: mmft's chunks are 4 MiB, so that small
+/// files are handed over in many batches, records cut by them.
+#[cfg(test)]
+fn small(o: Pieces) -> Vec<Pieces> {
+    let mut v = Vec::new();
+    let mut s = 0;
+    for m in &o.marks {
+        let mut a = s;
+        loop {
+            let b = m.end.min(a + 1000);
+            let (first, end) = (a == s, b == m.end);
+            let piece = Mark {
+                end: b - a,
+                cr: if end { m.cr } else { 0 },
+                head: m.head && first,
+                last: m.last && end,
+                nl_first: m.nl_first && first,
+                cr_last: if end { m.cr_last } else { false },
+                empty: m.empty,
+            };
+            v.push(Pieces { out: o.out[a..b].to_vec(), marks: vec![piece] });
+            if end {
+                break;
+            }
+            a = b;
+        }
+        s = m.end;
+    }
+    v
 }
 
 /// A worker's FASTQ chunk: its reads' bases, and where each ends.
@@ -240,42 +222,6 @@ fn fastq(seqs: &mut Sequences, r: &mut Reader, threads: usize, batch: &mut Optio
             },
         )
     })
-}
-
-/// Parses a stream (`first`, then the rest of `src`) in chunks of [`CHUNK`]
-/// bytes on `threads` threads: `work` makes each chunk's result, and
-/// `take` gets them in order.
-fn stream<O: Send>(
-    first: Vec<u8>,
-    mut src: Option<Box<dyn Read + Send>>,
-    threads: usize,
-    work: impl Fn(&[u8]) -> O + Sync,
-    mut take: impl FnMut(O) -> Result<()>,
-) -> Result<()> {
-    let bufs = Pool::new(4 * threads);
-    let mut first = Some(first).filter(|f| !f.is_empty());
-    let bufs = &bufs;
-    mmft::par::ordered(
-        threads,
-        move || {
-            if let Some(f) = first.take() {
-                return Ok(Some(f));
-            }
-            let Some(s) = src.as_mut() else { return Ok(None) };
-            let mut b = bufs.take();
-            s.take(CHUNK as u64).read_to_end(&mut b)?;
-            Ok((!b.is_empty()).then_some(b))
-        },
-        || (),
-        |_, d: Vec<u8>| {
-            let o = work(&d);
-            (d, o)
-        },
-        |(d, o)| {
-            bufs.give(d);
-            take(o)
-        },
-    )
 }
 
 /// When reading in batches, hands the arena over once it holds a batch:
@@ -317,92 +263,58 @@ fn flush(pl: &mut Placer, ends: &mut Vec<usize>, open: bool, batch: &mut Option<
     Ok(())
 }
 
-/// Drops the pages of `map[s..e]` from this process once parsed, so that a
-/// big plain file doesn't stay resident (they stay in the page cache).
-fn release(map: &memmap2::Mmap, s: usize, e: usize) {
-    #[cfg(unix)]
-    // SAFETY: a read-only file mapping: a dropped page is read again from
-    // the page cache if it is touched again (by a worker on the next chunk)
-    unsafe {
-        let _ = map.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, s, e - s);
-    }
-    #[cfg(not(unix))]
-    let _ = (map, s, e);
-}
-
-/// What a worker makes of one chunk of FASTA text, cut anywhere.
-///
-/// `out` holds the chunk's sequence bytes by FastK's rules (`\n`s and the
-/// `\r` before each dropped; header lines left out): first those of the
-/// chunk's first line, up to its first `\n`, as if it were sequence (it
-/// may be the rest of a header, or a header, which only the stitching can
-/// tell), then those of the lines after it.
-struct Part {
+/// A worker's FASTA output: the bytes of its pieces of records by FastK's
+/// rules (see [`super::push_bases`]): `\n`s dropped, and a `\r` before
+/// one; a piece's `\r`s at its end left off (whether they are kept depends
+/// on what follows: [`Join`]).
+struct Pieces {
     out: Vec<u8>,
-    /// where in `out` each header line after the first line begins: the end
-    /// of the record before it, its trailing `\r`s dropped (down to the
-    /// start of `out`, for the first)
-    heads: Vec<usize>,
-    /// bytes of `out` from the first line
-    a_len: usize,
-    /// trailing `\r`s of the last record's bytes left off `out` (down to
-    /// the start of `out`, if there is no head)
-    tail_cr: usize,
-    /// whether the chunk has a `\n` (else it is all first line)
-    has_nl: bool,
-    /// whether the chunk ends inside a header line that starts after its
-    /// first `\n`
-    ends_in_head: bool,
-    /// the chunk's length, first and last bytes
-    len: usize,
-    first: u8,
-    last: u8,
+    marks: Vec<Mark>,
 }
 
-impl Part {
-    fn of(d: &[u8], mut out: Vec<u8>) -> Part {
-        let n = d.len();
-        out.clear();
-        out.reserve(n);
-        let mut heads = Vec::new();
-        let f = find_nl(d).unwrap_or(n);
-        let a = if f < n && f > 0 && d[f - 1] == b'\r' { f - 1 } else { f };
-        out.extend_from_slice(&d[..a]);
-        let a_len = out.len();
-        // where the bytes of the record being read began in `out`
-        let mut seg = 0;
-        let mut in_head = false;
-        let mut ls = f + 1;
-        while ls < n {
-            let (le, term) = match find_nl(&d[ls..]) {
-                Some(k) => (ls + k, true),
-                None => (n, false),
-            };
-            if d[ls] == b'>' {
-                strip_cr(&mut out, seg);
-                heads.push(out.len());
-                seg = out.len();
-                in_head = !term;
-            } else {
-                let e = if term && le > ls && d[le - 1] == b'\r' { le - 1 } else { le };
-                out.extend_from_slice(&d[ls..e]);
-                in_head = false;
-            }
+/// A piece of a record in [`Pieces::out`]: its bytes end at `end` (and
+/// start where the piece before ends).
+#[derive(Clone, Copy, Debug)]
+struct Mark {
+    end: usize,
+    /// `\r`s that ended the piece's bytes, left off `out`
+    cr: usize,
+    /// the record's first piece / its last
+    head: bool,
+    last: bool,
+    /// the piece's raw bytes start with `\n` (so a `\r` that ended the
+    /// piece before came before one), end with `\r`, are empty
+    nl_first: bool,
+    cr_last: bool,
+    empty: bool,
+}
+
+impl Pieces {
+    /// Adds a piece of a record: its raw bytes (line breaks and all),
+    /// whether it is the record's first piece and whether its last.
+    fn add(&mut self, head: bool, raw: &[u8], last: bool) {
+        let start = self.out.len();
+        self.out.reserve(raw.len());
+        let mut ls = 0;
+        while let Some(k) = find_nl(&raw[ls..]) {
+            let le = ls + k;
+            // a `\r` before the `\n` in an earlier piece is the joining's
+            let e = if le > ls && raw[le - 1] == b'\r' { le - 1 } else { le };
+            self.out.extend_from_slice(&raw[ls..e]);
             ls = le + 1;
         }
-        let full = out.len();
-        strip_cr(&mut out, seg);
-        Part {
-            tail_cr: full - out.len(),
-            out,
-            heads,
-            a_len,
-            has_nl: f < n,
-            ends_in_head: in_head,
-            len: n,
-            first: d.first().copied().unwrap_or(0),
-            last: d.last().copied().unwrap_or(0),
-        }
+        self.out.extend_from_slice(&raw[ls..]);
+        let full = self.out.len();
+        strip_cr(&mut self.out, start);
+        self.marks.push(Mark {
+            end: self.out.len(),
+            cr: full - self.out.len(),
+            head,
+            last,
+            nl_first: raw.first() == Some(&b'\n'),
+            cr_last: raw.last() == Some(&b'\r'),
+            empty: raw.is_empty(),
+        });
     }
 }
 
@@ -463,88 +375,59 @@ fn find_nl_sse2(s: &[u8]) -> Option<usize> {
     s[i..].iter().position(|&b| b == b'\n').map(|k| i + k)
 }
 
-/// Stitches [`Part`]s together in input order: the state of the input read
-/// so far.
-struct Stitch {
-    /// a record's header has been seen, and its end not yet
+/// Joins [`Pieces`] in input order: the state of the record being read.
+#[derive(Default)]
+struct Join {
+    /// a record's first piece has been seen, and its last not yet
     open: bool,
-    /// the input ends inside a header line
-    in_head: bool,
-    /// the input ends with a `\n` (or is empty)
-    at_line_start: bool,
-    /// the input ends with a `\r` in a sequence line (withheld; dropped if
-    /// a `\n` comes next)
-    cr: bool,
     /// `\r`s at the end of the open record's bytes, withheld: written if
     /// more of its bytes follow, dropped if it ends
-    pending: usize,
+    cr: usize,
+    /// its raw bytes so far end with a `\r` (the last withheld; dropped if
+    /// a `\n` comes next)
+    cr_last: bool,
 }
 
-impl Stitch {
-    fn new() -> Stitch {
-        Stitch { open: false, in_head: false, at_line_start: true, cr: false, pending: 0 }
-    }
-
-    /// Ends the open record, if any, where the arena has got to.
-    fn end_record(&mut self, pl: &Placer, ends: &mut Vec<usize>) {
-        if self.open {
-            ends.push(pl.len);
-        }
-        self.open = false;
-        self.pending = 0;
-    }
-
-    fn take(&mut self, p: Part, pl: &mut Placer, ends: &mut Vec<usize>) {
-        if p.len == 0 {
-            pl.pool.give(p.out);
-            return;
-        }
-        // whether the chunk's first line is a header: a new one, or the
-        // rest of one
-        let head0 = if self.at_line_start && p.first == b'>' {
-            self.end_record(pl, ends);
-            self.open = true;
-            true
-        } else {
-            if self.cr && p.first == b'\n' {
-                // the `\r` that ended the last chunk came before a `\n`
-                debug_assert!(self.pending > 0);
-                self.pending = self.pending.saturating_sub(1);
+impl Join {
+    fn take(&mut self, p: Pieces, pl: &mut Placer, ends: &mut Vec<usize>) {
+        let Pieces { out, marks } = p;
+        // out[from..] is yet to be placed; the piece's bytes start at `s`
+        let (mut from, mut s) = (0, 0);
+        for m in &marks {
+            if m.head {
+                debug_assert!(!self.open, "a record starts before the last ended");
+                *self = Join { open: true, ..Join::default() };
             }
-            self.in_head
-        };
-        // the open record's bytes in this chunk: out[skip..first_end]
-        let first_end = p.heads.first().copied().unwrap_or(p.out.len());
-        let skip = if head0 { p.a_len.min(first_end) } else { 0 };
-        if first_end > skip {
-            // more bytes: the `\r`s withheld before them are kept
-            pl.put_cr(std::mem::take(&mut self.pending));
-        }
-        if p.heads.is_empty() {
-            // the open record goes on into the next chunk; if the first
-            // line was a header, its bytes in `out` (as sequence) aren't
-            // the record's, nor are the `\r`s at their end
-            self.pending += if head0 && p.out.len() < p.a_len { p.out.len() + p.tail_cr - p.a_len } else { p.tail_cr };
-        } else {
-            // each head ends the record before it (dropping its withheld
-            // `\r`s) and opens one, which goes on into the next chunk
-            for (i, &h) in p.heads.iter().enumerate() {
-                if i > 0 || self.open {
-                    ends.push(pl.len + h - skip);
+            if !m.empty {
+                if self.cr_last && m.nl_first {
+                    // the `\r` that ended the raw bytes came before a `\n`
+                    self.cr = self.cr.saturating_sub(1);
                 }
+                if m.end > s {
+                    // more bytes: the `\r`s withheld before them are kept
+                    // (written after the bytes before them: copied, unless
+                    // this is the output's first piece, as it nearly always is)
+                    if self.cr > 0 {
+                        if s > from {
+                            let mut b = pl.pool.take();
+                            b.extend_from_slice(&out[from..s]);
+                            pl.put(b, 0);
+                            from = s;
+                        }
+                        pl.put_cr(self.cr);
+                    }
+                    self.cr = 0;
+                }
+                self.cr += m.cr;
+                self.cr_last = m.cr_last;
             }
-            self.open = true;
-            self.pending = p.tail_cr;
+            if m.last {
+                ends.push(pl.len + m.end - from);
+                *self = Join::default();
+            }
+            s = m.end;
         }
-        pl.put(p.out, skip);
-        self.in_head = if p.has_nl { p.ends_in_head } else { head0 };
-        self.at_line_start = p.last == b'\n';
-        self.cr = p.last == b'\r' && !self.in_head;
-    }
-
-    /// At the end of the input: ends the open record.
-    fn finish(&mut self, pl: &Placer, ends: &mut Vec<usize>) {
-        self.end_record(pl, ends);
+        pl.put(out, from);
     }
 }
 
@@ -752,21 +635,49 @@ mod tests {
         s
     }
 
-    /// The same text cut at `cuts` (sorted offsets) and stitched, with the
-    /// copies on `threads` threads.
+    /// The same records in pieces as [`mmft::fasta_pieces`] makes them,
+    /// cut at `cuts` (sorted offsets into the records' raw bytes, end to
+    /// end), each cut starting a worker's output; a record that ends at a
+    /// cut gets an empty last piece in an output of its own, as the calling
+    /// thread makes. Joined, with the copies on `threads` threads.
     fn chunked(text: &[u8], cuts: &[usize], threads: usize) -> Sequences {
+        let mut r = Reader::new(std::io::Cursor::new(text.to_vec()));
+        let mut raws = Vec::new();
+        while let Some(rec) = r.next().unwrap() {
+            raws.push(rec.raw.to_vec());
+        }
         let mut s = Sequences::new();
-        // as `read_file` does: from the first record on
-        let start = text.iter().position(|b| !b" \t\r\n".contains(b)).unwrap_or(text.len());
         let Sequences { bases, ends } = &mut s;
         placing(bases, threads, |pl, pool| {
-            let mut st = Stitch::new();
-            let mut at = start;
-            for &c in cuts.iter().filter(|&&c| c > start).chain([text.len()].iter()) {
-                st.take(Part::of(&text[at..c], pool.take()), pl, ends);
-                at = c;
+            let mut j = Join::default();
+            let new = || Pieces { out: pool.take(), marks: Vec::new() };
+            let mut o = new();
+            let mut at = 0;
+            for raw in &raws {
+                let (mut from, mut head) = (0, true);
+                loop {
+                    match cuts.iter().find(|&&c| c > at + from && c <= at + raw.len()) {
+                        Some(&c) => {
+                            let e = c - at;
+                            o.add(head, &raw[from..e], false);
+                            j.take(std::mem::replace(&mut o, new()), pl, ends);
+                            (from, head) = (e, false);
+                            if e == raw.len() {
+                                o.add(false, b"", true);
+                                j.take(std::mem::replace(&mut o, new()), pl, ends);
+                                break;
+                            }
+                        }
+                        None => {
+                            o.add(head, &raw[from..], true);
+                            break;
+                        }
+                    }
+                }
+                at += raw.len();
             }
-            st.finish(pl, ends);
+            j.take(o, pl, ends);
+            assert!(!j.open);
         });
         s
     }
