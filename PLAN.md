@@ -470,6 +470,11 @@ See bottom of this file and `~/hub/projects/mmkt.md`.
   - mmft 0.7 (4082736): its parallel FASTQ parse judges records as its
     reader does, so the serial re-read of a failing FASTQ is gone and
     FASTQ from stdin is parsed in parallel.
+  - mmft 0.7.1 (8cc8c5a): FASTA read with mmft::fasta_pieces; mmkt's own
+    chunking and stitching gone (-200 lines), \r rule kept at cuts by
+    Join. 200k HiFi reads (plain/gzip/BGZF) and a 605 Mb genome
+    (plain/BGZF), k31 -T 7: outputs identical, read time the same
+    (genome 1.22 vs 1.24 s plain, 1.42 vs 1.42 s BGZF, 10 runs each).
   - Not verified: full set at k48/k64 (carries to the HashMap at k64,
     cb 8-14).
 
