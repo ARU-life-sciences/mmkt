@@ -29,7 +29,7 @@ use crate::count::{word_bits, word_size, Layout, WordSize};
 use crate::fastk::ktab::TAIL;
 use crate::kmer::{for_each_canonical, with_code, Code};
 use crate::radix::{low, Word};
-use crate::scatter::{env_bits, Phases};
+use crate::scatter::{env_bits, Combiner, Phases};
 use crate::util::{Buf, SyncPtr};
 use crate::{Error, Result, Sequences};
 
@@ -257,10 +257,11 @@ fn profile_arena_with<K: KmerCounts + ?Sized>(counts: &K, seqs: &Sequences, how:
     }
 }
 
-/// How the profile engine reads a FastK table ([`TableLookup`]). The
-/// defaults can be changed for experiments with `MMKT_MMAP` (any value:
-/// decoded through the memory map, as before 2026-12), `MMKT_PROBE_PART`,
-/// `MMKT_PROBE_RUNS` and `MMKT_PROBE_LANES`.
+/// How the profile engine runs: its rounds, its replay, and how it reads a
+/// FastK table ([`TableLookup`]). The defaults can be changed for
+/// experiments with `MMKT_MMAP` (any value: decoded through the memory map,
+/// as before 2026-12), `MMKT_PROBE_PART`, `MMKT_PROBE_RUNS`,
+/// `MMKT_PROBE_LANES`, `MMKT_NOTED` and `MMKT_SBITS`.
 #[derive(Clone, Copy, Debug)]
 struct TableReading {
     /// decode segments through the memory map ([`Sealed::segment`])
@@ -273,6 +274,17 @@ struct TableReading {
     runs: usize,
     /// searches run in lockstep (1, 2, 4 or 8)
     lanes: usize,
+    /// in one round, replay the buckets the scatter noted
+    /// ([`scatter_noting`]); `MMKT_NOTED=0` finds the k-mers again
+    noted: bool,
+    /// buckets a round scatters to at most (`MMKT_SBITS`: log2): 2^15,
+    /// the most a count has (k39), so that a batch takes one round (at
+    /// k39 2^14 took two, and 1.6x the time, 2026-12)
+    streams: usize,
+    /// queries a round may hold beyond [`PROFILE_MEMORY`]: a batch's (the
+    /// batch size is chosen for the memory budget), so that a batch takes
+    /// one round
+    batch: usize,
 }
 
 impl TableReading {
@@ -283,11 +295,16 @@ impl TableReading {
             part: env("MMKT_PROBE_PART", 0.25),
             runs: env("MMKT_PROBE_RUNS", 8.0) as usize,
             lanes: env("MMKT_PROBE_LANES", 4.0) as usize,
+            noted: std::env::var_os("MMKT_NOTED").is_none_or(|v| v != "0"),
+            streams: 1 << env_bits("MMKT_SBITS").unwrap_or(15),
+            batch: 0,
         }
     }
 }
 
-/// Bytes of k-mer queries a profile round holds (fewer rounds are no faster).
+/// Bytes of k-mer queries a profile round holds, unless a batch's take more
+/// ([`TableReading::batch`]). Each round finds every k-mer of the input
+/// again (and the replay too, without [`scatter_noting`]).
 const PROFILE_MEMORY: usize = 4 << 30;
 
 /// The profile engine with k-mer codes of type `C`, queries stored as `W`
@@ -308,10 +325,9 @@ fn profile_engine<K: KmerCounts + ?Sized, C: Code, W: Word, const N: usize>(coun
     if biggest == 0 {
         return prof;
     }
-    let streams = 1usize << env_bits("MMKT_SBITS").unwrap_or(14);
     let per = std::mem::size_of::<W>() as u64;
-    let cap = (PROFILE_MEMORY as u64 / per).max(biggest);
-    let rounds = lay.rounds(streams, cap);
+    let cap = (PROFILE_MEMORY as u64 / per).max(biggest).max(how.batch as u64);
+    let rounds = lay.rounds(how.streams, cap);
     let most = rounds.iter().map(|r| r.2).max().unwrap_or(0);
     // (every query is written before it is read)
     let (mut queries, _) = Spare::take::<W>(&mut spare.queries, most + N);
@@ -322,11 +338,18 @@ fn profile_engine<K: KmerCounts + ?Sized, C: Code, W: Word, const N: usize>(coun
     let pp = SyncPtr(prof.as_mut_ptr());
     // a FastK table is read from its files, not decoded segment by segment
     let table = counts.fastk().filter(|_| !how.mmap).and_then(|t| TableLookup::new::<C>(t, shift, how));
+    // in one round, the scatter notes each k-mer's bucket in the profile,
+    // and the replay reads them back instead of finding the k-mers again
+    let noted = rounds.len() == 1 && lay.nb < u16::MAX as usize && how.noted;
 
     for &(b0, b1, _) in &rounds {
         let nr = b1 - b0;
         let (starts, off) = lay.offsets(b0, b1);
-        lay.scatter_off::<C, W, N>(arena, b0, b1, &mut queries, off.clone(), starts[nr]);
+        if noted {
+            scatter_noting::<C, W, N>(&lay, arena, &mut queries, off.clone(), starts[nr], pp);
+        } else {
+            lay.scatter_off::<C, W, N>(arena, b0, b1, &mut queries, off.clone(), starts[nr]);
+        }
         ph.mark("scatter");
 
         let qp = SyncPtr(queries.as_mut_ptr());
@@ -368,6 +391,23 @@ fn profile_engine<K: KmerCounts + ?Sized, C: Code, W: Word, const N: usize>(coun
             for (j, c) in cur.iter_mut().enumerate() {
                 *c += (ratio - 1) * starts[j];
             }
+            if noted {
+                for &(s, e) in &lay.segs[r.clone()] {
+                    // (bucket + 1 at each k-mer's position, 0 elsewhere)
+                    for at in s..(e + 1).saturating_sub(k).max(s) {
+                        // SAFETY: as below; a noted bucket is < nb = nr.
+                        unsafe {
+                            let v = *pp.0.add(at) as usize;
+                            if v != 0 {
+                                let c = cur.get_unchecked_mut(v - 1);
+                                *pp.0.add(at) = *ans.get_unchecked(*c);
+                                *c += 1;
+                            }
+                        }
+                    }
+                }
+                return;
+            }
             for &(s, e) in &lay.segs[r.clone()] {
                 for_each_canonical::<C>(&arena[s..e], k, |p, x| {
                     let j = (x >> shift).index().wrapping_sub(b0);
@@ -390,6 +430,50 @@ fn profile_engine<K: KmerCounts + ?Sized, C: Code, W: Word, const N: usize>(coun
     prof
 }
 
+/// [`Layout::scatter_off`] of every bucket that also notes each k-mer's
+/// bucket, plus 1, at its position in `prof` (0 elsewhere, as it is left),
+/// for a replay that reads them rather than finding the k-mers again (at k
+/// 40 that took 6-7 ns a base on a thread, 2026-12).
+fn scatter_noting<C: Code, W: Word, const N: usize>(lay: &Layout, arena: &[u8], buf: &mut [W], off: Vec<Vec<usize>>, n: usize, prof: SyncPtr<u16>) {
+    assert!(buf.len() >= n + N && lay.nb < u16::MAX as usize);
+    let dst = SyncPtr(buf.as_mut_ptr());
+    let (k, shift, smask) = (lay.k, lay.shift, low::<C>(lay.shift));
+    // many buckets: batch k-mers and prefetch their lines (as the counter)
+    let batched = lay.nb > 1 << 12;
+    lay.chunks.par_iter().zip(off.into_par_iter()).for_each(|(r, off)| {
+        let (dst, prof) = (dst, prof);
+        let mut w: Combiner<W, N> = Combiner::with_discard(off, dst.0, n);
+        for &(s, e) in &lay.segs[r.clone()] {
+            // SAFETY: s + p is a k-mer start of the arena, as long as `prof`
+            // and written by this task only; the bucket is < nb.
+            let note = |p: usize, b: usize| unsafe { *prof.0.add(s + p) = b as u16 + 1 };
+            if batched {
+                const B: usize = 32;
+                let mut bat = [(0u32, W::default()); B];
+                let mut m = 0;
+                for_each_canonical::<C>(&arena[s..e], k, |p, x| {
+                    let b = (x >> shift).index();
+                    note(p, b);
+                    bat[m] = (b as u32, (x & smask).word());
+                    m += 1;
+                    if m == B {
+                        w.push_batch(&bat);
+                        m = 0;
+                    }
+                });
+                w.push_batch(&bat[..m]);
+            } else {
+                for_each_canonical::<C>(&arena[s..e], k, |p, x| {
+                    let b = (x >> shift).index();
+                    note(p, b);
+                    w.push(b, (x & smask).word());
+                });
+            }
+        }
+        w.finish();
+    });
+}
+
 /// Per-thread scratch of [`TableLookup`].
 #[derive(Default)]
 struct LookupBuf<C> {
@@ -397,9 +481,10 @@ struct LookupBuf<C> {
     raw: Vec<u8>,
     /// per index prefix of the bucket: queries, then where they go
     cnt: Vec<u32>,
-    /// the queries (bits below the bucket) grouped by index prefix, and
-    /// their places in the bucket
+    /// the queries' search keys grouped by index prefix (as codes, or as
+    /// u64s where they fit one), and their places in the bucket
     xs: Vec<C>,
+    keys: Vec<u64>,
     ix: Vec<u32>,
     /// entry ranges to read
     runs: Vec<(u64, u64)>,
@@ -570,28 +655,67 @@ impl<'a> TableLookup<'a> {
             t[4].fetch_add(read, Relaxed);
         }
         tick(1);
-        // group the queries by prefix (cnt[r]: first place of group r)
-        let cnt = &mut lb.cnt;
+        // group the queries by prefix, as their search keys: u64s where the
+        // k-mer bytes of an entry fit one (k <= 44 in a big table), else
+        // codes (u128s at k > 32 take twice the memory and time)
+        // SAFETY: as for this function
+        unsafe {
+            if t.keys_fit_u64() {
+                self.group_search::<u64, W>(q, len, g, (i, p0, np, pm), &mut lb.cnt, &mut lb.keys, &mut lb.ix, &lb.raw, out, &mut tick);
+            } else {
+                self.group_search::<C, W>(q, len, g, (i, p0, np, pm), &mut lb.cnt, &mut lb.xs, &mut lb.ix, &lb.raw, out, &mut tick);
+            }
+        }
+    }
+
+    /// Groups a bucket's `len` queries at `q` by index prefix (`cnt[r +
+    /// 1]` holds the queries of prefix `p0 + r`, of `np`), each as its
+    /// search key of type `K` with its place, then answers them group by
+    /// group from the bucket's raw entries (`raw`, from entry `i`),
+    /// writing answer `d` to `out[d]`. Calls `tick(2)` once grouped and
+    /// `tick(3)` once answered.
+    ///
+    /// # Safety
+    /// `q` must be valid for reads of `len` words, and `out` for writes of
+    /// `len` u16s; the answers may overwrite the queries.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    unsafe fn group_search<K: Code, W: Word>(
+        &self,
+        q: *const W,
+        len: usize,
+        g: u32,
+        (i, p0, np, pm): (u64, usize, usize, u64),
+        cnt: &mut [u32],
+        xs: &mut Vec<K>,
+        ix: &mut Vec<u32>,
+        raw: &[u8],
+        out: *mut u16,
+        tick: &mut impl FnMut(usize),
+    ) {
+        let t = self.rd.table();
+        let eb = t.entry_bytes();
+        // cnt[r]: first place of group r
         for r in 0..np {
             cnt[r + 1] += cnt[r];
         }
-        let (xs, ix) = (&mut lb.xs, &mut lb.ix);
         if xs.len() < len {
-            xs.resize(len, C::default());
+            xs.resize(len, K::default());
             ix.resize(len, 0);
         }
+        // the bits below the prefix (the bucket is whole prefixes)
+        let km = low::<K>(g);
         for qi in 0..len {
             let w = unsafe { q.add(qi).read() };
             let r = (w.digit(g) & pm) as usize;
             let d = cnt[r] as usize;
             cnt[r] += 1;
-            xs[d] = C::of_word(w);
+            xs[d] = t.key(K::of_word(w) & km);
             ix[d] = qi as u32;
         }
         tick(2);
         // cnt[r] is now the end of group r; every query is copied, so the
         // answers may overwrite them in any order
-        let raw = &lb.raw[..];
         let mut s = 0usize;
         for (r, &e) in cnt[..np].iter().enumerate() {
             let e = e as usize;
@@ -602,10 +726,10 @@ impl<'a> TableLookup<'a> {
                 // SAFETY: every ix < len
                 unsafe {
                     match self.how.lanes {
-                        8 => search_group::<C, 8>(t, raw, lo, xs, ix, out),
-                        4 => search_group::<C, 4>(t, raw, lo, xs, ix, out),
-                        2 => search_group::<C, 2>(t, raw, lo, xs, ix, out),
-                        _ => search_group::<C, 1>(t, raw, lo, xs, ix, out),
+                        8 => search_group::<K, 8>(t, raw, xs, ix, out),
+                        4 => search_group::<K, 4>(t, raw, xs, ix, out),
+                        2 => search_group::<K, 2>(t, raw, xs, ix, out),
+                        _ => search_group::<K, 1>(t, raw, xs, ix, out),
                     }
                 }
             }
@@ -615,23 +739,23 @@ impl<'a> TableLookup<'a> {
     }
 }
 
-/// Answers the queries `lo | xs[d]` of one index prefix (its raw entries),
-/// `L` at a time, writing the answer of each to `out[ix[d]]`.
+/// Answers the queries with search keys `xs` of one index prefix (its raw
+/// entries), `L` at a time, writing the answer of each to `out[ix[d]]`.
 ///
 /// # Safety
 /// `out` must be valid for writes at every `ix[d]`.
 #[inline]
-unsafe fn search_group<C: Code, const L: usize>(t: &FastkTable, raw: &[u8], lo: C, xs: &[C], ix: &[u32], out: *mut u16) {
+unsafe fn search_group<K: Code, const L: usize>(t: &FastkTable, raw: &[u8], xs: &[K], ix: &[u32], out: *mut u16) {
     let (xc, ic) = (xs.chunks_exact(L), ix.chunks_exact(L));
     let (xr, ir) = (xc.remainder(), ic.remainder());
     for (x, i) in xc.zip(ic) {
-        let v = t.search_raw_many::<C, L>(raw, std::array::from_fn(|l| lo | x[l]));
+        let v = t.search_keys::<K, L>(raw, std::array::from_fn(|l| x[l]));
         for l in 0..L {
             unsafe { out.add(i[l] as usize).write(v[l]) };
         }
     }
     for (&x, &i) in xr.iter().zip(ir) {
-        unsafe { out.add(i as usize).write(t.search_raw(raw, lo | x)) };
+        unsafe { out.add(i as usize).write(t.search_keys::<K, 1>(raw, [x])[0]) };
     }
 }
 
@@ -685,7 +809,7 @@ impl Answerer {
             for t in 0..4 {
                 let i = (a + t).min(last);
                 let (kx, cx) = unsafe { (*sk.get_unchecked(i), *sc.get_unchecked(i)) };
-                v = if (a + t < b) & (kx == x) { cx } else { v };
+                v = std::hint::select_unpredictable((a + t < b) & (kx == x), cx, v);
             }
             if b - a > 4 {
                 for i in a + 4..b {
@@ -1083,7 +1207,9 @@ pub(crate) fn write_profiles_files<K: KmerCounts + ?Sized, P: AsRef<Path>>(
     // a record cut at a batch's end: its profile and bases so far, and the
     // bases the next batch repeats
     let mut carry: Option<(Vec<u16>, usize, usize)> = None;
-    let (how, mut spare) = (TableReading::from_env(), Spare::default());
+    // a batch's queries in one round (a batch may pass its size by a little)
+    let how = TableReading { batch: batch + batch / 8, ..TableReading::from_env() };
+    let mut spare = Spare::default();
     let mut take = |s: &Sequences, cut: bool| -> Result<()> {
         let prof = pool.install(|| profile_arena_with(counts, s, how, &mut spare));
         let n = s.len();
@@ -1134,7 +1260,8 @@ pub(crate) fn write_profiles_files<K: KmerCounts + ?Sized, P: AsRef<Path>>(
 }
 
 /// Bases a batch of sequences being profiled holds for a count's `memory`:
-/// with the profile (2 bytes a base) and the queries (8), about half of it.
+/// with the profile (2 bytes a base) and the queries (8, or 16 for k >= 40),
+/// about half of it (three quarters for k >= 40).
 pub(crate) fn profile_batch(memory: usize) -> usize {
     (memory / 24).clamp(16 << 20, 1 << 30)
 }
@@ -1549,13 +1676,18 @@ mod tests {
         let mut dna = |n: usize| -> Vec<u8> { (0..n).map(|_| *b"ACGT".get((rnd() % 301 / 75) as usize).unwrap_or(&b'N')).collect() };
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/tmp").join(format!("mmkt-test-{}-table-reading", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        let d = TableReading { mmap: false, part: 0.25, runs: 8, lanes: 4, noted: true, streams: 1 << 15, batch: 0 };
         let modes = [
-            TableReading { mmap: true, part: 0.25, runs: 8, lanes: 4 },
-            TableReading { mmap: false, part: 0.0, runs: usize::MAX, lanes: 4 },
-            TableReading { mmap: false, part: 2.0, runs: usize::MAX, lanes: 1 },
-            TableReading { mmap: false, part: 2.0, runs: usize::MAX, lanes: 8 },
-            TableReading { mmap: false, part: 0.25, runs: 2, lanes: 2 },
-            TableReading { mmap: false, part: 0.25, runs: 8, lanes: 4 },
+            TableReading { mmap: true, noted: false, ..d },
+            TableReading { part: 0.0, runs: usize::MAX, ..d },
+            TableReading { part: 2.0, runs: usize::MAX, lanes: 1, ..d },
+            TableReading { part: 2.0, runs: usize::MAX, lanes: 8, ..d },
+            TableReading { runs: 2, lanes: 2, ..d },
+            d,
+            // rounds of a few buckets, k-mers found again in the replay
+            TableReading { streams: 3, ..d },
+            TableReading { mmap: true, streams: 5, ..d },
+            TableReading { noted: false, ..d },
         ];
         // (k, bases of data, threads, min count, parts): k on both sides of
         // each change of code and word type (32/33, 38/39), and tables of
