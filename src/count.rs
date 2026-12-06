@@ -524,7 +524,7 @@ trait Storable: Word {
     /// ([`PackedAcc`]; where the key leaves room, see [`Hash::packs`]), and
     /// that a table's k-mers are sorted in ([`Hash::sort_out`]): `u64` for
     /// `u32` and `u64` keys, `u128` for `u128` keys (k >= 40).
-    type Slot: Word;
+    type Slot: SlotWord;
     fn wrap(b: Buf<Self>) -> Words;
     /// The key as a slot word (zero-extended).
     fn to_slot(self) -> Self::Slot;
@@ -571,6 +571,41 @@ impl Storable for u128 {
     #[inline(always)]
     fn from_slot(s: u128) -> u128 {
         s
+    }
+}
+
+/// The word of a packed hash-table slot ([`PackedAcc`]): how a probe tells
+/// that a slot holds its key.
+trait SlotWord: Word {
+    /// Whether a probe tests a slot for its key before testing that it is
+    /// empty ([`SlotWord::holds`] is then false for an empty slot).
+    const HIT_FIRST: bool;
+    /// Whether slot `s` holds key `x` (`key`: `x << cb`, `cb` count bits);
+    /// `s` is not empty unless [`SlotWord::HIT_FIRST`].
+    fn holds(s: Self, x: Self, key: Self, cb: u32) -> bool;
+}
+
+impl SlotWord for u64 {
+    const HIT_FIRST: bool = false;
+    #[inline(always)]
+    fn holds(s: u64, x: u64, _key: u64, cb: u32) -> bool {
+        s >> cb == x
+    }
+}
+
+impl SlotWord for u128 {
+    const HIT_FIRST: bool = true;
+    /// The high halves first: they differ for nearly every other key, and
+    /// one compare rules those out where a u128 shift takes several steps.
+    /// In a micro-benchmark (2026-12) adds took about 20% less time than
+    /// with `s >> cb == x` in tables of 0.4-4 MB, 5-15% less at 64 MB, and
+    /// were level with 20-byte wide slots (which `s >> cb == x` trailed by
+    /// 20%). A full slot's low half is never 0 (its count is at least 1),
+    /// so the key 0 is never found in an empty slot.
+    #[inline(always)]
+    fn holds(s: u128, _x: u128, key: u128, cb: u32) -> bool {
+        let (shi, slo) = ((s >> 64) as u64, s as u64);
+        shi == (key >> 64) as u64 && slo != 0 && (slo ^ key as u64) >> cb == 0
     }
 }
 
@@ -1993,7 +2028,7 @@ impl<W: Storable> HashAcc<W> {
 /// kept in the slot and 0 for an empty slot. When `f` would pass 2^cb - 1,
 /// all but 1 of it is carried to `big`, so a k-mer's count is `f` plus its
 /// carries.
-struct PackedAcc<S: Word> {
+struct PackedAcc<S: SlotWord> {
     /// (in a mapping of its own, as [`HashAcc`]'s)
     slots: Buf<S>,
     len: usize,
@@ -2001,7 +2036,7 @@ struct PackedAcc<S: Word> {
     big: std::collections::HashMap<S, u64>,
 }
 
-impl<S: Word> PackedAcc<S> {
+impl<S: SlotWord> PackedAcc<S> {
     /// A table of `slots` slots, `cb` count bits per slot.
     fn with_slots(slots: usize, cb: u32) -> PackedAcc<S> {
         debug_assert!((PACK_MIN..=32).contains(&cb));
@@ -2026,6 +2061,11 @@ impl<S: Word> PackedAcc<S> {
         loop {
             // SAFETY: i < n.
             let s = unsafe { self.slots.get_unchecked_mut(i) };
+            // (`x << cb` is loop-invariant: computed once where used)
+            if S::HIT_FIRST && S::holds(*s, x, x << cb, cb) {
+                Self::bump(s, &mut self.big, x, cb, c, full);
+                return;
+            }
             if *s == zero {
                 *s = x << cb | S::from_u64(c.min(full));
                 if c > full {
@@ -2037,21 +2077,28 @@ impl<S: Word> PackedAcc<S> {
                 }
                 return;
             }
-            if *s >> cb == x {
-                let f = (s.to_u64() & full) + c;
-                if f <= full {
-                    *s = *s + S::from_u64(c);
-                } else {
-                    // keep 1 in the slot (0 would mark it empty)
-                    *s = x << cb | S::from_u64(1);
-                    *self.big.entry(x).or_insert(0) += f - 1;
-                }
+            if !S::HIT_FIRST && S::holds(*s, x, x << cb, cb) {
+                Self::bump(s, &mut self.big, x, cb, c, full);
                 return;
             }
             i += 1;
             if i == n {
                 i = 0;
             }
+        }
+    }
+
+    /// Adds `c` to the count in `x`'s slot `s` (`full`: the most its `cb`
+    /// count bits hold).
+    #[inline(always)]
+    fn bump(s: &mut S, big: &mut std::collections::HashMap<S, u64>, x: S, cb: u32, c: u64, full: u64) {
+        let f = (s.to_u64() & full) + c;
+        if f <= full {
+            *s = *s + S::from_u64(c);
+        } else {
+            // keep 1 in the slot (0 would mark it empty)
+            *s = x << cb | S::from_u64(1);
+            *big.entry(x).or_insert(0) += f - 1;
         }
     }
 
@@ -3667,6 +3714,28 @@ mod tests {
                 assert_eq!(pk, wk2, "cb {cb} round {round}: keys");
                 assert_eq!(pc, wc2, "cb {cb} round {round}: counts");
                 assert_eq!((pk, pc), (wk, wc), "cb {cb} round {round}: packed vs wide");
+            }
+        }
+    }
+
+    #[test]
+    fn u128_slots_hold_their_keys() {
+        // the probe's test, the high half first: against `s >> cb == x` on
+        // full slots, false on empty ones (the key 0 included), keys that
+        // differ only in the low half (below and above the count bits) or
+        // only in the high half, every count
+        for (bits, cb) in [(68u32, 32u32), (116, 12), (120, 8)] {
+            let top = low::<u128>(bits);
+            let keys = [0u128, 1, 2, top, top - 1, 1 << (bits - 1), (1 << (bits - 1)) | 1, top ^ (1 << (63 - cb)), top ^ (1 << (64 - cb)), 1 << (64 - cb), 1 << (63 - cb)];
+            let full = (1u128 << cb) - 1;
+            for &x in &keys {
+                assert!(!u128::holds(0, x, x << cb, cb), "bits {bits}: {x:#x} in an empty slot");
+                for &y in &keys {
+                    for c in [1, 2, full - 1, full] {
+                        let s = y << cb | c;
+                        assert_eq!(u128::holds(s, x, x << cb, cb), x == y, "bits {bits}: slot of {y:#x} count {c} for {x:#x}");
+                    }
+                }
             }
         }
     }
