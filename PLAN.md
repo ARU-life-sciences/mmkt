@@ -455,8 +455,23 @@ See bottom of this file and `~/hub/projects/mmkt.md`.
     12.05 at --mem 12; full set k40: wall level, CPU -6 to -12%, spills
     15 -> 9, peak 12.04 GiB (hashadd 10-20% higher at full scale,
     unexplained).
+  - Faster profiling (5daadba): a batch's queries in one round (to 2^15
+    buckets; rounds 17 -> 6 at k40 --mem 12), the replay reading each
+    k-mer's bucket noted by the scatter, u64 search keys where an
+    entry's bytes fit (k <= 44), binary searches without branches.
+    Profiles byte-identical. Subset, node-13-25 EPYC, -p --parts 7,
+    against ce1333e (ABBA, 2 each): k31 --mem 12 134.6 -> 118.9 s
+    (user -25%), --mem 4 128.5 -> 114.9; k40 --mem 12 223.6 -> 145.1 s
+    (user -41%; lookup 51 -> 21 s, replay 27 -> 4), --mem 4 215.7 ->
+    165.1. FastK -p wall varied 140-244 s between runs and nodes (user
+    383-430 s): mmkt user k31 344 vs 398, k40 461 vs 383. Full set k40
+    (agent, node-14-17): 1631 -> 1101 s, FastK 996. mmkt profile peak
+    at --mem 12 up from ~6.5 to 10.6 GB at k >= 40.
+  - mmft 0.7 (4082736): its parallel FASTQ parse judges records as its
+    reader does, so the serial re-read of a failing FASTQ is gone and
+    FASTQ from stdin is parsed in parallel.
   - Not verified: full set at k48/k64 (carries to the HashMap at k64,
-    cb 8-14); k >= 40 -p still ~1.6x FastK's (agent on lookups).
+    cb 8-14).
 
 ## Deliberate differences from FastK
 
