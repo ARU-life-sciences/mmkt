@@ -809,7 +809,7 @@ impl Answerer {
             for t in 0..4 {
                 let i = (a + t).min(last);
                 let (kx, cx) = unsafe { (*sk.get_unchecked(i), *sc.get_unchecked(i)) };
-                v = if (a + t < b) & (kx == x) { cx } else { v };
+                v = std::hint::select_unpredictable((a + t < b) & (kx == x), cx, v);
             }
             if b - a > 4 {
                 for i in a + 4..b {

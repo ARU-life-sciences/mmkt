@@ -25,6 +25,24 @@ pub(crate) const PART_HEADER: usize = 12;
 /// k > 32).
 pub(crate) const TAIL: usize = 16;
 
+/// The lower bounds of `L` values `s` among `n >= 1` sorted ones `f(0..n)`
+/// (for each, the first `i` with `f(i) >= s[l]`, or `n`), found in lockstep
+/// without branches: without the hint, LLVM turns the selects into
+/// conditional jumps, which mispredict half the time (2.2x the time a
+/// search, 2026-12).
+#[inline(always)]
+fn lower_bounds<T: Ord + Copy, const L: usize>(n: usize, f: impl Fn(usize) -> T, s: [T; L]) -> [usize; L] {
+    let (mut base, mut len) = ([0usize; L], n);
+    while len > 1 {
+        let half = len / 2;
+        for l in 0..L {
+            base[l] = std::hint::select_unpredictable(f(base[l] + half) < s[l], base[l] + half, base[l]);
+        }
+        len -= half;
+    }
+    std::array::from_fn(|l| base[l] + (f(base[l]) < s[l]) as usize)
+}
+
 /// `x >> s`, or 0 when `s` is the whole width (an entry with no bytes of
 /// k-mer beside its index prefix).
 #[inline(always)]
@@ -517,18 +535,36 @@ impl FastkTable {
         // SAFETY: entry i < n starts at i * eb, and K::BYTES bytes from
         // there are inside `raw` (the TAIL bytes past the entries).
         let sfx = |i: usize| unsafe { K::load_be(raw.as_ptr().add(i * eb)) >> rsh };
-        // branch-free lower bounds
-        let (mut base, mut len) = ([0usize; L], n);
-        while len > 1 {
-            let half = len / 2;
-            for l in 0..L {
-                base[l] = if sfx(base[l] + half) < s[l] { base[l] + half } else { base[l] };
+        let at = if hb <= 8 {
+            lower_bounds(n, sfx, s)
+        } else {
+            // keys of more than 8 bytes (u128s): the bounds of their first
+            // 8 bytes, as u64s (LLVM branches on u128 comparisons whatever
+            // the hint in lower_bounds: 2.3x the time a search, 2026-12),
+            // then on past the entries that share those bytes but are
+            // smaller (rare)
+            // SAFETY: as for sfx (an entry has more than 8 bytes)
+            let top = |i: usize| unsafe { <u64 as Code>::load_be(raw.as_ptr().add(i * eb)) };
+            let mut at = lower_bounds(n, top, s.map(|x| x.digit(8 * hb as u32 - 64)));
+            for (a, &x) in at.iter_mut().zip(&s) {
+                if *a < n && sfx(*a) < x {
+                    let (mut lo, mut hi) = (*a + 1, n);
+                    while lo < hi {
+                        let m = (lo + hi) / 2;
+                        if sfx(m) < x {
+                            lo = m + 1;
+                        } else {
+                            hi = m;
+                        }
+                    }
+                    *a = lo;
+                }
             }
-            len -= half;
-        }
+            at
+        };
         let mut out = [0u16; L];
         for l in 0..L {
-            let i = base[l] + (sfx(base[l]) < s[l]) as usize;
+            let i = at[l];
             if i < n && sfx(i) == s[l] {
                 out[l] = u16::from_le_bytes([raw[i * eb + hb], raw[i * eb + hb + 1]]);
             }
