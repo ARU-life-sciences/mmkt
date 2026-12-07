@@ -319,12 +319,12 @@ impl Counter {
     /// Counts files as they are read; also returns their records and bases.
     fn streamed<P: AsRef<Path>>(&self, paths: &[P], opts: &crate::ReadOptions, pool: &rayon::ThreadPool, ending: Ending) -> Result<(Ended, crate::seqs::Tally)> {
         let (words, mode) = choose(self.k);
-        let (k, temp, m) = (self.k, self.temp(), self.memory);
+        let (k, temp, m, t) = (self.k, self.temp(), self.memory, self.threads);
         match words {
-            WordSize::W32 => count_streamed::<u64, u32, 16, P>(k, Budget::new(m, 4), &temp, mode, paths, opts, pool, ending),
-            WordSize::W64 if k <= 32 => count_streamed::<u64, u64, 8, P>(k, Budget::new(m, 8), &temp, mode, paths, opts, pool, ending),
-            WordSize::W64 => count_streamed::<u128, u64, 8, P>(k, Budget::new(m, 8), &temp, mode, paths, opts, pool, ending),
-            WordSize::W128 => count_streamed::<u128, u128, 4, P>(k, Budget::new(m, 16), &temp, mode, paths, opts, pool, ending),
+            WordSize::W32 => count_streamed::<u64, u32, 16, P>(k, Budget::new(m, 4, t), &temp, mode, paths, opts, pool, ending),
+            WordSize::W64 if k <= 32 => count_streamed::<u64, u64, 8, P>(k, Budget::new(m, 8, t), &temp, mode, paths, opts, pool, ending),
+            WordSize::W64 => count_streamed::<u128, u64, 8, P>(k, Budget::new(m, 8, t), &temp, mode, paths, opts, pool, ending),
+            WordSize::W128 => count_streamed::<u128, u128, 4, P>(k, Budget::new(m, 16, t), &temp, mode, paths, opts, pool, ending),
         }
     }
 
@@ -461,10 +461,10 @@ impl Counter {
         let (words, mode) = choose(self.k);
         let (k, t, temp, m) = (self.k, self.threads, self.temp(), self.memory);
         match words {
-            WordSize::W32 => engine::<u64, u32, 16>(k, t, seqs, Budget::new(m, 4), &temp, mode),
-            WordSize::W64 if k <= 32 => engine::<u64, u64, 8>(k, t, seqs, Budget::new(m, 8), &temp, mode),
-            WordSize::W64 => engine::<u128, u64, 8>(k, t, seqs, Budget::new(m, 8), &temp, mode),
-            WordSize::W128 => engine::<u128, u128, 4>(k, t, seqs, Budget::new(m, 16), &temp, mode),
+            WordSize::W32 => engine::<u64, u32, 16>(k, t, seqs, Budget::new(m, 4, t), &temp, mode),
+            WordSize::W64 if k <= 32 => engine::<u64, u64, 8>(k, t, seqs, Budget::new(m, 8, t), &temp, mode),
+            WordSize::W64 => engine::<u128, u64, 8>(k, t, seqs, Budget::new(m, 8, t), &temp, mode),
+            WordSize::W128 => engine::<u128, u128, 4>(k, t, seqs, Budget::new(m, 16, t), &temp, mode),
         }
     }
 
@@ -2318,8 +2318,14 @@ impl Input<'_> {
 }
 
 /// Memory a count takes that no part of [`Budget`] is for: the program,
-/// the threads' stacks, small allocations.
-const RESERVE: usize = 32 << 20;
+/// the threads' stacks, small allocations (about 40 MB), and, with
+/// [`RESERVE_THREAD`] a thread, the pages of a mapped input file in
+/// flight and the reader's work past what the budget last measured. With
+/// 32 MB in all, peaks at --mem 1 on 7 threads (k31-64, 200k HiFi reads)
+/// came to 45-90 MB past the rest of the budget.
+const RESERVE: usize = 64 << 20;
+/// [`RESERVE`] a thread.
+const RESERVE_THREAD: usize = 8 << 20;
 
 /// How a count divides its memory ([`Counter::memory`]): the input batches
 /// read while counting, the fill being counted, and the counts so far,
@@ -2343,10 +2349,10 @@ struct Budget {
 }
 
 impl Budget {
-    /// The budget of `memory` bytes for `word`-byte words, less
-    /// [`RESERVE`].
-    fn new(memory: usize, word: usize) -> Budget {
-        let memory = memory.saturating_sub(RESERVE).max(memory / 2);
+    /// The budget of `memory` bytes for `word`-byte words on `threads`
+    /// threads, less [`RESERVE`] (and [`RESERVE_THREAD`] a thread).
+    fn new(memory: usize, word: usize, threads: usize) -> Budget {
+        let memory = memory.saturating_sub(RESERVE + threads * RESERVE_THREAD).max(memory / 2);
         Budget {
             total: memory,
             round: ((memory / (word + 2)) as u64).max(1 << 10),
@@ -2769,6 +2775,10 @@ impl<C: Code, W: Storable> Filler<C, W> {
     /// Writes the counts so far to the spill file as a run, and starts them
     /// again empty (hash tables keep their memory, to fill again).
     fn spill(&mut self, ph: &mut Phases) -> Result<()> {
+        if self.acc.iter().all(|a| a.len() == 0) {
+            // nothing counted since the last: no empty run
+            return Ok(());
+        }
         if self.spill.is_none() {
             self.spill = Some(Spill::create(&self.temp)?);
         }
@@ -2895,15 +2905,34 @@ impl<C: Code, W: Storable> Filler<C, W> {
     /// last fill's share of new ones), to twice its size, or as far as the
     /// budget allows; if it allows too little, the counts are spilled first
     /// (the tables keep their memory). A table an estimate falls short for
-    /// grows as it is added to.
+    /// grows as it is added to. Tables past their share (the input held
+    /// grew since they were sized) are spilled and made smaller first.
     fn make_room(&mut self, ph: &mut Phases) -> Result<()> {
         let cap = self.counts_cap();
-        let mut p = self.room_plan();
-        let now: usize = self.acc.iter().map(|a| a.bytes()).sum();
+        let mut now: usize = self.acc.iter().map(|a| a.bytes()).sum();
         if std::env::var_os("MMKT_RSS").is_some() {
             // the tables and their cap, GiB (with MMKT_TIMING's phases)
             eprintln!("  @tables {:.3} {:.3}", now as f64 / (1u64 << 30) as f64, cap as f64 / (1u64 << 30) as f64);
         }
+        if cap != usize::MAX && now > cap + self.budget.total / 64 {
+            // The input held may grow after the tables took their share
+            // (the reader's buffers once crept up: 0.65 GB of tables beside
+            // a share of 0.53 at k48 --mem 1): spilled, which empties them,
+            // and made anew at 90% of their share, to grow again as fills
+            // need. Made anew, their pages fault in again as they fill, so
+            // not for every small step (each time, 40 of them, was 25% off
+            // that count).
+            self.spill(ph)?;
+            let f = 0.9 * cap as f64 / now as f64;
+            self.acc.par_iter_mut().with_max_len(1).for_each(|a| {
+                let h = a.hash.as_mut().expect("hashing");
+                // (an empty table: grown to fewer slots is made anew)
+                h.grow_to(((h.slots().0 as f64 * f) as usize).max(table_slots(0)));
+            });
+            now = self.acc.iter().map(|a| a.bytes()).sum();
+            self.mark(ph, "shrink");
+        }
+        let mut p = self.room_plan();
         let extra = |p: &[(usize, usize, usize, usize)], pick: fn(&(usize, usize, usize, usize)) -> usize| -> usize { p.iter().map(|e| (pick(e) - e.0) * e.3).sum() };
         let (least, most) = (extra(&p, |e| e.1), extra(&p, |e| e.2));
         let sizes: Vec<usize> = if least == 0 {
@@ -3094,12 +3123,13 @@ impl<C: Code, W: Storable> Filler<C, W> {
         if !Hash::<W>::sorts_in_place(shift) {
             per_thread += acc.iter().map(|a| a.len()).max().unwrap_or(0) * 2 * (std::mem::size_of::<W>() + 4);
         }
-        let fixed = out.as_ref().map_or(0, |o| o.bytes()) + threads * per_thread;
+        let fixed = out.as_ref().map_or(0, |o| o.bytes()) + threads * per_thread + spill.map_or(0, |s| s.index_bytes());
         // distinct k-mers per source k-mer: in the buckets merged so far,
         // or in the bounds before any are; and the bytes a bucket's chunk
-        // took per source k-mer, its entries and their prefix runs (the
-        // lower bounds are well below: the first window at --mem 1 came to
-        // 9 times the estimate, 0.4 GB over)
+        // took per source k-mer, its entries and their prefix runs, or
+        // before any are merged the most it could take, every source's
+        // k-mers distinct (the lower bounds are well below: a first window
+        // of a bucket a thread came to 0.67 GB at k64 --mem 4, 0.4 GB over)
         let (mut found, mut seen, mut took) = (0f64, 0f64, 0f64);
         let first = least.iter().sum::<usize>() as f64 / room.iter().sum::<usize>().max(1) as f64;
         let mut clipped = 0u64;
@@ -3107,14 +3137,24 @@ impl<C: Code, W: Storable> Filler<C, W> {
         let (mut b0, mut written) = (0, Vec::new());
         while b0 < nb || !written.is_empty() {
             let ratio = if seen > 0.0 { found / seen } else { first };
-            let per = if seen > 0.0 { took / seen } else { 0.0 };
+            let per = if seen > 0.0 { took / seen } else { eb * 1.05 };
             // a window is written while the next is merged: each half of
-            // what the budget leaves, at most an eighth of it
-            let window = (budget.total.saturating_sub(left + fixed) / 2).min(budget.total / 8) as f64;
+            // what the budget leaves, at most an eighth of it; or, up to a
+            // bucket a thread, most of what the window being written
+            // leaves (windows have come to 1.25 times their estimates)
+            let free = budget.total.saturating_sub(left + fixed) as f64;
+            let window = (free / 2.0).min((budget.total / 8) as f64);
+            let beside: usize = written.iter().map(|(b, r): &Chunk| b.capacity() + r.capacity() * std::mem::size_of::<crate::fastk::ktab::Run>()).sum();
+            let most = 0.8 * (free - beside as f64);
             let (mut b1, mut bytes) = (b0, 0f64);
-            // before any are merged, a window of one bucket per thread
-            while b1 < nb && (b1 - b0 < threads || (seen > 0.0 && bytes < window)) {
-                bytes += room[b1] as f64 * per;
+            // the buckets the window holds, at least one (a bucket bigger
+            // than a window is merged on its own)
+            while b1 < nb {
+                let more = bytes + room[b1] as f64 * per;
+                if b1 > b0 && more > window && (b1 - b0 >= threads || more > most) {
+                    break;
+                }
+                bytes = more;
                 b1 += 1;
             }
             let win: Vec<Acc<W>> = accs.by_ref().take(b1 - b0).collect();
@@ -3996,10 +4036,10 @@ mod tests {
         let opts = crate::ReadOptions { threads: pool.current_num_threads(), ..Default::default() };
         let (tmp, f) = (test_tmp(), [input]);
         match word_size(k) {
-            WordSize::W32 => count_streamed::<u64, u32, 16, _>(k, Budget::new(mem, 4), &tmp, mode, &f, &opts, pool, ending),
-            WordSize::W64 if k <= 32 => count_streamed::<u64, u64, 8, _>(k, Budget::new(mem, 8), &tmp, mode, &f, &opts, pool, ending),
-            WordSize::W64 => count_streamed::<u128, u64, 8, _>(k, Budget::new(mem, 8), &tmp, mode, &f, &opts, pool, ending),
-            WordSize::W128 => count_streamed::<u128, u128, 4, _>(k, Budget::new(mem, 16), &tmp, mode, &f, &opts, pool, ending),
+            WordSize::W32 => count_streamed::<u64, u32, 16, _>(k, Budget::new(mem, 4, opts.threads), &tmp, mode, &f, &opts, pool, ending),
+            WordSize::W64 if k <= 32 => count_streamed::<u64, u64, 8, _>(k, Budget::new(mem, 8, opts.threads), &tmp, mode, &f, &opts, pool, ending),
+            WordSize::W64 => count_streamed::<u128, u64, 8, _>(k, Budget::new(mem, 8, opts.threads), &tmp, mode, &f, &opts, pool, ending),
+            WordSize::W128 => count_streamed::<u128, u128, 4, _>(k, Budget::new(mem, 16, opts.threads), &tmp, mode, &f, &opts, pool, ending),
         }
         .unwrap()
         .0
@@ -4082,7 +4122,7 @@ mod tests {
             for (mem, hash) in [(64 << 10, None), (64 << 10, Some(true)), (64 << 10, Some(false)), (1 << 20, None)] {
                 let mode = Mode { rescan: false, hash };
                 let (c, runs) = pool.install(|| {
-                    let c = engine_as(k, w, &seqs, Budget::new(mem, bytes(w)), mode);
+                    let c = engine_as(k, w, &seqs, Budget::new(mem, bytes(w), 3), mode);
                     (c, SPILLED.with(|c| c.get()))
                 });
                 let tag = format!("k={k} mem={mem} hash={hash:?}");

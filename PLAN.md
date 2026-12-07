@@ -409,8 +409,8 @@ See bottom of this file and `~/hub/projects/mmkt.md`.
     covers streamed reads and merges). FastK at --mem 0.02-0.05 (chr1 k13,
     21, 31; sample2k k5, 21, 31; -t1-5; T1/T3): hist, stub, entries,
     Tabex -A the same. At such toy budgets the floor is ~140 MiB.
-  - Not verified: the full set at --mem 1; no mallinfo2 (musl, glibc <
-    2.33); spills to slow disks; RESERVE's effect on -p.
+  - Not verified: no mallinfo2 (musl, glibc < 2.33); spills to slow
+    disks; RESERVE's effect on -p. (Full set at --mem 1: see 2026-12-07.)
 
 - 2026-12-05: count -p against the table on disk (4f01e0c).
   - count -p writes the table as it merges, then profiles the input
@@ -475,8 +475,56 @@ See bottom of this file and `~/hub/projects/mmkt.md`.
     Join. 200k HiFi reads (plain/gzip/BGZF) and a 605 Mb genome
     (plain/BGZF), k31 -T 7: outputs identical, read time the same
     (genome 1.22 vs 1.24 s plain, 1.42 vs 1.42 s BGZF, 10 runs each).
-  - Not verified: full set at k48/k64 (carries to the HashMap at k64,
-    cb 8-14).
+  - Full set at k48/k64: see 2026-12-07.
+
+- 2026-12-07: CI; the full set at k48, k64 and --mem 1 (9359d9d).
+  - CI (.github/workflows/ci.yml): build and test on Linux x86_64
+    (release, debug), Linux aarch64 and macOS aarch64 (release), and
+    `cargo check` with Rust 1.88. macOS build fixed (MAP_POPULATE,
+    MADV_HUGEPAGE Linux-only; mincore's vector is i8 there): type-checked
+    and clippy-clean for aarch64-apple-darwin here, not yet run.
+  - bench/validate/full_k.sh: FastK -t1 against mmkt count -t at k48 and
+    k64 (--mem 12 and 4), and k31 --mem 1 against the saved FastK k31
+    table. Full set (26.8 Gb HiFi), ae311cf, node-13-25 (EPYC 7713), T7:
+    hist, stub and entries identical in all five. Peaks (GiB, wall s):
+    k48 --mem 12 12.00 (773; FastK 743, 11.32), --mem 4 4.03 (1067); k64
+    --mem 12 12.04 (1069; FastK 838, 11.32), --mem 4 4.36 (1330); k31
+    --mem 1 1.14 (799). 1.26 G distinct 48-mers, 1.59 G 64-mers.
+  - Over --mem: k64 --mem 4 by 9%, k31 --mem 1 by 14% (the subset at
+    --mem 1 was 1.049 GiB).
+- 2026-12-07: count within --mem at small budgets and big k.
+  - MMKT_RSS on the full set (node-14-12): both peaks in merge_out's
+    first window, one bucket a thread whatever the budget left: buckets
+    0-6 (A-rich, ~14x the mean) took 0.67 GB beside 3.2 GB of tables
+    (k64 --mem 4), 0.17 beside 0.65 (k31 --mem 1); later windows came
+    within 25% of their estimates. Also uncounted there: each run's
+    reader buffer doubled to 128 KiB (`fill`), the spills' index (24 MB
+    for 242 runs). In the fills, the tables passed their cap by up to
+    0.11 GB: the reader's pooled buffers crept up by doubling (held 0.21
+    -> 0.32 GB over a run) after the tables were sized.
+  - Fixes: first windows sized as if every source k-mer were distinct,
+    later ones from bytes per source k-mer so far; a window may take a
+    bucket a thread where it fits in 80% of what the window being
+    written leaves; run buffers PIECE + 32 bytes once; the spill index
+    counted; pooled read buffers made a chunk's size at once; tables
+    over their cap by total/64 spilled and made anew at 90% of it (each
+    small step, 40 a run, cost 25%: pages fault in again); an empty
+    spill skipped; RESERVE 32 MiB -> 64 MiB + 8 MiB a thread (the rest
+    unbudgeted: ~40 MB program and stacks, mapped input pages, the
+    reader working ahead: 45-90 MB past the budget at --mem 1).
+  - Subset (200k reads), --mem 1, T7, same node, old ae311cf -> new,
+    hist and entries identical: k31 0.963 -> 0.990 GiB, 107.3 -> 106.7
+    s; k48 1.085 -> 0.932, 171.3 -> 184.9 s; k64 1.178 -> 0.946, 225.0
+    -> 233.6 s (merge 77 -> 88 s: windows of the big buckets are
+    smaller). 167 tests.
+  - Full set, node-14-25 (EPYC 7713), T7: k64 --mem 4 732.5 s 3.883
+    GiB (97.1%), entries = FastK's; k31 --mem 1 494.4 s 0.847 GiB
+    (84.7%), hist/stub/entries = FastK's; k31 --mem 12 ABBA old 163.5,
+    167.6 s (11.94, 11.97 GiB) vs new 167.5, 168.7 s (11.79, 11.78), all
+    = FastK's (new 1.5% slower: cause not looked at).
+  - Not verified with these fixes: k48 (4.03 GiB at --mem 4 before);
+    -p at k40 --mem 4 peaks at 4.5 GiB on the subset, old and new alike
+    (the -p agent's finding; profiling, not the count).
 
 ## Deliberate differences from FastK
 

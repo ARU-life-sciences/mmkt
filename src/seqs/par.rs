@@ -443,8 +443,15 @@ impl Pool {
         Pool { bufs: Mutex::new(Vec::new()), keep }
     }
 
+    /// A buffer with room for a chunk's bytes, made at once: grown by
+    /// doubling as a chunk's pieces were added, the buffers crept up towards
+    /// twice a chunk each, and the reader's memory with them, after a
+    /// count's tables were sized beside it (0.21 -> 0.32 GB over a count at
+    /// --mem 1 on 7 threads).
     fn take(&self) -> Vec<u8> {
-        self.bufs.lock().unwrap().pop().unwrap_or_default()
+        let mut b = self.bufs.lock().unwrap().pop().unwrap_or_default();
+        b.reserve_exact(CHUNK);
+        b
     }
 
     fn give(&self, mut b: Vec<u8>) {

@@ -97,6 +97,12 @@ impl Spill {
         self.runs.iter().map(move |r| r[b])
     }
 
+    /// Bytes the runs' index takes (a [`Seg`] per run and bucket: 24 MB
+    /// for 242 runs of 4096 buckets).
+    pub(super) fn index_bytes(&self) -> usize {
+        self.runs.iter().map(|r| r.capacity() * std::mem::size_of::<Seg>()).sum()
+    }
+
     /// Reads a bucket of a run into `out` (replacing what it held).
     pub(super) fn read(&self, s: Seg, out: &mut Vec<u8>) -> Result<()> {
         out.clear();
@@ -205,6 +211,9 @@ impl<'a, W: Word> RunReader<'a, W> {
     /// Bucket `seg` of a run, read into `buf` (its memory used again).
     pub(super) fn new(spill: &'a Spill, seg: Seg, mut buf: Vec<u8>) -> RunReader<'a, W> {
         buf.clear();
+        // a piece and the part of a pair kept before it, at most: room made
+        // for that once, as `fill` would otherwise double it (128 KiB a run)
+        buf.reserve_exact(PIECE + 32);
         RunReader { spill, off: seg.off, end: seg.off + seg.bytes, buf, i: 0, last: W::default(), err: None }
     }
 
