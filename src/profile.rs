@@ -314,20 +314,24 @@ fn profile_engine<K: KmerCounts + ?Sized, C: Code, W: Word, const N: usize>(coun
     let k = counts.k();
     let arena = seqs.arena();
     let (mut prof, reused) = Spare::take::<u16>(&mut spare.prof, arena.len());
-    if reused {
-        // positions without a k-mer are 0
-        prof.par_chunks_mut(1 << 20).for_each(|c| c.fill(0));
-    }
     let threads = rayon::current_num_threads();
     let lay = Layout::new::<C>(k, threads, seqs, word_bits::<C, W>(), counts.len() as u64);
-    ph.mark("pass1");
+    ph.mark("p:pass1");
     let biggest = lay.tot.iter().copied().max().unwrap_or(0);
-    if biggest == 0 {
-        return prof;
-    }
     let per = std::mem::size_of::<W>() as u64;
     let cap = (PROFILE_MEMORY as u64 / per).max(biggest).max(how.batch as u64);
     let rounds = lay.rounds(how.streams, cap);
+    // in one round, the scatter notes each k-mer's bucket in the profile,
+    // and the replay reads them back instead of finding the k-mers again
+    let noted = rounds.len() == 1 && lay.nb < u16::MAX as usize && how.noted;
+    if reused && (biggest == 0 || !noted) {
+        // positions without a k-mer are 0 (a noting scatter writes them)
+        prof.par_chunks_mut(1 << 20).for_each(|c| c.fill(0));
+        ph.mark("p:zero");
+    }
+    if biggest == 0 {
+        return prof;
+    }
     let most = rounds.iter().map(|r| r.2).max().unwrap_or(0);
     // (every query is written before it is read)
     let (mut queries, _) = Spare::take::<W>(&mut spare.queries, most + N);
@@ -338,9 +342,6 @@ fn profile_engine<K: KmerCounts + ?Sized, C: Code, W: Word, const N: usize>(coun
     let pp = SyncPtr(prof.as_mut_ptr());
     // a FastK table is read from its files, not decoded segment by segment
     let table = counts.fastk().filter(|_| !how.mmap).and_then(|t| TableLookup::new::<C>(t, shift, how));
-    // in one round, the scatter notes each k-mer's bucket in the profile,
-    // and the replay reads them back instead of finding the k-mers again
-    let noted = rounds.len() == 1 && lay.nb < u16::MAX as usize && how.noted;
 
     for &(b0, b1, _) in &rounds {
         let nr = b1 - b0;
@@ -350,12 +351,22 @@ fn profile_engine<K: KmerCounts + ?Sized, C: Code, W: Word, const N: usize>(coun
         } else {
             lay.scatter_off::<C, W, N>(arena, b0, b1, &mut queries, off.clone(), starts[nr]);
         }
-        ph.mark("scatter");
+        ph.mark("p:scatter");
 
         let qp = SyncPtr(queries.as_mut_ptr());
-        (b0..b1).into_par_iter().with_max_len(16).for_each_init(
-            || (SegmentBuf::<C>::default(), Answerer::default(), LookupBuf::<C>::default()),
-            |(buf, ans, lb), b| {
+        // scratch per thread of the pool, for all the round's buckets (per
+        // task of 16 buckets, each grew its own afresh)
+        let scratch: Vec<std::sync::Mutex<Scratch<C>>> = (0..threads).map(|_| Default::default()).collect();
+        (b0..b1).into_par_iter().with_max_len(16).for_each(|b| {
+            // (a thread's own, unless it is busy further up this thread's
+            // stack)
+            let mut own = scratch[rayon::current_thread_index().unwrap_or(0) % threads].try_lock().ok();
+            let mut fresh = None;
+            let (buf, ans, lb) = match own.as_deref_mut() {
+                Some(s) => s,
+                None => fresh.insert(Default::default()),
+            };
+            {
                 let j = b - b0;
                 let len = starts[j + 1] - starts[j];
                 if len == 0 {
@@ -374,9 +385,9 @@ fn profile_engine<K: KmerCounts + ?Sized, C: Code, W: Word, const N: usize>(coun
                         unsafe { ans.answer_in_place(q, len, lo, shift, sk, sc) };
                     }
                 }
-            },
-        );
-        ph.mark("lookup");
+            }
+        });
+        ph.mark("p:lookup");
         if let Some(tl) = &table {
             tl.report();
         }
@@ -424,16 +435,18 @@ fn profile_engine<K: KmerCounts + ?Sized, C: Code, W: Word, const N: usize>(coun
                 });
             }
         });
-        ph.mark("replay");
+        ph.mark("p:replay");
     }
     spare.queries = queries.reuse(0);
     prof
 }
 
 /// [`Layout::scatter_off`] of every bucket that also notes each k-mer's
-/// bucket, plus 1, at its position in `prof` (0 elsewhere, as it is left),
-/// for a replay that reads them rather than finding the k-mers again (at k
-/// 40 that took 6-7 ns a base on a thread, 2026-12).
+/// bucket, plus 1, at its position in `prof`, and 0 at every other k-mer
+/// start of the segments (a non-acgt base; the rest of `prof` is left as
+/// it is), for a replay that reads them rather than finding the k-mers
+/// again (at k 40 that took 6-7 ns a base on a thread, 2026-12). So `prof`
+/// needs no zeroing first (a batch's 1 GB at --mem 12).
 fn scatter_noting<C: Code, W: Word, const N: usize>(lay: &Layout, arena: &[u8], buf: &mut [W], off: Vec<Vec<usize>>, n: usize, prof: SyncPtr<u16>) {
     assert!(buf.len() >= n + N && lay.nb < u16::MAX as usize);
     let dst = SyncPtr(buf.as_mut_ptr());
@@ -444,9 +457,18 @@ fn scatter_noting<C: Code, W: Word, const N: usize>(lay: &Layout, arena: &[u8], 
         let (dst, prof) = (dst, prof);
         let mut w: Combiner<W, N> = Combiner::with_discard(off, dst.0, n);
         for &(s, e) in &lay.segs[r.clone()] {
+            // the segment's k-mer starts before `next` are written
+            let mut next = 0usize;
             // SAFETY: s + p is a k-mer start of the arena, as long as `prof`
-            // and written by this task only; the bucket is < nb.
-            let note = |p: usize, b: usize| unsafe { *prof.0.add(s + p) = b as u16 + 1 };
+            // and written by this task only (as are the starts before it
+            // from `next`); the bucket is < nb.
+            let mut note = |p: usize, b: usize| unsafe {
+                if p > next {
+                    std::ptr::write_bytes(prof.0.add(s + next), 0, p - next);
+                }
+                *prof.0.add(s + p) = b as u16 + 1;
+                next = p + 1;
+            };
             if batched {
                 const B: usize = 32;
                 let mut bat = [(0u32, W::default()); B];
@@ -469,10 +491,19 @@ fn scatter_noting<C: Code, W: Word, const N: usize>(lay: &Layout, arena: &[u8], 
                     w.push(b, (x & smask).word());
                 });
             }
+            // the k-mer starts after the last k-mer
+            let starts = (e - s + 1).saturating_sub(k);
+            if starts > next {
+                // SAFETY: as for `note`
+                unsafe { std::ptr::write_bytes(prof.0.add(s + next), 0, starts - next) };
+            }
         }
         w.finish();
     });
 }
+
+/// A thread's scratch for the lookups of a round's buckets.
+type Scratch<C> = (SegmentBuf<C>, Answerer, LookupBuf<C>);
 
 /// Per-thread scratch of [`TableLookup`].
 #[derive(Default)]
@@ -1044,6 +1075,8 @@ pub(crate) struct PartWriter {
     file: Option<(std::io::BufWriter<File>, PathBuf)>,
     ends: Vec<i64>,
     off: i64,
+    /// with `MMKT_TIMING`: time encoding and writing, printed at the end
+    times: Option<[std::time::Duration; 2]>,
 }
 
 impl PartWriter {
@@ -1070,6 +1103,7 @@ impl PartWriter {
             file: None,
             ends: Vec::new(),
             off: 0,
+            times: std::env::var_os("MMKT_TIMING").map(|_| Default::default()),
         };
         w.open()?;
         Ok(w)
@@ -1120,32 +1154,26 @@ impl PartWriter {
         Ok(())
     }
 
+    /// Writes encoded profiles in order, each with its read's bases.
+    pub(crate) fn push_group(&mut self, group: &[(Vec<u8>, usize)]) -> Result<()> {
+        let t0 = self.times.map(|_| std::time::Instant::now());
+        for (e, bases) in group {
+            self.push(e, *bases)?;
+        }
+        if let (Some(t), Some(t0)) = (&mut self.times, t0) {
+            t[1] += t0.elapsed();
+        }
+        Ok(())
+    }
+
     /// Encodes the profiles of reads `rs` (`values(r)`, of `bases(r)`
     /// bases) in parallel, a few million bases at a time, and writes them
     /// in order.
     pub(crate) fn push_range<'a>(&mut self, rs: std::ops::Range<usize>, values: impl Fn(usize) -> &'a [u16] + Sync, bases: impl Fn(usize) -> usize) -> Result<()> {
-        let mut i = rs.start;
-        while i < rs.end {
-            let mut j = i;
-            let mut n = 0usize;
-            while j < rs.end && (j == i || n < 1 << 22) {
-                n += values(j).len() + 1;
-                j += 1;
-            }
-            let encoded: Vec<Vec<u8>> = (i..j)
-                .into_par_iter()
-                .with_min_len(16)
-                .map(|r| {
-                    let v = values(r);
-                    let mut e = Vec::with_capacity(v.len() / 8 + 4);
-                    encode_profile_par(v, 1 << 20, &mut e);
-                    e
-                })
-                .collect();
-            for (r, e) in (i..j).zip(&encoded) {
-                self.push(e, bases(r))?;
-            }
-            i = j;
+        let mut took = std::time::Duration::ZERO;
+        encode_groups(None, rs, values, bases, &mut took, |g| self.push_group(&g))?;
+        if let Some(t) = &mut self.times {
+            t[0] += took;
         }
         Ok(())
     }
@@ -1153,6 +1181,7 @@ impl PartWriter {
     /// Ends the last part, writes the parts no read reached (empty), then
     /// the stub; returns its path.
     pub(crate) fn finish(mut self) -> Result<PathBuf> {
+        let t0 = std::time::Instant::now();
         self.close()?;
         while self.part + 1 < self.parts {
             self.part += 1;
@@ -1164,8 +1193,62 @@ impl PartWriter {
         s.extend_from_slice(&(self.parts as i32).to_le_bytes());
         let stub = fastk_path(&self.prefix, "prof");
         write_atomic(&stub, &s)?;
+        if let Some(t) = self.times {
+            if !t[0].is_zero() {
+                eprintln!("  {:<10} {:7.3}s", "p:encode", t[0].as_secs_f64());
+            }
+            eprintln!("  {:<10} {:7.3}s", "p:write", (t[1] + t0.elapsed()).as_secs_f64());
+        }
         Ok(stub)
     }
+}
+
+/// Encodes the profiles of reads `rs` (`values(r)`, of `bases(r)` bases)
+/// on the current rayon pool, a few million positions at a time, handing
+/// each group's encodings, with their reads' bases, to `emit` in order;
+/// adds the time encoding to `took`. On `pool`, else the current pool
+/// (`emit` is called on this thread).
+fn encode_groups<'a>(
+    pool: Option<&rayon::ThreadPool>,
+    rs: std::ops::Range<usize>,
+    values: impl Fn(usize) -> &'a [u16] + Sync,
+    bases: impl Fn(usize) -> usize,
+    took: &mut std::time::Duration,
+    mut emit: impl FnMut(Vec<(Vec<u8>, usize)>) -> Result<()>,
+) -> Result<()> {
+    let mut i = rs.start;
+    while i < rs.end {
+        let mut j = i;
+        let mut n = 0usize;
+        while j < rs.end && (j == i || n < 1 << 22) {
+            n += values(j).len() + 1;
+            j += 1;
+        }
+        let t0 = std::time::Instant::now();
+        let encode = || -> Vec<(Vec<u8>, usize)> {
+            (i..j)
+                .into_par_iter()
+                .with_min_len(16)
+                .map(|r| {
+                    let v = values(r);
+                    let mut e = Vec::with_capacity(v.len() / 8 + 4);
+                    encode_profile_par(v, 1 << 20, &mut e);
+                    (e, 0)
+                })
+                .collect()
+        };
+        let mut encoded = match pool {
+            Some(p) => p.install(encode),
+            None => encode(),
+        };
+        *took += t0.elapsed();
+        for (r, x) in (i..j).zip(&mut encoded) {
+            x.1 = bases(r);
+        }
+        emit(encoded)?;
+        i = j;
+    }
+    Ok(())
 }
 
 /// Profiles the sequences of files against `counts` as they are read, in
@@ -1174,6 +1257,10 @@ impl PartWriter {
 /// bases first: `totals`, else a first pass that only reads. A record cut
 /// between batches has its profile put back together before it is encoded.
 /// On `pool`.
+///
+/// The next batch is read while the last is profiled, on a thread of its
+/// own, and the profiles are written on a third thread (`MMKT_OVERLAP=0`:
+/// one step after another), so two batches of input are held.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_profiles_files<K: KmerCounts + ?Sized, P: AsRef<Path>>(
     counts: &K,
@@ -1184,6 +1271,23 @@ pub(crate) fn write_profiles_files<K: KmerCounts + ?Sized, P: AsRef<Path>>(
     totals: Option<crate::seqs::Tally>,
     batch: usize,
     pool: &rayon::ThreadPool,
+) -> Result<PathBuf> {
+    let overlapped = std::env::var_os("MMKT_OVERLAP").is_none_or(|v| v != "0");
+    profile_files(counts, paths, read, prefix, parts, totals, batch, pool, overlapped)
+}
+
+/// [`write_profiles_files`], its steps overlapped or not.
+#[allow(clippy::too_many_arguments)]
+fn profile_files<K: KmerCounts + ?Sized, P: AsRef<Path>>(
+    counts: &K,
+    paths: &[P],
+    read: &crate::ReadOptions,
+    prefix: &Path,
+    parts: usize,
+    totals: Option<crate::seqs::Tally>,
+    batch: usize,
+    pool: &rayon::ThreadPool,
+    overlapped: bool,
 ) -> Result<PathBuf> {
     use crate::seqs::{Batcher, Tally};
     let k = counts.k();
@@ -1203,60 +1307,164 @@ pub(crate) fn write_profiles_files<K: KmerCounts + ?Sized, P: AsRef<Path>>(
             t
         }
     };
-    let mut w = PartWriter::new(prefix, k, parts, totals.records, totals.bases)?;
-    // a record cut at a batch's end: its profile and bases so far, and the
-    // bases the next batch repeats
-    let mut carry: Option<(Vec<u16>, usize, usize)> = None;
+    let w = PartWriter::new(prefix, k, parts, totals.records, totals.bases)?;
+    let ph = Phases::new();
+    let spare = Spare::default();
     // a batch's queries in one round (a batch may pass its size by a little)
     let how = TableReading { batch: batch + batch / 8, ..TableReading::from_env() };
-    let mut spare = Spare::default();
-    let mut take = |s: &Sequences, cut: bool| -> Result<()> {
-        let prof = pool.install(|| profile_arena_with(counts, s, how, &mut spare));
+    let mut bp = BatchProfiler { counts, k, how, pool, carry: None, spare, ph, took: Default::default() };
+    if !overlapped {
+        // one step after another, on this thread
+        let mut w = w;
+        let mut emit = |g: Vec<(Vec<u8>, usize)>| w.push_group(&g);
+        let mut err = None;
+        let mut sink = |s: Sequences, cut: bool| -> anyhow::Result<Sequences> {
+            if let Err(e) = bp.take(&s, cut, &mut emit) {
+                err = Some(e);
+                anyhow::bail!("profiles not written");
+            }
+            Ok(s)
+        };
+        let mut b = Batcher { target: batch, then: batch, overlap, sink: &mut sink, handed: 0 };
+        let read_res = Sequences::read_files_batched(paths, read, &mut b);
+        if let Some(e) = err {
+            return Err(e);
+        }
+        bp.take(&read_res?, false, &mut emit)?;
+        bp.report();
+        return w.finish();
+    }
+    // Three threads: this one reads batches, a second profiles and encodes
+    // each (on `pool`) and gives its memory back to be read into, a third
+    // writes. The ends are told: a channel that closes without them means
+    // a failure elsewhere, and the profiles are left unfinished (no stub).
+    enum Batch {
+        Next(Sequences, bool),
+        End,
+    }
+    let stopped = || Error::Invalid("profiles not written".into());
+    std::thread::scope(|sc| {
+        let (gtx, grx) = std::sync::mpsc::sync_channel::<Option<Vec<(Vec<u8>, usize)>>>(4);
+        let writer = sc.spawn(move || -> Result<Option<PathBuf>> {
+            let mut w = w;
+            loop {
+                match grx.recv() {
+                    Ok(Some(g)) => w.push_group(&g)?,
+                    Ok(None) => return w.finish().map(Some),
+                    Err(_) => return Ok(None),
+                }
+            }
+        });
+        let (btx, brx) = std::sync::mpsc::sync_channel::<Batch>(0);
+        let (ftx, frx) = std::sync::mpsc::sync_channel::<Sequences>(1);
+        // the memory the reader fills while the first batch is profiled
+        let _ = ftx.send(Sequences::new());
+        let profiler = sc.spawn(move || -> Result<()> {
+            let mut emit = |g: Vec<(Vec<u8>, usize)>| gtx.send(Some(g)).map_err(|_| stopped());
+            while let Ok(b) = brx.recv() {
+                match b {
+                    Batch::Next(s, cut) => {
+                        bp.take(&s, cut, &mut emit)?;
+                        // (the reader may have stopped taking memory back)
+                        let _ = ftx.try_send(s);
+                    }
+                    Batch::End => {
+                        bp.report();
+                        return gtx.send(None).map_err(|_| stopped());
+                    }
+                }
+            }
+            Ok(())
+        });
+        let to = &btx;
+        let mut sink = move |s: Sequences, cut: bool| -> anyhow::Result<Sequences> {
+            to.send(Batch::Next(s, cut)).map_err(|_| anyhow::anyhow!("profiles not written"))?;
+            frx.recv().map_err(|_| anyhow::anyhow!("profiles not written"))
+        };
+        let read_res = Sequences::read_files_batched(paths, read, &mut Batcher { target: batch, then: batch, overlap, sink: &mut sink, handed: 0 });
+        // (no memory is taken back now)
+        drop(sink);
+        let read_res = read_res.map(|last| {
+            let _ = btx.send(Batch::Next(last, false)).and_then(|_| btx.send(Batch::End));
+        });
+        drop(btx);
+        let prof = profiler.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+        let written = writer.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+        // the first failure's own error: the writer's, the profiler's, then
+        // the reader's (the others only see their channels close)
+        let stub = written?;
+        prof?;
+        read_res?;
+        stub.ok_or_else(stopped)
+    })
+}
+
+/// The profiling of [`write_profiles_files`]' batches, one after another.
+struct BatchProfiler<'a, K: ?Sized> {
+    counts: &'a K,
+    k: usize,
+    how: TableReading,
+    pool: &'a rayon::ThreadPool,
+    /// a record cut at a batch's end: its profile and bases so far, and
+    /// the bases the next batch repeats
+    carry: Option<(Vec<u16>, usize, usize)>,
+    spare: Spare,
+    /// with `MMKT_TIMING`: the time each batch is waited for, and the time
+    /// encoding
+    ph: Phases,
+    took: std::time::Duration,
+}
+
+impl<K: KmerCounts + ?Sized> BatchProfiler<'_, K> {
+    /// Profiles a batch (`cut`: its last record goes on in the next) and
+    /// hands its records' encoded profiles to `emit`, in order, each with
+    /// its record's bases: a cut record's once it is whole.
+    fn take(&mut self, s: &Sequences, cut: bool, emit: &mut dyn FnMut(Vec<(Vec<u8>, usize)>) -> Result<()>) -> Result<()> {
+        self.ph.mark("p:read");
+        let (k, overlap, pool) = (self.k, self.k - 1, self.pool);
+        let prof = pool.install(|| profile_arena_with(self.counts, s, self.how, &mut self.spare));
         let n = s.len();
         let values = |r: usize| -> &[u16] {
             let len = s.get(r).len();
             if len < k { &[] } else { &prof[s.start(r)..s.start(r) + len - k + 1] }
         };
         let mut i = 0;
+        let mut res = Ok(());
         if n > 0
-            && let Some((mut v, mut bases, keep)) = carry.take()
+            && let Some((mut v, mut bases, keep)) = self.carry.take()
         {
             v.extend_from_slice(values(0));
             bases += s.get(0).len() - keep;
             if cut && n == 1 {
-                carry = Some((v, bases, s.get(0).len().min(overlap)));
-                spare.keep_prof(prof);
+                self.carry = Some((v, bases, s.get(0).len().min(overlap)));
+                self.spare.keep_prof(prof);
+                self.ph.skip();
                 return Ok(());
             }
             let mut e = Vec::with_capacity(v.len() / 8 + 4);
             pool.install(|| encode_profile_par(&v, 1 << 20, &mut e));
-            w.push(&e, bases)?;
+            res = emit(vec![(e, bases)]);
             i = 1;
         }
         let end = if cut { n.saturating_sub(1) } else { n };
-        pool.install(|| w.push_range(i..end.max(i), values, |r| s.get(r).len()))?;
+        if res.is_ok() {
+            res = encode_groups(Some(pool), i..end.max(i), values, |r| s.get(r).len(), &mut self.took, &mut *emit);
+        }
         if cut && n > i {
             let last = s.get(n - 1).len();
-            carry = Some((values(n - 1).to_vec(), last, last.min(overlap)));
+            self.carry = Some((values(n - 1).to_vec(), last, last.min(overlap)));
         }
-        spare.keep_prof(prof);
-        Ok(())
-    };
-    let mut err = None;
-    let mut sink = |s: Sequences, cut: bool| -> anyhow::Result<Sequences> {
-        if let Err(e) = take(&s, cut) {
-            err = Some(e);
-            anyhow::bail!("profiles not written");
-        }
-        Ok(s)
-    };
-    let mut b = Batcher { target: batch, then: batch, overlap, sink: &mut sink, handed: 0 };
-    let read_res = Sequences::read_files_batched(paths, read, &mut b);
-    if let Some(e) = err {
-        return Err(e);
+        self.spare.keep_prof(prof);
+        self.ph.skip();
+        res
     }
-    take(&read_res?, false)?;
-    w.finish()
+
+    /// Prints the time encoding (`MMKT_TIMING`).
+    fn report(&self) {
+        if std::env::var_os("MMKT_TIMING").is_some() {
+            eprintln!("  {:<10} {:7.3}s", "p:encode", self.took.as_secs_f64());
+        }
+    }
 }
 
 /// Bases a batch of sequences being profiled holds for a count's `memory`:
@@ -1589,16 +1797,55 @@ mod tests {
                             t.bases = seqs.total_bases() as u64;
                             t
                         });
-                        write_profiles_files(&counts, &[&path], &read, &streamed, parts, tally, batch, &pool).unwrap();
-                        assert!(files(&streamed) == want, "{tag}, batches of {batch}: files differ");
+                        // overlapped or not, in turn
+                        let overlapped = batch % 2 == 0;
+                        profile_files(&counts, &[&path], &read, &streamed, parts, tally, batch, &pool, overlapped).unwrap();
+                        assert!(files(&streamed) == want, "{tag}, batches of {batch} (overlapped {overlapped}): files differ");
                     }
-                    for batch in [5_000usize, 70_000] {
+                    // against the table, read for each batch
+                    for (batch, overlapped) in [(5_000usize, true), (5_000, false), (70_000, true)] {
                         let streamed = d.join(format!("s{parts}"));
-                        write_profiles_files(&table, &[&path], &read, &streamed, parts, None, batch, &pool).unwrap();
-                        assert!(files(&streamed) == want, "{tag}, batches of {batch} against the table: files differ");
+                        profile_files(&table, &[&path], &read, &streamed, parts, None, batch, &pool, overlapped).unwrap();
+                        assert!(files(&streamed) == want, "{tag}, batches of {batch} against the table (overlapped {overlapped}): files differ");
                     }
                 }
             }
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn failed_input_leaves_no_profiles() {
+        // a FASTQ record malformed after many batches: an error (the
+        // reader's), not a hang, and no stub, whether the reading, profiling
+        // and writing overlap or not
+        let d = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/tmp").join(format!("mmkt-prof-fail-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let mut fq = Vec::new();
+        for i in 0..400 {
+            let s: Vec<u8> = (0..150).map(|j| b"ACGT"[(i * 7 + j * j) % 4]).collect();
+            fq.extend_from_slice(format!("@r{i}\n").as_bytes());
+            fq.extend_from_slice(&s);
+            fq.extend_from_slice(b"\n+\n");
+            fq.extend(std::iter::repeat_n(b'I', 150));
+            fq.push(b'\n');
+        }
+        fq.extend_from_slice(b"@bad\nACGTACGT\n+\nII\n");
+        let path = d.join("r.fq");
+        std::fs::write(&path, &fq).unwrap();
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
+        let read = crate::ReadOptions { threads: 3, ..Default::default() };
+        let seqs: Sequences = (0..50).map(|i| vec![b"ACGT"[i % 4]; 40]).collect();
+        let counts = crate::Counter::new(21).unwrap().threads(3).count(&seqs).unwrap();
+        for (overlapped, parts) in [(true, 1), (true, 3), (false, 3)] {
+            let out = d.join(format!("p{overlapped}{parts}"));
+            let mut tally = crate::seqs::Tally::default();
+            (tally.records, tally.bases) = (401, 60_008);
+            let r = profile_files(&counts, &[&path], &read, &out, parts, Some(tally), 2_000, &pool, overlapped);
+            // the reader's own error, which names the file
+            let e = r.expect_err("an error").to_string();
+            assert!(e.contains("r.fq") && !e.contains("profiles not written"), "overlapped {overlapped}: {e}");
+            assert!(!fastk_path(&out, "prof").exists(), "overlapped {overlapped}: a stub");
         }
         std::fs::remove_dir_all(&d).unwrap();
     }
