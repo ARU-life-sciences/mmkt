@@ -524,11 +524,17 @@ impl FastkTable {
     /// `K` holds at least the bytes an entry stores of a k-mer. The
     /// binary searches take the same steps, so they run in lockstep and
     /// their loads overlap (a search is a chain of dependent loads).
-    #[inline]
+    #[cfg(test)]
     pub(crate) fn search_keys<K: Code, const L: usize>(&self, raw: &[u8], s: [K; L]) -> [u16; L] {
+        self.search_keys_n(raw, (raw.len() - TAIL) / self.ebyte, s)
+    }
+
+    /// [`search_keys`](Self::search_keys) given the number of entries,
+    /// `n` (`raw` holds at least `n` and the [`TAIL`] bytes past them).
+    #[inline]
+    pub(crate) fn search_keys_n<K: Code, const L: usize>(&self, raw: &[u8], n: usize, s: [K; L]) -> [u16; L] {
         let (hb, eb) = (self.hbyte, self.ebyte);
-        debug_assert!(hb <= K::BYTES);
-        let n = (raw.len() - TAIL) / eb;
+        assert!(hb <= K::BYTES && n * eb + TAIL <= raw.len());
         if n == 0 {
             return [0; L];
         }

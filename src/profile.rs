@@ -753,14 +753,15 @@ impl<'a> TableLookup<'a> {
             if e > s {
                 let (a, b) = t.prefix_entries(p0 + r);
                 let raw = &raw[(a - i) as usize * eb..(b - i) as usize * eb + TAIL];
+                let n = (b - a) as usize;
                 let (xs, ix) = (&xs[s..e], &ix[s..e]);
                 // SAFETY: every ix < len
                 unsafe {
                     match self.how.lanes {
-                        8 => search_group::<K, 8>(t, raw, xs, ix, out),
-                        4 => search_group::<K, 4>(t, raw, xs, ix, out),
-                        2 => search_group::<K, 2>(t, raw, xs, ix, out),
-                        _ => search_group::<K, 1>(t, raw, xs, ix, out),
+                        8 => search_group::<K, 8>(t, raw, n, xs, ix, out),
+                        4 => search_group::<K, 4>(t, raw, n, xs, ix, out),
+                        2 => search_group::<K, 2>(t, raw, n, xs, ix, out),
+                        _ => search_group::<K, 1>(t, raw, n, xs, ix, out),
                     }
                 }
             }
@@ -770,23 +771,28 @@ impl<'a> TableLookup<'a> {
     }
 }
 
-/// Answers the queries with search keys `xs` of one index prefix (its raw
-/// entries), `L` at a time, writing the answer of each to `out[ix[d]]`.
+/// Answers the queries with search keys `xs` of one index prefix (its `n`
+/// raw entries), `L` at a time, writing the answer of each to
+/// `out[ix[d]]`. The last few go in lockstep too, the lanes past them
+/// repeating the last.
 ///
 /// # Safety
 /// `out` must be valid for writes at every `ix[d]`.
 #[inline]
-unsafe fn search_group<K: Code, const L: usize>(t: &FastkTable, raw: &[u8], xs: &[K], ix: &[u32], out: *mut u16) {
+unsafe fn search_group<K: Code, const L: usize>(t: &FastkTable, raw: &[u8], n: usize, xs: &[K], ix: &[u32], out: *mut u16) {
     let (xc, ic) = (xs.chunks_exact(L), ix.chunks_exact(L));
     let (xr, ir) = (xc.remainder(), ic.remainder());
     for (x, i) in xc.zip(ic) {
-        let v = t.search_keys::<K, L>(raw, std::array::from_fn(|l| x[l]));
+        let v = t.search_keys_n::<K, L>(raw, n, std::array::from_fn(|l| x[l]));
         for l in 0..L {
             unsafe { out.add(i[l] as usize).write(v[l]) };
         }
     }
-    for (&x, &i) in xr.iter().zip(ir) {
-        unsafe { out.add(i as usize).write(t.search_keys::<K, 1>(raw, [x])[0]) };
+    if !xr.is_empty() {
+        let v = t.search_keys_n::<K, L>(raw, n, std::array::from_fn(|l| xr[l.min(xr.len() - 1)]));
+        for (l, &i) in ir.iter().enumerate() {
+            unsafe { out.add(i as usize).write(v[l]) };
+        }
     }
 }
 
