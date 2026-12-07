@@ -55,12 +55,21 @@ impl<T: Copy> Buf<T> {
         // NORESERVE: a buffer with room for the worst case (as a merge's
         // output) is mostly never touched, so no swap is set aside for it,
         // and the kernel's overcommit guess does not refuse it
-        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | if populate { libc::MAP_POPULATE } else { 0 };
+        // MAP_POPULATE is Linux's; elsewhere the pages fault in as written
+        #[cfg(target_os = "linux")]
+        let populate = if populate { libc::MAP_POPULATE } else { 0 };
+        #[cfg(not(target_os = "linux"))]
+        let populate = {
+            let _ = populate;
+            0
+        };
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | populate;
         // SAFETY: a fresh private anonymous mapping; checked for failure.
         let p = unsafe { libc::mmap(std::ptr::null_mut(), bytes, libc::PROT_READ | libc::PROT_WRITE, flags, -1, 0) };
         if p == libc::MAP_FAILED {
             std::alloc::handle_alloc_error(std::alloc::Layout::array::<T>(n).expect("buffer size"));
         }
+        #[cfg(target_os = "linux")]
         if bytes >= 4 << 20 && std::env::var_os("MMKT_HUGEPAGES").is_some() {
             // SAFETY: advice only, on memory this buffer owns.
             unsafe { libc::madvise(p, bytes, libc::MADV_HUGEPAGE) };

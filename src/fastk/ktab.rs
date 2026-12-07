@@ -467,8 +467,9 @@ impl FastkTable {
         vec.clear();
         vec.resize(pages, 0);
         // SAFETY: the pages are within the mapping (rounded down to its
-        // page-aligned start at most); mincore only reports on them.
-        if unsafe { libc::mincore(first as *mut libc::c_void, end - first, vec.as_mut_ptr()) } != 0 {
+        // page-aligned start at most); mincore only reports on them. (Its
+        // vector is of u8 on Linux, i8 on macOS.)
+        if unsafe { libc::mincore(first as *mut libc::c_void, end - first, vec.as_mut_ptr().cast()) } != 0 {
             return false;
         }
         runs.iter().all(|&(a, b)| {
