@@ -1298,6 +1298,9 @@ fn profile_files<K: KmerCounts + ?Sized, P: AsRef<Path>>(
     use crate::seqs::{Batcher, Tally};
     let k = counts.k();
     let overlap = k - 1;
+    // a batch is given 24 bytes a base (profile_batch); overlapped, the
+    // next batch's bases are held too, so batches are a 25th smaller
+    let batch = if overlapped { (batch - batch / 25).max(1) } else { batch };
     let totals = match totals {
         Some(t) => t,
         None if parts <= 1 => Tally::default(),
