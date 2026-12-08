@@ -614,6 +614,39 @@ See bottom of this file and `~/hub/projects/mmkt.md`.
     on this node, with 1.6x its CPU. Earlier gap (node-13-25, ae311cf):
     k64 1069 against 838, k48 773 against 743.
 
+- 2026-12-08: -p within --mem 4 at k48/k64: a bucket's table entries
+  read and searched in windows of whole index prefixes.
+  - Where the memory went: on the subset (k64 -p --mem 4, MMKT_RSS) the
+    reader working ahead (MMKT_OVERLAP=1 against 0) adds 0.25 GiB of
+    heap-mm in p:pass1/p:scatter, but the peak there (4.08 GiB) is the
+    count's, at a scatter before a spill. On the full set heap-mm grew
+    by 0.7-1.0 GiB in each p:lookup: the first, A-rich buckets (~14x the
+    mean, ~90 MB at k64) were read whole into a fresh buffer per thread
+    each round.
+  - TableLookup reads and answers a bucket a window of whole index
+    prefixes at a time (LOOKUP_WINDOW, 256 KB; MMKT_LOOKUP_WINDOW), the
+    planned runs clipped to each window. A big table has 3 index bytes:
+    ~95 entries a prefix at k48, 512 prefixes (~0.5 MB) a bucket.
+  - `mmkt profile` of the subset against the full set's tables, batches
+    as for --mem 12 and (ulimit -m) --mem 4, EPYC 7713 (512 KB L2), lookup
+    s and search thread-s: k48 8 MB 30/30, 131/133 -> 256 KB 27/26,
+    117/111 (64 KB 26/28); at --mem 4 48/45 -> 39/41, search 197/184 ->
+    139/148. k64 44/41 -> 34/35 (64 KB 34/33); at --mem 4 62/66 -> 50/48,
+    wall 84/89 -> 71/69. Against 08204e6 (whole buckets), ABBA: k31 the
+    same at --mem 12, lookup 23.3/23.7 -> 19.3/20.3 at --mem 4; k40 19.9/
+    25.6 -> 16.6/20.5, at --mem 4 36.7/35.0 -> 26.8/26.2; peaks 0.3-0.45
+    GB lower. Profiles the same in every run; 171 tests.
+  - Full set, 8 MB windows, node-14-15 (before: 9b61e9c, node-14-23):
+    k48 --mem 4 1403 s 3.908 GiB (2371 s 4.017), --mem 12 1112 s (1521);
+    k64 --mem 4 1610 s 3.872 GiB (2486 s 4.498). p:lookup k48 441 s
+    (1031) and 305 (537), k64 --mem 4 584. Entries = FastK's, .hist and
+    profiles as before. The peak is now set by the count (trim), not the
+    profiling. Faster too: no more ~90 MB buffers faulted in each round
+    (read 445 -> 189 thread-s at k48 --mem 12).
+  - The merge at --mem 1, subset ABBA, 9b61e9c against 08204e6: k48 wall
+    140/152 -> 135/128 s, CPU 478/469 -> 390/377, merge 48/52 -> 34/36;
+    k31 the same wall, CPU 285/288 -> 257/255.
+
 ## Deliberate differences from FastK
 
 From the review in notes/fastk_review.md (FK-nn / M-n there); results are

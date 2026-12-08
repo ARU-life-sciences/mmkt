@@ -285,6 +285,9 @@ struct TableReading {
     /// batch size is chosen for the memory budget), so that a batch takes
     /// one round
     batch: usize,
+    /// bytes of a bucket's entries read at a time ([`LOOKUP_WINDOW`];
+    /// `MMKT_LOOKUP_WINDOW`)
+    window: usize,
 }
 
 impl TableReading {
@@ -298,6 +301,7 @@ impl TableReading {
             noted: std::env::var_os("MMKT_NOTED").is_none_or(|v| v != "0"),
             streams: 1 << env_bits("MMKT_SBITS").unwrap_or(15),
             batch: 0,
+            window: env("MMKT_LOOKUP_WINDOW", LOOKUP_WINDOW as f64) as usize,
         }
     }
 }
@@ -651,10 +655,10 @@ impl<'a> TableLookup<'a> {
             return;
         }
         let eb = t.entry_bytes();
-        if lb.raw.len() < n * eb + TAIL {
-            lb.raw.resize(n * eb + TAIL, 0);
-        }
         let Some(g) = self.g else {
+            if lb.raw.len() < n * eb + TAIL {
+                lb.raw.resize(n * eb + TAIL, 0);
+            }
             self.rd.read(i, j, &mut lb.raw[..n * eb]);
             seg.clear();
             t.decode_raw(i, &lb.raw[..n * eb + TAIL], &mut seg.kmers, &mut seg.counts);
@@ -673,61 +677,39 @@ impl<'a> TableLookup<'a> {
         // SAFETY: as for this function
         let whole = unsafe { self.plan(g, q, len, lo, shift, (i, j), lb) };
         tick(0);
-        let raw = &mut lb.raw;
-        let mut read = n as u64;
-        if whole {
-            self.rd.read(i, j, &mut raw[..n * eb]);
-        } else {
-            read = 0;
-            for &(a, b) in &lb.runs {
-                self.rd.read(a, b, &mut raw[(a - i) as usize * eb..(b - i) as usize * eb]);
-                read += b - a;
-            }
-        }
-        if let Some(t) = &self.times {
-            t[4].fetch_add(read, Relaxed);
-        }
-        tick(1);
         // group the queries by prefix, as their search keys: u64s where the
         // k-mer bytes of an entry fit one (k <= 44 in a big table), else
-        // codes (u128s at k > 32 take twice the memory and time)
+        // codes (u128s at k > 32 take twice the memory and time); then read
+        // the entries and search them
+        let LookupBuf { raw, cnt, xs, keys, ix, runs, .. } = lb;
         // SAFETY: as for this function
-        unsafe {
+        let read = unsafe {
             if t.keys_fit_u64() {
-                self.group_search::<u64, W>(q, len, g, (i, p0, np, pm), &mut lb.cnt, &mut lb.keys, &mut lb.ix, &lb.raw, out, &mut tick);
+                self.group::<u64, W>(q, len, g, (np, pm), cnt, keys, ix);
+                tick(2);
+                self.read_search::<u64>((i, j), p0, np, whole, (&cnt[..], &keys[..], &ix[..]), runs, raw, out, &mut tick)
             } else {
-                self.group_search::<C, W>(q, len, g, (i, p0, np, pm), &mut lb.cnt, &mut lb.xs, &mut lb.ix, &lb.raw, out, &mut tick);
+                self.group::<C, W>(q, len, g, (np, pm), cnt, xs, ix);
+                tick(2);
+                self.read_search::<C>((i, j), p0, np, whole, (&cnt[..], &xs[..], &ix[..]), runs, raw, out, &mut tick)
             }
+        };
+        if let Some(t) = &self.times {
+            t[4].fetch_add(read, Relaxed);
         }
     }
 
     /// Groups a bucket's `len` queries at `q` by index prefix (`cnt[r +
-    /// 1]` holds the queries of prefix `p0 + r`, of `np`), each as its
-    /// search key of type `K` with its place, then answers them group by
-    /// group from the bucket's raw entries (`raw`, from entry `i`),
-    /// writing answer `d` to `out[d]`. Calls `tick(2)` once grouped and
-    /// `tick(3)` once answered.
+    /// 1]` holds the queries of prefix `r` of the bucket's `np`), each as
+    /// its search key of type `K` with its place; then `cnt[r]` is the end
+    /// of group `r`.
     ///
     /// # Safety
-    /// `q` must be valid for reads of `len` words, and `out` for writes of
-    /// `len` u16s; the answers may overwrite the queries.
+    /// `q` must be valid for reads of `len` words.
     #[allow(clippy::too_many_arguments)]
     #[inline]
-    unsafe fn group_search<K: Code, W: Word>(
-        &self,
-        q: *const W,
-        len: usize,
-        g: u32,
-        (i, p0, np, pm): (u64, usize, usize, u64),
-        cnt: &mut [u32],
-        xs: &mut Vec<K>,
-        ix: &mut Vec<u32>,
-        raw: &[u8],
-        out: *mut u16,
-        tick: &mut impl FnMut(usize),
-    ) {
+    unsafe fn group<K: Code, W: Word>(&self, q: *const W, len: usize, g: u32, (np, pm): (usize, u64), cnt: &mut [u32], xs: &mut Vec<K>, ix: &mut Vec<u32>) {
         let t = self.rd.table();
-        let eb = t.entry_bytes();
         // cnt[r]: first place of group r
         for r in 0..np {
             cnt[r + 1] += cnt[r];
@@ -746,15 +728,113 @@ impl<'a> TableLookup<'a> {
             xs[d] = t.key(K::of_word(w) & km);
             ix[d] = qi as u32;
         }
-        tick(2);
-        // cnt[r] is now the end of group r; every query is copied, so the
+    }
+
+    /// Reads the entries `i..j` of a bucket of `np` index prefixes from
+    /// `p0` (whole, or the `runs` planned, into `raw`) and answers its
+    /// grouped queries ([`group`](Self::group)), writing answer `d` to
+    /// `out[d]`; returns the entries read. A bucket of more than its
+    /// window's bytes ([`LOOKUP_WINDOW`]) is read and answered a window of
+    /// whole prefixes at a time. Calls `tick(1)` once read and `tick(3)` once
+    /// answered.
+    ///
+    /// # Safety
+    /// `out` must be valid for writes at every place in `ix`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    unsafe fn read_search<K: Code>(
+        &self,
+        (i, j): (u64, u64),
+        p0: usize,
+        np: usize,
+        whole: bool,
+        (cnt, xs, ix): (&[u32], &[K], &[u32]),
+        runs: &[(u64, u64)],
+        raw: &mut Vec<u8>,
+        out: *mut u16,
+        tick: &mut impl FnMut(usize),
+    ) -> u64 {
+        let t = self.rd.table();
+        let eb = t.entry_bytes();
+        let n = (j - i) as usize;
+        let mut read = 0u64;
+        let window = self.how.window;
+        if n * eb <= window {
+            if raw.len() < n * eb + TAIL {
+                raw.resize(n * eb + TAIL, 0);
+            }
+            if whole {
+                self.rd.read(i, j, &mut raw[..n * eb]);
+                read = n as u64;
+            } else {
+                for &(a, b) in runs {
+                    self.rd.read(a, b, &mut raw[(a - i) as usize * eb..(b - i) as usize * eb]);
+                    read += b - a;
+                }
+            }
+            tick(1);
+            // SAFETY: as for this function
+            unsafe { self.search_groups((0, np), i, p0, (cnt, xs, ix), raw, out) };
+            tick(3);
+            return read;
+        }
+        // the runs planned are of whole prefixes, so a window's entries to
+        // read are the parts of the runs within it
+        let (mut r0, mut ri) = (0, 0);
+        while r0 < np {
+            let a = t.prefix_entries(p0 + r0).0;
+            let mut r1 = r0 + 1;
+            while r1 < np && (t.prefix_entries(p0 + r1).1 - a) as usize * eb <= window {
+                r1 += 1;
+            }
+            if cnt[r1 - 1] > if r0 == 0 { 0 } else { cnt[r0 - 1] } {
+                let e = t.prefix_entries(p0 + r1 - 1).1;
+                let m = (e - a) as usize;
+                if raw.len() < m * eb + TAIL {
+                    raw.resize(m * eb + TAIL, 0);
+                }
+                if whole {
+                    self.rd.read(a, e, &mut raw[..m * eb]);
+                    read += m as u64;
+                } else {
+                    while ri < runs.len() && runs[ri].1 <= a {
+                        ri += 1;
+                    }
+                    for &(ra, rb) in runs[ri..].iter().take_while(|r| r.0 < e) {
+                        let (ra, rb) = (ra.max(a), rb.min(e));
+                        self.rd.read(ra, rb, &mut raw[(ra - a) as usize * eb..(rb - a) as usize * eb]);
+                        read += rb - ra;
+                    }
+                }
+                tick(1);
+                // SAFETY: as for this function
+                unsafe { self.search_groups((r0, r1), a, p0, (cnt, xs, ix), raw, out) };
+                tick(3);
+            }
+            r0 = r1;
+        }
+        read
+    }
+
+    /// Answers the grouped queries of prefixes `r0..r1` of a bucket
+    /// ([`group`](Self::group)) from `raw`, the entries from entry `base`
+    /// (followed by [`TAIL`] readable bytes), writing answer `d` to
+    /// `out[d]`.
+    ///
+    /// # Safety
+    /// `out` must be valid for writes at every place in `ix`.
+    #[inline]
+    unsafe fn search_groups<K: Code>(&self, (r0, r1): (usize, usize), base: u64, p0: usize, (cnt, xs, ix): (&[u32], &[K], &[u32]), raw: &[u8], out: *mut u16) {
+        let t = self.rd.table();
+        let eb = t.entry_bytes();
+        // cnt[r] is the end of group r; every query is copied, so the
         // answers may overwrite them in any order
-        let mut s = 0usize;
-        for (r, &e) in cnt[..np].iter().enumerate() {
-            let e = e as usize;
+        let mut s = if r0 == 0 { 0 } else { cnt[r0 - 1] as usize };
+        for r in r0..r1 {
+            let e = cnt[r] as usize;
             if e > s {
                 let (a, b) = t.prefix_entries(p0 + r);
-                let raw = &raw[(a - i) as usize * eb..(b - i) as usize * eb + TAIL];
+                let raw = &raw[(a - base) as usize * eb..(b - base) as usize * eb + TAIL];
                 let n = (b - a) as usize;
                 let (xs, ix) = (&xs[s..e], &ix[s..e]);
                 // SAFETY: every ix < len
@@ -769,9 +849,19 @@ impl<'a> TableLookup<'a> {
             }
             s = e;
         }
-        tick(3);
     }
 }
+
+/// Bytes of table entries a lookup reads at a time for one bucket: a
+/// bigger bucket is read and answered in windows of whole index prefixes,
+/// each searched while the bytes just read are in the core's cache. Read
+/// whole, the first, A-rich buckets (~14x the mean) took ~90 MB each at
+/// k64 on 26.8 Gb of HiFi, one a thread: 0.7-1.0 GB beside the batch at
+/// --mem 4, which then peaked at 4.35-4.5 GiB. Profiling 200k HiFi reads
+/// against that set's k48 and k64 tables (EPYC 7713, 512 KB L2 a core;
+/// 2026-12), windows of 256 KB took 10-30% less lookup time than 8 MB,
+/// the most with the smaller batches of --mem 4; 64 KB about as 256.
+const LOOKUP_WINDOW: usize = 256 << 10;
 
 /// Answers the queries with search keys `xs` of one index prefix (its `n`
 /// raw entries), `L` at a time, writing the answer of each to
@@ -1979,9 +2069,10 @@ mod tests {
 
     /// Every way of reading a table gives the profiles the in-memory counts
     /// give: through the map, dense and probed buckets, the probed ones
-    /// read whole or by prefix, with index prefixes of 1 and 2 bytes, buckets
-    /// of whole prefixes or within one (12 threads: finer buckets), and
-    /// tables split into parts and with a count cutoff.
+    /// read whole or by prefix, or a window of prefixes at a time, with
+    /// index prefixes of 1 and 2 bytes, buckets of whole prefixes or within
+    /// one (12 threads: finer buckets), and tables split into parts and
+    /// with a count cutoff.
     #[test]
     fn table_reading_agrees() {
         use crate::{Counter, Table, TableOptions};
@@ -1994,7 +2085,7 @@ mod tests {
         let mut dna = |n: usize| -> Vec<u8> { (0..n).map(|_| *b"ACGT".get((rnd() % 301 / 75) as usize).unwrap_or(&b'N')).collect() };
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/tmp").join(format!("mmkt-test-{}-table-reading", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let d = TableReading { mmap: false, part: 0.25, runs: 8, lanes: 4, noted: true, streams: 1 << 15, batch: 0 };
+        let d = TableReading { mmap: false, part: 0.25, runs: 8, lanes: 4, noted: true, streams: 1 << 15, batch: 0, window: LOOKUP_WINDOW };
         let modes = [
             TableReading { mmap: true, noted: false, ..d },
             TableReading { part: 0.0, runs: usize::MAX, ..d },
@@ -2006,6 +2097,9 @@ mod tests {
             TableReading { streams: 3, ..d },
             TableReading { mmap: true, streams: 5, ..d },
             TableReading { noted: false, ..d },
+            // buckets read a prefix at a time, and a few at a time
+            TableReading { window: 1, ..d },
+            TableReading { window: 200, lanes: 2, ..d },
         ];
         // (k, bases of data, threads, min count, parts): k on both sides of
         // each change of code and word type (32/33, 38/39), and tables of
