@@ -379,11 +379,13 @@ fn profile_engine<K: KmerCounts + ?Sized, C: Code, W: Word, const N: usize>(coun
                 let q = unsafe { qp.0.add(starts[j]) };
                 match &table {
                     Some(tl) => unsafe { tl.answer(q, len, lo, shift, lb, buf, ans) },
-                    None if let Some(c) = counts.in_memory() => unsafe { c.answer_in_place(q, len, lo) },
-                    None => {
-                        let (sk, sc) = C::segment(counts, lo, lo | smask, buf);
-                        unsafe { ans.answer_in_place(q, len, lo, shift, sk, sc) };
-                    }
+                    None => match counts.in_memory() {
+                        Some(c) => unsafe { c.answer_in_place(q, len, lo) },
+                        None => {
+                            let (sk, sc) = C::segment(counts, lo, lo | smask, buf);
+                            unsafe { ans.answer_in_place(q, len, lo, shift, sk, sc) };
+                        }
+                    },
                 }
             }
         });
