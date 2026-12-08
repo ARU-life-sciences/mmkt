@@ -1505,6 +1505,7 @@ impl<W: Storable> Hash<W> {
         }
     }
 
+    #[cfg(test)]
     fn add(&mut self, x: W, c: u32) {
         match self {
             Hash::Wide(h) => h.add(x, c),
@@ -1516,6 +1517,16 @@ impl<W: Storable> Hash<W> {
         match self {
             Hash::Wide(h) => h.add_all(xs),
             Hash::Packed(h) => h.add_all(xs),
+        }
+    }
+
+    /// Adds `cs[i]` to the count of each k-mer `xs[i]` (prefetching, as
+    /// [`Hash::add_all`]).
+    fn add_counted(&mut self, xs: &[W], cs: &[u32]) {
+        assert_eq!(xs.len(), cs.len());
+        match self {
+            Hash::Wide(h) => h.add_with(xs, |i| cs[i]),
+            Hash::Packed(h) => h.add_with(xs, |i| cs[i]),
         }
     }
 
@@ -1801,9 +1812,9 @@ impl<W: Storable> Acc<W> {
     /// (or more if they need more).
     fn switch_to_hash(&mut self, slots: usize, bits: u32) {
         let mut h = Hash::with_slots(slots.max(table_slots(self.ks.len())), bits);
-        for (&x, &c) in self.ks.iter().zip(&self.cs) {
-            h.add(x, c);
-        }
+        // in order of k-mer, so in no order of slot: prefetched (the switch,
+        // 3 Gb of HiFi at k48/k64 --mem 12: 19-20 s without, 14-15 with)
+        h.add_counted(&self.ks, &self.cs);
         self.ks = Vec::new();
         self.cs = Vec::new();
         self.hash = Some(h);
@@ -1959,6 +1970,13 @@ impl<W: Storable> HashAcc<W> {
     /// k-mers ahead so that the cache misses overlap (a fifth faster than
     /// prefetching groups of 16 in turn).
     fn add_all(&mut self, xs: &[W]) {
+        self.add_with(xs, |_| 1);
+    }
+
+    /// Adds `c(i)` to the count of each k-mer `xs[i]`, prefetching as
+    /// [`HashAcc::add_all`] does.
+    #[inline]
+    fn add_with(&mut self, xs: &[W], c: impl Fn(usize) -> u32) {
         const D: usize = 24;
         for &x in xs.iter().take(D) {
             prefetch(self.slots.as_ptr().wrapping_add(self.home(x)));
@@ -1967,7 +1985,7 @@ impl<W: Storable> HashAcc<W> {
             if let Some(&y) = xs.get(i + D) {
                 prefetch(self.slots.as_ptr().wrapping_add(self.home(y)));
             }
-            self.add(x, 1);
+            self.add(x, c(i));
         }
     }
 
@@ -2125,6 +2143,13 @@ impl<S: SlotWord> PackedAcc<S> {
     /// Counts every k-mer of `xs` once more, prefetching as
     /// [`HashAcc::add_all`] does.
     fn add_all<W: Storable<Slot = S>>(&mut self, xs: &[W]) {
+        self.add_with(xs, |_| 1);
+    }
+
+    /// Adds `c(i)` to the count of each k-mer `xs[i]`, prefetching as
+    /// [`HashAcc::add_all`] does.
+    #[inline]
+    fn add_with<W: Storable<Slot = S>>(&mut self, xs: &[W], c: impl Fn(usize) -> u32) {
         const D: usize = 24;
         for &x in xs.iter().take(D) {
             prefetch(self.slots.as_ptr().wrapping_add(self.home(x.to_slot())));
@@ -2133,7 +2158,7 @@ impl<S: SlotWord> PackedAcc<S> {
             if let Some(&y) = xs.get(i + D) {
                 prefetch(self.slots.as_ptr().wrapping_add(self.home(y.to_slot())));
             }
-            self.add(x.to_slot(), 1);
+            self.add(x.to_slot(), c(i) as u64);
         }
     }
 
