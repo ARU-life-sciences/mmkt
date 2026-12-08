@@ -1298,9 +1298,6 @@ fn profile_files<K: KmerCounts + ?Sized, P: AsRef<Path>>(
     use crate::seqs::{Batcher, Tally};
     let k = counts.k();
     let overlap = k - 1;
-    // a batch is given 24 bytes a base (profile_batch); overlapped, the
-    // next batch's bases are held too, so batches are a 25th smaller
-    let batch = if overlapped { (batch - batch / 25).max(1) } else { batch };
     let totals = match totals {
         Some(t) => t,
         None if parts <= 1 => Tally::default(),
@@ -1476,12 +1473,23 @@ impl<K: KmerCounts + ?Sized> BatchProfiler<'_, K> {
     }
 }
 
-/// Bases a batch of sequences being profiled holds for a count's `memory`:
-/// with the profile (2 bytes a base) and the queries (8, or 16 for k >= 40),
-/// about half of it (three quarters for k >= 40).
-pub(crate) fn profile_batch(memory: usize) -> usize {
+/// Bases a batch of sequences being profiled holds for a count's `memory`
+/// at `k`: with the profile (2 bytes a base) and the queries (4, 8, or 16
+/// for k >= 40), about half of it (three quarters for k >= 40). With 16
+/// byte queries [`PROFILE_RESERVE`] is kept back first.
+pub(crate) fn profile_batch(memory: usize, k: usize) -> usize {
+    let memory = if word_size(k) == WordSize::W128 { memory.saturating_sub(PROFILE_RESERVE) } else { memory };
     (memory / 24).clamp(16 << 20, 1 << 30)
 }
+
+/// Memory the profiling of batches takes besides them, kept back from
+/// the budget at k >= 40, where the batches take three quarters: at k40
+/// --mem 4 (2026-12, 200k HiFi reads, 7 threads) 0.8-0.9 GiB went on the
+/// lookups' buffers, the allocator's free pages they came to touch over
+/// the batches, and the mapped program and input; the profiling peaked at
+/// 4.33 GiB, 4.59 with the next batch read meanwhile. A batch (24 bytes
+/// a base of budget) took about 22.
+const PROFILE_RESERVE: usize = 768 << 20;
 
 /// Profiles on disk (FastK layout, written by mmkt or FastK): read `i`'s
 /// profile is decoded on request. Reads are numbered from 0 here and from 1
@@ -1736,6 +1744,24 @@ fn end_run(w: &mut impl Write, style: ProfStyle, end: usize, c: u16) -> std::io:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_batches_keep_room_for_wide_queries() {
+        // 24 bytes a base of the budget; with 16-byte queries (k >= 40)
+        // after PROFILE_RESERVE; at least 16M and at most 1G bases
+        let g = 1usize << 30;
+        for k in [21, 31, 39] {
+            assert_eq!(profile_batch(12 * g, k), 12 * g / 24, "k{k}");
+            assert_eq!(profile_batch(4 * g, k), 4 * g / 24, "k{k}");
+        }
+        for k in [40, 48, 64] {
+            assert_eq!(profile_batch(12 * g, k), (12 * g - PROFILE_RESERVE) / 24, "k{k}");
+            assert_eq!(profile_batch(4 * g, k), (4 * g - PROFILE_RESERVE) / 24, "k{k}");
+            assert_eq!(profile_batch(g / 2, k), 16 << 20, "k{k}");
+        }
+        assert_eq!(profile_batch(64 * g, 31), 1 << 30);
+        assert_eq!(profile_batch(0, 31), 16 << 20);
+    }
 
     #[test]
     fn batched_profiles_equal_whole() {

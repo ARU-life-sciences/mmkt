@@ -363,7 +363,7 @@ impl Counter {
         let (counts, tally) = self.streamed(paths, &read, &pool, Ending::Counts)?;
         let mut counts = counts.counts();
         pool.install(|| counts.index_finely());
-        let batch = crate::profile::profile_batch(self.memory);
+        let batch = crate::profile::profile_batch(self.memory, self.k);
         crate::profile::write_profiles_files(&counts, paths, &read, prefix.as_ref(), opts.parts, Some(tally), batch, &pool)?;
         Ok(counts)
     }
@@ -433,7 +433,7 @@ impl Counter {
             (None, None) => unreachable!("a table, or a temporary one"),
         };
         let (ended, tally) = self.streamed(paths, &read, &pool, Ending::Disk(Some((tp, topts))))?;
-        let batch = crate::profile::profile_batch(self.memory);
+        let batch = crate::profile::profile_batch(self.memory, self.k);
         match ended {
             // the input fit in one batch: counted, and profiled, in memory
             Ended::Counts(mut counts) => {
