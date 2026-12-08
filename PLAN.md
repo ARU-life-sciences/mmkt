@@ -526,6 +526,54 @@ See bottom of this file and `~/hub/projects/mmkt.md`.
     -p at k40 --mem 4 peaks at 4.5 GiB on the subset, old and new alike
     (the -p agent's finding; profiling, not the count).
 
+- 2026-12-08: profiling overlapped, and -p within --mem at k >= 40
+  (fbe92d6, fc708be, b419b4f, ccc5950).
+  - Three threads (fbe92d6): one reads the next batch while a second
+    profiles the last on the pool and a third writes the profiles; two
+    batches of input held, the profiled one's memory handed back to be
+    read into. MMKT_OVERLAP=0: one step after another. Lookups
+    (fc708be): each prefix's entry count passed to the search, the last
+    searches of a group in one lockstep call (level on the full table).
+  - -p at k >= 40 within --mem (b419b4f, ccc5950). Batches have 24 bytes
+    a base of the budget; with 16-byte queries they took ~22, and the
+    profiling 0.8-0.9 GiB besides: lookup buffers, the mapped program and
+    input, and heap pages freed and touched again batch after batch,
+    which glibc keeps (anon +0.03-0.07 GiB a batch, up to the heap's
+    1.2-1.4 GiB free). In a count at k >= 40 the batch is now taken from
+    the budget less 768 MiB, and the heap's free pages are given back
+    (malloc_trim) after each batch. Subset (200k reads), --mem 4, the
+    profiling's peak: k40 4.01 -> 3.45 GiB, k48 3.50, k64 4.26 -> 3.68;
+    whole runs 4049-4089 MiB (the count's pass1), against main's
+    4450-5037 MiB at k40/k64. Full set k40 --mem 4 (184 batches): 999 s,
+    3954 MiB (profiling 3.80 GiB). b484fd9 (batches a 25th smaller at
+    every k) moved nothing (4651 -> 4653 MiB). `mmkt profile` (no --mem)
+    batches as before: the reserve cost it a pass over the table at k40.
+  - Subset, ABBA (2 runs each), 946836a -> ccc5950, node-13-07, wall s:
+    k31 --mem 12 69.8 -> 68.6, --mem 4 76.3 -> 77.0; k40 --mem 12 87.1
+    -> 83.3, --mem 4 107.6 -> 107.1; k64 --mem 12 142.7 -> 147.7, --mem 4
+    164.1 -> 162.3. Other nodes and steps: -5 to +3%. Within the noise;
+    same .hist, table and profiles throughout. `mmkt profile` of the
+    subset against the full set's table (ABBA, 4 runs each): k31 34.5 ->
+    33.2 s, k40 46.8 -> 45.9 (+0.6 GB: two batches held).
+  - Full set (26.8 Gb), -p --parts 7 --mem 12, T7, one run each, s:
+    k40 node-13-07 666 -> 616 (FastK 505), node-14-08 682 -> 627 (529),
+    node-14-23 658 -> 631-678 (549), node-14-10 881 -> 843 (727); k31
+    node-14-08 414 -> 401 (FastK 573), node-14-10 556 -> 592 (1051).
+    Peaks 11.80-11.98 GiB. Same .hist, table and profiles as main at k40
+    --mem 4 and 12. So -p at k31 is 1.4-1.8x faster than FastK; at k40
+    13-22% slower, its lookups of 16-byte keys being most of the gap.
+  - Tried and dropped, on `mmkt profile` of the first 200k reads (3.1
+    Gb) against the full set's k31 table (886M entries), EPYC 7713, T7
+    (lookups 14.9 s, searches 69 thread-s): an index of slots into the
+    table, one search a slot, 136-141 s wall against 45; slots by block
+    19.6-20.2 s of lookups against 14.9, in place 17.5; prefetching the
+    next search 70.4 against 69.3 thread-s; 8 lanes the same as 4; 16-64
+    searches interleaved 85-88 against 69; the table's entries held in
+    memory 101 against 69 (+3.4 GB); 2^15 buckets: lookups 14.1 against
+    17.2 s, but scatter +3.6 s and replay +2.6 s.
+  - Not verified: macOS (malloc_trim is Linux/glibc only; elsewhere the
+    heap is not given back); -p at k48/k64 --mem 4 on the full set.
+
 ## Deliberate differences from FastK
 
 From the review in notes/fastk_review.md (FK-nn / M-n there); results are
