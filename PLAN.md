@@ -647,6 +647,12 @@ See bottom of this file and `~/hub/projects/mmkt.md`.
     140/152 -> 135/128 s, CPU 478/469 -> 390/377, merge 48/52 -> 34/36;
     k31 the same wall, CPU 285/288 -> 257/255.
 
+- 2026-12-08: the heap given back on macOS too: trim_heap calls
+  libSystem's malloc_zone_pressure_relief(NULL, 0) (every zone, all it
+  can), where Linux calls glibc's malloc_trim. Not run here (no Mac; the
+  C dependencies need Apple's toolchain to cross-check); CI's macOS
+  aarch64 job builds and tests it.
+
 ## Deliberate differences from FastK
 
 From the review in notes/fastk_review.md (FK-nn / M-n there); results are

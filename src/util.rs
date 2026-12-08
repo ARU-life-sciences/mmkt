@@ -208,13 +208,26 @@ pub fn default_threads() -> usize {
 /// their thousands (a bucket's sorted counts, once they become a hash table
 /// or are spilled) would stay part of the process's memory: 2 GB of it when
 /// 31-mers of 27 Gb of reads are counted in 12 GB. Cheap when there is
-/// little to give back.
+/// little to give back. On macOS, the free pages of every malloc zone
+/// (`malloc_zone_pressure_relief`); elsewhere nothing.
 pub(crate) fn trim_heap() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     // SAFETY: malloc_trim only releases free pages of the heap
     unsafe {
         libc::malloc_trim(0);
     }
+    #[cfg(target_os = "macos")]
+    // SAFETY: a null zone is every zone, and a goal of 0 as much as can be
+    // given back; only free pages are released
+    unsafe {
+        malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+    }
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    /// libSystem's (macOS 10.7 on; not in the libc crate).
+    fn malloc_zone_pressure_relief(zone: *mut libc::c_void, goal: libc::size_t) -> libc::size_t;
 }
 
 /// Bytes the heap has handed out and not had back (glibc's `mallinfo2`:
