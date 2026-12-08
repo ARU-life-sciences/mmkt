@@ -1262,7 +1262,8 @@ fn encode_groups<'a>(
 /// split as FastK splits them, which needs the number of reads and their
 /// bases first: `totals`, else a first pass that only reads. A record cut
 /// between batches has its profile put back together before it is encoded.
-/// On `pool`.
+/// On `pool`. With `batch.give_back`, the heap's free pages are given back
+/// after each batch.
 ///
 /// The next batch is read while the last is profiled, on a thread of its
 /// own, and the profiles are written on a third thread (`MMKT_OVERLAP=0`:
@@ -1275,7 +1276,7 @@ pub(crate) fn write_profiles_files<K: KmerCounts + ?Sized, P: AsRef<Path>>(
     prefix: &Path,
     parts: usize,
     totals: Option<crate::seqs::Tally>,
-    batch: usize,
+    batch: Batching,
     pool: &rayon::ThreadPool,
 ) -> Result<PathBuf> {
     let overlapped = std::env::var_os("MMKT_OVERLAP").is_none_or(|v| v != "0");
@@ -1291,11 +1292,12 @@ fn profile_files<K: KmerCounts + ?Sized, P: AsRef<Path>>(
     prefix: &Path,
     parts: usize,
     totals: Option<crate::seqs::Tally>,
-    batch: usize,
+    batching: Batching,
     pool: &rayon::ThreadPool,
     overlapped: bool,
 ) -> Result<PathBuf> {
     use crate::seqs::{Batcher, Tally};
+    let batch = batching.bases;
     let k = counts.k();
     let overlap = k - 1;
     let totals = match totals {
@@ -1318,7 +1320,7 @@ fn profile_files<K: KmerCounts + ?Sized, P: AsRef<Path>>(
     let spare = Spare::default();
     // a batch's queries in one round (a batch may pass its size by a little)
     let how = TableReading { batch: batch + batch / 8, ..TableReading::from_env() };
-    let mut bp = BatchProfiler { counts, k, how, pool, carry: None, spare, ph, took: Default::default() };
+    let mut bp = BatchProfiler { counts, k, how, pool, carry: None, spare, give_back: batching.give_back, ph, took: Default::default() };
     if !overlapped {
         // one step after another, on this thread
         let mut w = w;
@@ -1415,6 +1417,8 @@ struct BatchProfiler<'a, K: ?Sized> {
     /// the bases the next batch repeats
     carry: Option<(Vec<u16>, usize, usize)>,
     spare: Spare,
+    /// the heap's free pages given back after each batch
+    give_back: bool,
     /// with `MMKT_TIMING`: the time each batch is waited for, and the time
     /// encoding
     ph: Phases,
@@ -1461,6 +1465,9 @@ impl<K: KmerCounts + ?Sized> BatchProfiler<'_, K> {
             self.carry = Some((values(n - 1).to_vec(), last, last.min(overlap)));
         }
         self.spare.keep_prof(prof);
+        if self.give_back {
+            crate::util::trim_heap();
+        }
         self.ph.skip();
         res
     }
@@ -1473,22 +1480,43 @@ impl<K: KmerCounts + ?Sized> BatchProfiler<'_, K> {
     }
 }
 
-/// Bases a batch of sequences being profiled holds for a count's `memory`
-/// at `k`: with the profile (2 bytes a base) and the queries (4, 8, or 16
-/// for k >= 40), about half of it (three quarters for k >= 40). With 16
-/// byte queries [`PROFILE_RESERVE`] is kept back first.
-pub(crate) fn profile_batch(memory: usize, k: usize) -> usize {
-    let memory = if word_size(k) == WordSize::W128 { memory.saturating_sub(PROFILE_RESERVE) } else { memory };
-    (memory / 24).clamp(16 << 20, 1 << 30)
+/// How [`write_profiles_files`] takes its input: the bases of a batch, and
+/// whether the heap's free pages are given back after each batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Batching {
+    pub(crate) bases: usize,
+    pub(crate) give_back: bool,
 }
 
-/// Memory the profiling of batches takes besides them, kept back from
-/// the budget at k >= 40, where the batches take three quarters: at k40
-/// --mem 4 (2026-12, 200k HiFi reads, 7 threads) 0.8-0.9 GiB went on the
-/// lookups' buffers, the allocator's free pages they came to touch over
-/// the batches, and the mapped program and input; the profiling peaked at
-/// 4.33 GiB, 4.59 with the next batch read meanwhile. A batch (24 bytes
-/// a base of budget) took about 22.
+impl Batching {
+    /// Batches for about `memory` (`mmkt profile`): with the profile (2
+    /// bytes a base) and the queries (4, 8, or 16 for k >= 40), about half
+    /// of it (three quarters for k >= 40).
+    pub(crate) fn of(memory: usize) -> Self {
+        Batching { bases: (memory / 24).clamp(16 << 20, 1 << 30), give_back: false }
+    }
+
+    /// Batches within a count's `memory` at `k`: as [`of`](Self::of), but
+    /// with 16-byte queries (k >= 40) [`PROFILE_RESERVE`] kept back first,
+    /// and the heap's free pages given back after each batch.
+    pub(crate) fn within(memory: usize, k: usize) -> Self {
+        if word_size(k) == WordSize::W128 {
+            Batching { give_back: true, ..Self::of(memory.saturating_sub(PROFILE_RESERVE)) }
+        } else {
+            Self::of(memory)
+        }
+    }
+}
+
+/// Memory the profiling of batches takes besides them, kept back from a
+/// count's budget at k >= 40, where the batches take three quarters. At
+/// k40 --mem 4 (2026-12, 200k HiFi reads, 7 threads) the profiling took
+/// 0.8-0.9 GiB besides: the lookups' buffers, the mapped program and
+/// input, and heap pages freed and touched again batch after batch, which
+/// glibc keeps (anon 3.6 -> 4.1 GiB over 18 batches; the profiling peaked
+/// at 4.33 GiB, 4.59 with the next batch read meanwhile). With this kept
+/// back and the free pages given back after each batch it peaked at 3.40
+/// GiB at k40 and 3.69 at k64; 4.01 and 4.26 without giving them back.
 const PROFILE_RESERVE: usize = 768 << 20;
 
 /// Profiles on disk (FastK layout, written by mmkt or FastK): read `i`'s
@@ -1747,20 +1775,23 @@ mod tests {
 
     #[test]
     fn profile_batches_keep_room_for_wide_queries() {
-        // 24 bytes a base of the budget; with 16-byte queries (k >= 40)
-        // after PROFILE_RESERVE; at least 16M and at most 1G bases
+        // 24 bytes a base of the budget, at least 16M and at most 1G bases;
+        // within a count's budget at k >= 40 (16-byte queries) after
+        // PROFILE_RESERVE, the heap given back after each batch
         let g = 1usize << 30;
-        for k in [21, 31, 39] {
-            assert_eq!(profile_batch(12 * g, k), 12 * g / 24, "k{k}");
-            assert_eq!(profile_batch(4 * g, k), 4 * g / 24, "k{k}");
+        let of = |bases, give_back| Batching { bases, give_back };
+        for m in [4 * g, 12 * g] {
+            assert_eq!(Batching::of(m), of(m / 24, false));
+            for k in [5, 21, 31, 39] {
+                assert_eq!(Batching::within(m, k), of(m / 24, false), "k{k}");
+            }
+            for k in [40, 48, 64] {
+                assert_eq!(Batching::within(m, k), of((m - PROFILE_RESERVE) / 24, true), "k{k}");
+            }
         }
-        for k in [40, 48, 64] {
-            assert_eq!(profile_batch(12 * g, k), (12 * g - PROFILE_RESERVE) / 24, "k{k}");
-            assert_eq!(profile_batch(4 * g, k), (4 * g - PROFILE_RESERVE) / 24, "k{k}");
-            assert_eq!(profile_batch(g / 2, k), 16 << 20, "k{k}");
-        }
-        assert_eq!(profile_batch(64 * g, 31), 1 << 30);
-        assert_eq!(profile_batch(0, 31), 16 << 20);
+        assert_eq!(Batching::within(g / 2, 40), of(16 << 20, true));
+        assert_eq!(Batching::of(64 * g), of(1 << 30, false));
+        assert_eq!(Batching::of(0), of(16 << 20, false));
     }
 
     #[test]
@@ -1832,15 +1863,17 @@ mod tests {
                             t.bases = seqs.total_bases() as u64;
                             t
                         });
-                        // overlapped or not, in turn
+                        // overlapped or not, in turn; the heap given back or not
                         let overlapped = batch % 2 == 0;
-                        profile_files(&counts, &[&path], &read, &streamed, parts, tally, batch, &pool, overlapped).unwrap();
+                        let batching = Batching { bases: batch, give_back: batch % 3 == 0 };
+                        profile_files(&counts, &[&path], &read, &streamed, parts, tally, batching, &pool, overlapped).unwrap();
                         assert!(files(&streamed) == want, "{tag}, batches of {batch} (overlapped {overlapped}): files differ");
                     }
                     // against the table, read for each batch
-                    for (batch, overlapped) in [(5_000usize, true), (5_000, false), (70_000, true)] {
+                    for (batch, overlapped, give_back) in [(5_000usize, true, false), (5_000, false, true), (70_000, true, true)] {
                         let streamed = d.join(format!("s{parts}"));
-                        profile_files(&table, &[&path], &read, &streamed, parts, None, batch, &pool, overlapped).unwrap();
+                        let batching = Batching { bases: batch, give_back };
+                        profile_files(&table, &[&path], &read, &streamed, parts, None, batching, &pool, overlapped).unwrap();
                         assert!(files(&streamed) == want, "{tag}, batches of {batch} against the table (overlapped {overlapped}): files differ");
                     }
                 }
@@ -1876,7 +1909,8 @@ mod tests {
             let out = d.join(format!("p{overlapped}{parts}"));
             let mut tally = crate::seqs::Tally::default();
             (tally.records, tally.bases) = (401, 60_008);
-            let r = profile_files(&counts, &[&path], &read, &out, parts, Some(tally), 2_000, &pool, overlapped);
+            let batching = Batching { bases: 2_000, give_back: parts == 3 };
+            let r = profile_files(&counts, &[&path], &read, &out, parts, Some(tally), batching, &pool, overlapped);
             // the reader's own error, which names the file
             let e = r.expect_err("an error").to_string();
             assert!(e.contains("r.fq") && !e.contains("profiles not written"), "overlapped {overlapped}: {e}");

@@ -348,7 +348,7 @@ impl Table {
             return self.write_profiles(&seqs, prefix, opts);
         }
         let pool = crate::util::pool(opts.threads)?;
-        let batch = crate::profile::profile_batch(crate::default_memory(), self.k());
+        let batch = crate::profile::Batching::of(crate::default_memory());
         crate::profile::write_profiles_files(self, paths, &read, prefix.as_ref(), opts.parts, None, batch, &pool)
     }
 
