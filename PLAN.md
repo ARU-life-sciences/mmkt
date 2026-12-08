@@ -572,7 +572,47 @@ See bottom of this file and `~/hub/projects/mmkt.md`.
     memory 101 against 69 (+3.4 GB); 2^15 buckets: lookups 14.1 against
     17.2 s, but scatter +3.6 s and replay +2.6 s.
   - Not verified: macOS (malloc_trim is Linux/glibc only; elsewhere the
-    heap is not given back); -p at k48/k64 --mem 4 on the full set.
+    heap is not given back); -p at k48/k64 --mem 4 on the full set (see
+    the next entry: over at k64).
+
+- 2026-12-08: CI's Rust 1.88 check failed on an `if let` guard (from
+  fbe92d6; rustc here is 1.100): a nested match (f1914d5). The other CI
+  jobs passed, macOS aarch64 among them. `cargo clippy -- -W
+  clippy::incompatible_msrv` finds no std calls newer than 1.88; 1.87
+  cannot build mmst (let chains), so 1.88 itself is checked only by CI.
+- 2026-12-08: -p on the full set at k48/k64, --mem 4 and 12 (f1914d5;
+  bench/out/pcheck, node-14-23, EPYC). Entries = FastK's; .hist and
+  profiles the same at --mem 4 and 12. Peaks (/usr/bin/time): k48 --mem
+  4 4.017 GiB (100.4%), --mem 12 11.88; k64 --mem 4 4.498 GiB (112.5%),
+  --mem 12 11.87. Count alone at k48 --mem 4 (08204e6, MMKT_RSS): 3.87
+  GiB, so the excess is the profiling's (on the subset it peaked at 3.50
+  and 3.68 GiB). Wall: k48 --mem 4 2371 s, --mem 12 1521 (p:lookup 1031
+  and 537 s); k64 2486, 1350. At k > 44 lookups take 16-byte keys.
+- 2026-12-08: count faster where it spills at k >= 40 (08204e6).
+  - Subset (200k reads) phases, --mem 12 against k31: at k64 one spill
+    (18 s) and the merge (33 against 12 s); at --mem 4 (14 spills, as the
+    full set at --mem 12) spill 23 s and merge 33 of 95 s wall, perf:
+    merge_streams 17%, write_pairs 11%, BinaryHeap::pop 4% of CPU against
+    PackedAcc::add 10.5%. The spill's LEB128 varints of ~100-bit gaps
+    took a step a byte.
+  - Spill pairs of u128 words as a length byte (gap bytes 0-16; the count
+    if 1-7, else it follows as a varint) and the gap's bytes, stored and
+    loaded whole: 1-2 bytes a pair fewer. u32/u64 words keep varints
+    (smaller for their gaps). merge_streams takes the runs through a tree
+    of losers. switch_to_hash prefetches its inserts (19-20 -> 14-15 s at
+    k48/k64 --mem 12 on the subset).
+  - Subset ABBA, CPU (user s): codec, Xeon: k64 --mem 4 458-460 ->
+    373-381, --mem 12 368-378 -> 336-337; tree and prefetch on top, EPYC:
+    k48 --mem 4 393-430 -> 372-373, k64 --mem 4 412-442 -> 376-411, --mem
+    12 393 -> 361-364. Outputs the same in every run. 171 tests.
+  - Full set, --mem 12, node-13-15 (EPYC 7713), old (9b61e9c), new,
+    FastK, new, old; entries and .hist = FastK's every time:
+    k64 old 587, 519 s; new 484, 452; FastK 480 (user 3080/2832 -> 2463/
+    2328, FastK 1455; merge 143/128 -> 75/70 s, 17 spills 127/116 ->
+    111/102). k48 old 425, 446; new 384, 366; FastK 414 (merge 92/89 ->
+    48/47). So the count is level with FastK at k64 and 9% faster at k48
+    on this node, with 1.6x its CPU. Earlier gap (node-13-25, ae311cf):
+    k64 1069 against 838, k48 773 against 743.
 
 ## Deliberate differences from FastK
 
