@@ -646,6 +646,29 @@ See bottom of this file and `~/hub/projects/mmkt.md`.
   - The merge at --mem 1, subset ABBA, 9b61e9c against 08204e6: k48 wall
     140/152 -> 135/128 s, CPU 478/469 -> 390/377, merge 48/52 -> 34/36;
     k31 the same wall, CPU 285/288 -> 257/255.
+  - Full set, k64 --mem 12: 1279 s (1350), checks as above.
+  - Search lanes with the windows, `mmkt profile` as above, Xeon Gold 6242
+    (node-10-8-3): 4 (the default) best: k48 search 128/134 thread-s, 2
+    lanes 159, 8 lanes 167/177; k64 188/240, 251, 239/240; at --mem 4
+    mixed (k48 200/217 against 232/204).
+  - Full set against FastK -p on one node, Xeon Gold 6242 (node-10-4-3),
+    8c1394f, mmkt -p --parts 7 --mem 12, s (GiB): k40 FastK 628 (11.2),
+    mmkt 939 (11.9); k48 mmkt 1143, FastK 658 (11.3); k64 FastK 884,
+    mmkt 1332. CPU 2.0-2.6x FastK's. .hist = FastK's each time. Of
+    mmkt's time the count took 458/511/600 s and profiling 487/633/731
+    (k48: lookup 391, scatter 123, pass 1 41, replay 40, encode and write
+    37; lookup thread-s search 1707, group 642, read 204, plan 154).
+    k64 -p --mem 4 1743 s, 3.873 GiB, profiles as before.
+  - So at k >= 40 on Xeon, FastK's -p is 1.5-1.75x faster, and mmkt's
+    count alone takes about as long as FastK's count and profiles
+    together; faster lookups alone cannot close it (none at all would
+    leave k48 at ~750 s). Closing it needs profiling as part of the count
+    (as FastK does) or a faster count on Xeon.
+  - Left: the count on 3 Gb at --mem 4 peaks at 3.97-4.00 GiB (a traced
+    -p run 4.085, in its count): the reader's pool (up to 8 buffers of 4
+    MiB a thread) fills while a batch is counted, and the budget sees the
+    heap only between batches. Reserving the whole pool would take 0.3 GB
+    from the counts (30% of --mem 1). The full set peaks at 97-98%.
 
 - 2026-12-08: the heap given back on macOS too: trim_heap calls
   libSystem's malloc_zone_pressure_relief(NULL, 0) (every zone, all it
