@@ -710,6 +710,59 @@ See bottom of this file and `~/hub/projects/mmkt.md`.
   - At low coverage (20k reads, 0.3x) every k-mer is distinct and
     nothing is gained: 39 s against the lookups' 35 (-p), count alone 68
     against 21 before the table merge was reworked.
+  - Same node against FastK (Xeon Gold 6226R, node-12-1-3, ea55db1, -t
+    -p --parts 7 --mem 12 / FastK -t1 -p -T7): k40 328 s (5.8 GiB)
+    against 729 (11.2), k48 368 (7.2) against 757 (11.3), k64 394 (8.2)
+    against 800 (11.3). Hist and entries = FastK's. FastK's profile
+    files differ from mmkt's (and the lookups') in bytes only: it writes
+    some runs of equal counts as two run bytes (19 + 7) where mmkt writes
+    one (26); the counts are the same (examples/profeq compares counts
+    whatever the parts and encodings: 20k reads, k48, 13,695 of 20,000
+    encoded differently, all counts equal).
+  - The split (0270f76): every m-mer's key is a bijective 32-bit hash of
+    the canonical m-mer then its strand bit, so the least key gives the
+    minimizer and its strand at once; windows' least from block prefix
+    and suffix minima (van Herk / Gil-Werman); four codes packed a byte
+    at a time; chunk buffers reused. Single-thread (EPYC 7713, 20k reads)
+    piece 13.3 -> 12.1-12.4 ns/base, chunk 16.4 -> 14.7-15.4 at k48: the
+    window logic was not the cost (about 50 instructions a base remain).
+  - Tables with -tN: each bin keeps only k-mers seen N times (its counts
+    are whole), the dropped ones counted by first byte for FastK's part
+    split, and all distinct ones for the index width (as the lookups'
+    guess). Runs are no longer sorted per group (the final merge sorts
+    each window anyway): 20k reads, --mem 1, add_group 7.0 -> 5.2 s.
+  - Which way by default (count.rs use_smers; MMKT_SMER=1/0 forces):
+    full set, 7 threads, --mem 12. Without profiles (Xeon 6226R): k21
+    k-mer by k-mer 140 s, super-mers 274, FastK 399; k31 169, 192, 402;
+    k40 379, 238, 422 (k-mer by k-mer slows above k32: 128-bit words).
+    With profiles (Xeon 6242): k21 346 against 286; k31 436 against 248.
+    On 3.1 Gb (3x) super-mers lose without profiles at every k (k40 59 s
+    against 49) and tie with them at k21. So: with profiles from k21,
+    without above k32. The super-mer split at k21 writes 1.55 bytes a
+    base (super-mers of ~5 k-mers; 41.6 GB) and costs about the whole
+    k-mer-by-k-mer count (807 thread-s against 784).
+  - Minimizer length and bins (3.1 Gb, Xeon 6242): at k21 m9 instead of
+    13 cut -p from 66.8 to 54.8 s and plain from 48.4 to 45.2; at k48 no
+    gain (m9/m11 71-73 s against 68.6); 16384 bins instead of 4096: bins
+    phase 19.7 -> 16.6 s at k21, no gain at k48. Kept m13, 4096 bins
+    (MMKT_SMER_M, MMKT_SMER_BITS to try others).
+  - Memory: at --mem 4 (full set, -p) k48 peaked at 4.85 GiB and k64 at
+    6.06: the threads' memory for bins was not budgeted, it was kept
+    through the table merge, and the merge's ranges were sized by entries
+    only. Now groups (3/4 of --mem) count their super-mers, counts and
+    the threads' memory on their biggest bins (every k-mer distinct until
+    measured, then the most seen per super-mer byte, plus a quarter);
+    memory kept from bigger bins goes back at each group; the bins' memory
+    is freed before the merge, whose ranges are sized to 70% of --mem.
+    20k reads at --mem 1: k48 0.88 GiB, k64 1.01. At --mem 12 groups are
+    bigger: 3.1 Gb k48 peaks 9.2-9.5 GiB (6 before), 5% faster.
+  - Temporary space (MMKT_TIMING's @temp): full set k48 -p --mem 4:
+    super-mers 25.5 GB, routes 2.9, profile pieces 14.7, table runs 17.7
+    (61 GB at once); k21 -p: 41.6, 10.7, 29.2, 5.1 (87 GB).
+  - Left: a bin cannot be split, so a minimizer with a huge share of the
+    input (a satellite making up much of a genome) would pass --mem;
+    chunk and fragment indexes take 8 bytes a bin a chunk (4096 bins,
+    32 Mb chunks: 26 MB for 26.8 Gb). Faster split (SIMD keys).
 
 ## Deliberate differences from FastK
 

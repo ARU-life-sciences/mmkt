@@ -97,25 +97,30 @@ struct CountArgs {
     threads: usize,
     /// GB of memory for counting [default: 12, or 3/4 of the memory free if less]
     ///
-    /// FastK's -M. It holds the input being read, the k-mers being sorted and the counts so far;
-    /// data with more k-mers than fit are counted a part at a time as they are read, and counts
-    /// that would pass it are spilled to a temporary file (--tmp) and merged back at the end. The
-    /// table is written as they are merged, never held, so the count, the program's own 32 MB and
-    /// the reader's buffers included, takes about this much
-    /// however big the table. With -p the input is then read again and profiled against the table
-    /// on disk (one of every k-mer, in --tmp, if there is no table or it has a cutoff), so the
-    /// profiles take about this much too. Only input that fits in one batch, or comes from stdin,
-    /// is profiled against counts held in memory; if those cannot fit in the memory left, the
-    /// count stops with a message giving the memory it needs. Under LSF, the memory free is the
-    /// job's -M.
+    /// FastK's -M. With -p from k 21, and without it above k 32, the input is read once and
+    /// written to --tmp as super-mers (runs of k-mers with the same minimizer, as FastK does), and
+    /// these are counted a group of minimizer bins at a time, each group sized to fit with its
+    /// counts and the threads' work; each distinct super-mer's profile is made once and the
+    /// profiles are put together read by read. Otherwise k-mers are counted as they are read: data
+    /// with more k-mers than fit are counted a part at a time, counts that would pass it are
+    /// spilled to --tmp and merged back at the end, and with -p the input is read again and
+    /// profiled against the table on disk (one of every k-mer, in --tmp, if there is no table or it
+    /// has a cutoff); input that fits in one batch, or comes from stdin, is profiled against counts
+    /// held in memory, and if those cannot fit in the memory left the count stops with a message
+    /// giving the memory it needs. Either way the table is written as it is merged, never held,
+    /// so the count, the program's own 32 MB and the reader's buffers included, takes about this
+    /// much however big the table. Under LSF, the memory free is the job's -M.
     #[arg(long, value_name = "GB")]
     mem: Option<f64>,
     /// Directory for temporary files [default: $TMPDIR, else /tmp]
     ///
-    /// FastK's -P. Counts that would pass --mem are spilled to a file there, removed as soon as it
-    /// is made, so it is not left behind however the count ends. With -p and no table, or a table
-    /// with a cutoff, a table of every k-mer is written there for the profiles (as big as such a
-    /// table) and removed at the end.
+    /// FastK's -P. Files there are removed as soon as they are made, so nothing is left behind
+    /// however the count ends. Counting through super-mers (see --mem), the input's super-mers go
+    /// there, about a byte a base (1.5 at k 21), with the table's runs (about its size) and, with
+    /// -p, the profiles' pieces: for 26.8 Gb of HiFi reads they peaked at 61 GB at k48 with -t -p
+    /// and 87 GB at k21. Otherwise counts that would pass --mem are spilled there, and with -p and
+    /// no table, or a table with a cutoff, a table of every k-mer is written there for the profiles
+    /// (as big as such a table).
     #[arg(long, value_name = "DIR")]
     tmp: Option<PathBuf>,
     /// Hidden part files the table and profiles are split into

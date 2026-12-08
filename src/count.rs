@@ -120,6 +120,8 @@ pub struct Counter {
     temp: Option<PathBuf>,
     hoco: bool,
     skip: usize,
+    /// through super-mers or not, whatever the default ([`use_smers`])
+    smers: Option<bool>,
 }
 
 impl Counter {
@@ -127,12 +129,23 @@ impl Counter {
     /// threads, with [`default_memory`].
     pub fn new(k: usize) -> Result<Counter> {
         check_k(k)?;
-        Ok(Counter { k, threads: default_threads(), memory: default_memory(), reference: None, temp: None, hoco: false, skip: 0 })
+        Ok(Counter { k, threads: default_threads(), memory: default_memory(), reference: None, temp: None, hoco: false, skip: 0, smers: None })
     }
 
-    /// The directory for the temporary file that counts are spilled to when
-    /// they would pass the [`memory`](Counter::memory) budget (default:
-    /// `$TMPDIR`, else `/tmp`). The file has no name from the moment it is
+    /// Counts through super-mers ([`crate::smer`]) or k-mer by k-mer,
+    /// whatever [`use_smers`] would pick (for tests).
+    #[cfg(test)]
+    pub(crate) fn smers(mut self, on: bool) -> Counter {
+        self.smers = Some(on);
+        self
+    }
+
+    /// The directory for temporary files (default: `$TMPDIR`, else `/tmp`):
+    /// the counts spilled when they would pass the
+    /// [`memory`](Counter::memory) budget or, where a count goes through
+    /// super-mers (see [`memory`](Counter::memory)), the input's super-mers
+    /// (about a byte a base, 1.5 at k 21), the table's runs and the
+    /// profiles' pieces. The files have no names from the moment they are
     /// made, so nothing is left there however the count ends.
     ///
     /// ```
@@ -230,6 +243,14 @@ impl Counter {
     /// [`Sequences`] hold them too, outside the budget.
     /// [`count_files_to`](Counter::count_files_to) writes the table as it is
     /// merged instead, so it is never held.
+    ///
+    /// [`count_files_profiled_to`](Counter::count_files_profiled_to) from k
+    /// 21, and [`count_files_to`](Counter::count_files_to) above k 32, count
+    /// through super-mers instead, as FastK does: the input is read once and
+    /// written to the [`temp_dir`](Counter::temp_dir) as runs of k-mers with
+    /// the same minimizer, which are then counted a group of minimizer bins
+    /// at a time, each group sized to fit the budget with its counts and
+    /// the threads' work, and each distinct run is profiled once.
     pub fn memory(mut self, bytes: usize) -> Counter {
         self.memory = bytes.max(1 << 20);
         self
@@ -295,7 +316,7 @@ impl Counter {
         let (_, mode) = choose(self.k);
         let opts = self.read_options();
         let table = table.map(|t| TableOptions { threads: self.threads, ..t.clone() });
-        if use_smers(self.k) && !mode.rescan {
+        if self.smers.unwrap_or_else(|| use_smers(self.k, false)) && !mode.rescan {
             let p = crate::smer::Params::new(self.k, self.memory, self.temp());
             return crate::smer::count_profiled(&p, &pool, paths, &opts, prefix, table.as_ref(), None);
         }
@@ -417,7 +438,7 @@ impl Counter {
         };
         // through super-mers the input is read once, stdin too
         let (_, mode) = choose(self.k);
-        if use_smers(self.k) && !mode.rescan && std::env::var_os("MMKT_PROFILE_HELD").is_none() {
+        if self.smers.unwrap_or_else(|| use_smers(self.k, true)) && !mode.rescan && std::env::var_os("MMKT_PROFILE_HELD").is_none() {
             let p = crate::smer::Params::new(self.k, self.memory, self.temp());
             return crate::smer::count_profiled(&p, &self.pool()?, paths, &self.read_options(), prefix, table.as_ref(), Some(opts.parts));
         }
@@ -2415,10 +2436,21 @@ impl Budget {
     }
 }
 
-/// Whether a count with profiles goes through super-mers ([`crate::smer`]):
-/// `MMKT_SMER=1` or `0`; by default not yet.
-fn use_smers(_k: usize) -> bool {
-    std::env::var_os("MMKT_SMER").is_some_and(|v| v == "1")
+/// Whether a count (with `profiles` or not) goes through super-mers
+/// ([`crate::smer`]): with profiles from k 21, without them above k 32.
+/// Counting k-mer by k-mer, profiles take a second pass that looks up
+/// every k-mer; through super-mers each distinct super-mer is profiled
+/// once. Without profiles, k-mer by k-mer is faster up to k 32 (64-bit
+/// k-mers; 26.8 Gb of HiFi reads, 7 threads: k31 169 s against 192), and
+/// at low coverage at any k, where super-mers seldom repeat; at high
+/// coverage above k 32 super-mers are (k40 238 s against 379).
+/// `MMKT_SMER=1` or `0` decides instead.
+fn use_smers(k: usize, profiles: bool) -> bool {
+    match std::env::var("MMKT_SMER").ok().as_deref() {
+        Some("1") => true,
+        Some("0") => false,
+        _ => k >= if profiles { 21 } else { 33 },
+    }
 }
 
 /// The words k-mers are stored in, and the [`Mode`] (from the environment

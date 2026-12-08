@@ -76,13 +76,15 @@ included. CRAM's mapped reads need the reference: --reference, or else, as samto
 file its @SQ UR tags name or its copy in REF_PATH (by the @SQ M5 tags).
 
 As FastK: the same input gives the same .hist and .ktab files as 'FastK -k -t' (byte for byte
-with one part; with more, the parts can split at other places), and the same profiles as its -p. The input is counted as it is
-read, never held whole; with -p it is read again for the profiles, a batch at a time. --mem
-(FastK's -M) bounds the memory counting takes, the program's own (32 MB) and the reader's buffers
-included: counts that would pass it are spilled to a
-temporary file in --tmp (FastK's -P) and merged back at the end, as the table is written. With -p
-the input is then profiled against the table on disk (a temporary one of every k-mer in --tmp if
-there is no table or it has a cutoff), so the profiles take about --mem too. Print the results with 'mmkt hist', 'mmkt table' and 'mmkt prof'. --hoco (FastK -c) homopolymer-
+with one part; with more, the parts can split at other places), and the same profiles as its -p. The input is never held whole.
+With -p from k 21, and without it above k 32, it is read once and written to --tmp (FastK's -P)
+as super-mers, as FastK does, and counted a group of minimizer bins at a time; each distinct
+super-mer is profiled once. Otherwise it is counted as it is read, counts that would pass --mem
+are spilled to --tmp and merged back at the end, and with -p the input is read again and
+profiled against the table on disk (a temporary one of every k-mer in --tmp if there is no table
+or it has a cutoff). Either way --mem (FastK's -M) bounds the memory counting takes, the
+program's own (32 MB) and the reader's buffers included, and the table is written as it is
+merged. Print the results with 'mmkt hist', 'mmkt table' and 'mmkt prof'. --hoco (FastK -c) homopolymer-
 compresses each sequence first, and --skip N (FastK -bc) ignores its first N bases (of the
 compressed sequence with --hoco); profiles are then of the changed sequences.
 
@@ -424,7 +426,7 @@ name). Scripts written for FastK work with 'mmkt compat <command>' in place of t
                                        <target> <source>[.hist|.ktab] ...
 
 As FastK, 'compat count' writes one table and profile part per thread (-T), k defaults to 40,
-and -P is where temporary files go (counts past -M, and the table -p needs). Not supported:
+and -P is where temporary files go (super-mers, or counts past -M and the table -p needs). Not supported:
 the -1 output, and Dazzler inputs. SAM, BAM and CRAM are read;
 a CRAM's reference is found as FastK (htslib) finds it: by its @SQ UR tags, or in REF_PATH.
 
@@ -458,7 +460,7 @@ FastK option      mmkt count option
   -M<int>           --mem <GB>        (without it, 12 or 3/4 of the free memory if less)
   -T<int>           -T <N> --parts <N> (FastK writes one part file per thread)
   -v                -v
-  -P<dir>           --tmp <DIR>       (temporary files: counts past -M, -p's table)
+  -P<dir>           --tmp <DIR>       (temporary files: super-mers, or counts past -M)
   -c                --hoco            (homopolymer compression; also on 'mmkt profile')
   -bc<int>          --skip <N>        (first N bases ignored; also on 'mmkt profile')";
 

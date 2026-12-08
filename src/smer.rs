@@ -62,6 +62,8 @@ pub(crate) struct Params {
     pub(crate) temp: PathBuf,
     /// bins are `1 << bbits` (1 to 15 bits)
     pub(crate) bbits: u32,
+    /// minimizer length (at most k and 16)
+    pub(crate) m: usize,
     /// bases per chunk of input (the unit the files are written in)
     pub(crate) chunk: usize,
     /// bases per batch read
@@ -70,9 +72,9 @@ pub(crate) struct Params {
 
 impl Params {
     /// The engine's settings for `k` within `memory`, temporary files in
-    /// `temp`: 4096 bins, chunks of 32 Mb, batches of an eighth of the
-    /// memory (64 Mb to 1 Gb). `MMKT_SMER_BITS`, `MMKT_SMER_CHUNK` and
-    /// `MMKT_SMER_BATCH` change them.
+    /// `temp`: 4096 bins, minimizers of 13 bases, chunks of 32 Mb, batches
+    /// of an eighth of the memory (64 Mb to 1 Gb). `MMKT_SMER_BITS`,
+    /// `MMKT_SMER_M`, `MMKT_SMER_CHUNK` and `MMKT_SMER_BATCH` change them.
     pub(crate) fn new(k: usize, memory: usize, temp: PathBuf) -> Params {
         let env = |v: &str, d: usize| std::env::var(v).ok().and_then(|s| s.parse().ok()).unwrap_or(d);
         Params {
@@ -80,6 +82,7 @@ impl Params {
             memory,
             temp,
             bbits: env("MMKT_SMER_BITS", 12).clamp(1, 15) as u32,
+            m: env("MMKT_SMER_M", M_LEN).clamp(1, 16).min(k),
             chunk: env("MMKT_SMER_CHUNK", 32 << 20).max(1),
             batch: env("MMKT_SMER_BATCH", (memory / 8).clamp(64 << 20, 1 << 30)).max(1),
         }
@@ -114,16 +117,19 @@ fn run<C: Code, P: AsRef<Path>>(
 ) -> Result<Histogram> {
     let k = p.k;
     let mut ph = Phases::new();
-    let sp = Split::new(k, p.bbits);
+    let sp = Split { k, m: p.m, bbits: p.bbits };
     let sm = Temp::create(&p.temp, "smer")?;
     let rt = profiles.map(|_| Temp::create(&p.temp, "route")).transpose()?;
     let (chunks, tally, kmers) = split_files(&sp, p, pool, paths, read, &sm, rt.as_ref())?;
     ph.mark("s:split");
 
     let fr = profiles.map(|_| Temp::create(&p.temp, "frag")).transpose()?;
-    let mut tables = table.map(|t| TableOut::<C>::new(k, t.min_count, t.parts, &p.temp));
+    let mut tables = table.map(|t| TableOut::<C>::new(k, t.min_count, t.parts, &p.temp, p.memory));
     let mut bins = Bins::<C>::new(&sp, &chunks, kmers);
     let (hist, frags) = pool.install(|| bins.count(p, &sm, fr.as_ref(), prefix, tables.as_mut()))?;
+    // (the threads' memory for bins goes back before the table's merge)
+    drop(bins);
+    crate::util::trim_heap();
     if std::env::var_os("MMKT_TIMING").is_some() {
         // the temporary files at their largest, GB
         let gb = |t: Option<&Temp>| t.map_or(0.0, |t| t.size() as f64 / 1e9);
@@ -259,6 +265,7 @@ struct Chunk {
 }
 
 impl Split {
+    #[cfg(test)]
     fn new(k: usize, bbits: u32) -> Split {
         let m = M_LEN.min(k);
         Split { k, m, bbits }
@@ -777,6 +784,29 @@ impl<C: Code> Scratch<C> {
         }
     }
 
+    /// Bytes in use (`cap`: held) by the vectors.
+    fn bytes(&self, cap: bool) -> usize {
+        fn b<T>(v: &Vec<T>, cap: bool) -> usize {
+            (if cap { v.capacity() } else { v.len() }) * std::mem::size_of::<T>()
+        }
+        b(&self.table, cap)
+            + b(&self.hashes, cap)
+            + b(&self.arena, cap)
+            + b(&self.uoff, cap)
+            + b(&self.weight, cap)
+            + b(&self.orient, cap)
+            + b(&self.occ, cap)
+            + b(&self.occ_ends, cap)
+            + b(&self.first, cap)
+            + b(&self.xs, cap)
+            + b(&self.pairs, cap)
+            + b(&self.prof, cap)
+            + b(&self.enc, cap)
+            + b(&self.encs, cap)
+            + b(&self.rev, cap)
+            + b(&self.frag, cap)
+    }
+
     /// Gives back the memory a bin took (all but the histogram).
     fn shrink(&mut self) {
         let hist = std::mem::take(&mut self.hist);
@@ -1016,6 +1046,11 @@ struct Bins<'a, C> {
     /// every bin's bytes, and the mean, and its k-mers
     bytes: Vec<u64>,
     kmers: Vec<u64>,
+    /// time reading the groups' super-mers (for MMKT_TIMING)
+    read_ns: AtomicU64,
+    /// the most a thread's memory for a bin has been, per byte of its
+    /// super-mers, in thousandths (0 until a bin has been done)
+    sigma: AtomicU64,
     mean: u64,
     scratch: Mutex<Vec<Scratch<C>>>,
 }
@@ -1062,7 +1097,7 @@ impl<'a, C: Code> Bins<'a, C> {
             }
         }
         let mean = bytes.iter().sum::<u64>() / bytes.len() as u64;
-        Bins { sp, chunks, bytes, kmers, mean, scratch: Mutex::new(Vec::new()) }
+        Bins { sp, chunks, bytes, kmers, mean, scratch: Mutex::new(Vec::new()), read_ns: AtomicU64::new(0), sigma: AtomicU64::new(0) }
     }
 
     /// Counts every bin, writing the fragments to `fr` and the counts to
@@ -1071,29 +1106,42 @@ impl<'a, C: Code> Bins<'a, C> {
     fn count(&mut self, p: &Params, sm: &Temp, fr: Option<&Temp>, prefix: &Path, mut table: Option<&mut TableOut<C>>) -> Result<(Histogram, Vec<Frags>)> {
         let nb = self.sp.bins();
         let mut frags: Vec<Frags> = (0..nb).map(|_| Frags::default()).collect();
-        // a group's super-mers and its counts for the table (two copies at
-        // most, `per` bytes a k-mer) take about half the memory. Its counts
-        // are guessed from its k-mers (every one distinct) until a group
-        // has been counted, then from its super-mers' bytes, `rho` times as
-        // many as the most seen so far, with a quarter to spare
-        let budget = (p.memory as f64 * 0.5) as u64;
+        // a group's super-mers, its counts for the table (two copies at
+        // most, `per` bytes a k-mer) and the memory of the threads working
+        // on its biggest bins take about 3/4 of the memory. Its counts are
+        // guessed from its k-mers (every one distinct) until a group has
+        // been counted, then from its super-mers' bytes, `rho` times as
+        // many as the most seen so far, with a quarter to spare; a thread's
+        // memory likewise ([`Bins::scratch_for`])
+        let budget = (p.memory as f64 * 0.75) as u64;
         let per = if table.is_some() { 2 * (C::BYTES as u64 + 2) } else { 0 };
+        let threads = rayon::current_num_threads() as u64;
         let mut rho: Option<f64> = None;
         let held = |raw: u64, kmers: u64, rho: Option<f64>| -> u64 {
             let worst = kmers * per;
             rho.map_or(worst, |r| ((r * raw as f64) as u64).min(worst))
         };
-        let mut b0 = 0;
+        let (mut b0, mut groups) = (0, 0);
+        let (start, mut table_s) = (std::time::Instant::now(), 0f64);
         while b0 < nb {
+            groups += 1;
             let mut b1 = b0 + 1;
             let (mut raw, mut kmers) = (self.bytes[b0], self.kmers[b0]);
+            let mut big = self.scratch_for(b0);
             while b1 < nb {
                 let (r, x) = (raw + self.bytes[b1], kmers + self.kmers[b1]);
-                if r + held(r, x, rho) > budget {
+                let g = big.max(self.scratch_for(b1));
+                if r + held(r, x, rho) + threads.min((b1 + 1 - b0) as u64) * g > budget {
                     break;
                 }
-                (raw, kmers) = (r, x);
+                (raw, kmers, big) = (r, x, g);
                 b1 += 1;
+            }
+            // memory kept from bigger bins than these goes back
+            for sc in self.scratch.get_mut().unwrap().iter_mut() {
+                if sc.bytes(true) as u64 > big + big / 2 {
+                    sc.shrink();
+                }
             }
             let sum = raw;
             let whole = b0 == 0 && b1 == nb;
@@ -1105,9 +1153,17 @@ impl<'a, C: Code> Bins<'a, C> {
                     let r = 1.25 * held as f64 / sum as f64;
                     rho = Some(rho.map_or(r, |x| x.max(r)));
                 }
+                let t0 = std::time::Instant::now();
                 t.add_group(sorted, whole, prefix)?;
+                table_s += t0.elapsed().as_secs_f64();
             }
             b0 = b1;
+        }
+        if std::env::var_os("MMKT_TIMING").is_some() {
+            let read = self.read_ns.load(Relaxed) as f64 / 1e9;
+            let all = start.elapsed().as_secs_f64();
+            let big = self.bytes.iter().max().copied().unwrap_or(0);
+            eprintln!("  @bins groups {groups} read {read:.1} bins {:.1} table {table_s:.1} s; largest bin {:.1} MB, mean {:.1}", all - read - table_s, big as f64 / 1e6, self.mean as f64 / 1e6);
         }
         let mut unique = vec![0u64; MAX_COUNT as usize + 1];
         let mut clipped = 0u64;
@@ -1118,6 +1174,19 @@ impl<'a, C: Code> Bins<'a, C> {
             clipped += s.clipped;
         }
         Ok((Histogram::from_unique(self.sp.k, &unique, clipped), frags))
+    }
+
+    /// About the memory a thread takes for bin `b`: the most seen per byte
+    /// of super-mers, with a quarter to spare, but no more than with every
+    /// k-mer distinct and every super-mer of one k-mer.
+    fn scratch_for(&self, b: usize) -> u64 {
+        let (raw, kmers) = (self.bytes[b], self.kmers[b]);
+        let recs = raw / (1 + self.sp.k as u64 / 4);
+        let worst = 2 * raw + (C::BYTES + std::mem::size_of::<Pair<C>>() + 10) as u64 * kmers + 80 * recs;
+        match self.sigma.load(Relaxed) {
+            0 => worst,
+            s => (raw * s * 5 / 4000).min(worst),
+        }
     }
 
     /// Reads bins `bs`' super-mers and counts them, a bin a thread.
@@ -1143,6 +1212,7 @@ impl<'a, C: Code> Bins<'a, C> {
             base.push(total);
             total += acc as usize;
         }
+        let t0 = std::time::Instant::now();
         let mut buf = vec![0u8; total];
         {
             let mut rest = &mut buf[..];
@@ -1154,6 +1224,7 @@ impl<'a, C: Code> Bins<'a, C> {
             }
             jobs.into_par_iter().with_max_len(1).try_for_each(|(off, a)| sm.read(off, a))?;
         }
+        self.read_ns.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
         let buf = &buf;
         // the largest bins first, so that no thread is left with one at the end
         let mut order: Vec<usize> = (b0..b1).collect();
@@ -1181,10 +1252,8 @@ impl<'a, C: Code> Bins<'a, C> {
                     }
                     None => (0, Vec::new()),
                 };
-                // a big bin's memory is not kept for the small ones after it
-                if self.bytes[b] > 4 * self.mean {
-                    sc.shrink();
-                }
+                let ratio = (sc.bytes(false) as u64 * 1000) / self.bytes[b].max(1);
+                self.sigma.fetch_max(ratio, Relaxed);
                 self.scratch.lock().unwrap().push(sc);
                 Ok((b, Frags { off, lens }, s))
             })
@@ -1211,6 +1280,8 @@ struct TableOut<C> {
     tb: u32,
     /// where the runs go, made when a second group comes
     temp: PathBuf,
+    /// the memory the final merge may take
+    memory: usize,
     runs: Option<Temp>,
     /// where each group's windows start in `runs` (and its end)
     groups: Vec<Vec<u64>>,
@@ -1223,9 +1294,9 @@ struct TableOut<C> {
 }
 
 impl<C: Code> TableOut<C> {
-    fn new(k: usize, min_count: u16, parts: usize, temp: &Path) -> TableOut<C> {
+    fn new(k: usize, min_count: u16, parts: usize, temp: &Path, memory: usize) -> TableOut<C> {
         let tb = window_bits(k);
-        TableOut { k, min_count, parts, tb, temp: temp.to_path_buf(), runs: None, groups: Vec::new(), n: 0, dropped: [0; 256], direct: false, _c: Default::default() }
+        TableOut { k, min_count, parts, tb, temp: temp.to_path_buf(), memory, runs: None, groups: Vec::new(), n: 0, dropped: [0; 256], direct: false, _c: Default::default() }
     }
 
     fn windows(&self) -> usize {
@@ -1264,7 +1335,8 @@ impl<C: Code> TableOut<C> {
     }
 
     /// Takes a group of bins' counts, sorted: with `whole` (one group)
-    /// written to the table at once, else as a run, window after window.
+    /// written to the table at once, else as a run, window after window
+    /// (each window's k-mers in any order).
     fn add_group(&mut self, sorted: Vec<Sorted<C>>, whole: bool, prefix: &Path) -> Result<()> {
         let nw = self.windows();
         // where each window starts
@@ -1316,9 +1388,13 @@ impl<C: Code> TableOut<C> {
                             at[w - r.start] += hi - lo;
                         }
                     }
-                    for w in r.clone() {
-                        let (a, b) = (start[w] - base, start[w + 1] - base);
-                        self.sort_window(w, &mut ka[a..b], &mut ca[a..b], buf, tmp);
+                    // (runs are sorted when merged: only a table written at
+                    // once needs its windows sorted here)
+                    if whole {
+                        for w in r.clone() {
+                            let (a, b) = (start[w] - base, start[w + 1] - base);
+                            self.sort_window(w, &mut ka[a..b], &mut ca[a..b], buf, tmp);
+                        }
                     }
                 },
             );
@@ -1387,7 +1463,13 @@ impl<C: Code> TableOut<C> {
         let eb = (kb + 2) as u64;
         // windows a batch, about the same entries in each
         let total: Vec<usize> = (0..=nw).map(|w| self.groups.iter().map(|g| ((g[w] - g[0]) / eb) as usize).sum()).collect();
-        let ranges = window_ranges(&total, 16 * rayon::current_num_threads());
+        // a thread's range takes, an entry, its bytes read and written,
+        // the k-mer and count, and twice the k-mer to sort: all threads'
+        // within about 70% of the memory
+        let threads = rayon::current_num_threads();
+        let per = 2 * (kb + 2) + 3 * C::BYTES + 2;
+        let most = ((self.memory as f64 * 0.7) as usize / (threads * per)).max(1);
+        let ranges = window_ranges(&total, (16 * threads).max(total[nw].div_ceil(most)));
         for rs in ranges.chunks(rayon::current_num_threads()) {
             let chunks: Vec<_> = rs
                 .par_iter()
@@ -1801,8 +1883,11 @@ mod tests {
             }
             let topts = TableOptions { min_count, parts, threads: 2 };
             let popts = crate::ProfileOptions { parts, threads: 2 };
-            let ha = crate::Counter::new(k).unwrap().threads(2).count_files_profiled_to(&[a.join("r.fa")], a.join("r"), Some(&topts), &popts).unwrap();
-            let p = Params { k, memory, temp: b.clone(), bbits, chunk: 700, batch: 2500 };
+            let ha = crate::Counter::new(k).unwrap().threads(2).smers(false).count_files_profiled_to(&[a.join("r.fa")], a.join("r"), Some(&topts), &popts).unwrap();
+            // minimizers of 13 bases, 9, and 16 (even: some are their own
+            // reverse complement)
+            let m = [M_LEN, 9, 16][case % 3].min(k);
+            let p = Params { k, memory, temp: b.clone(), bbits, m, chunk: 700, batch: 2500 };
             let hb = count_profiled(&p, &pool, &[b.join("r.fa")], &read, &b.join("r"), Some(&topts), Some(parts)).unwrap();
             assert_eq!(ha, hb, "k {k}");
             let (fa_, fb) = (files(&a), files(&b));
