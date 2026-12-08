@@ -1349,6 +1349,14 @@ impl KtabStream {
         Ok(KtabStream { k, stub, hidden, file, enc, n: 0, fine, firsts: [0; 256] })
     }
 
+    /// Notes k-mers given before [`KtabStream::append`] saw them (dropped
+    /// under the least count), by first byte: parts are split by all.
+    pub(crate) fn given_also(&mut self, firsts: &[u64; 256]) {
+        for (t, &x) in self.firsts.iter_mut().zip(firsts) {
+            *t += x;
+        }
+    }
+
     pub(crate) fn encoder(&self) -> Encoder {
         self.enc
     }

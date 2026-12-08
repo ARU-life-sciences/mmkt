@@ -124,6 +124,12 @@ fn run<C: Code, P: AsRef<Path>>(
     let mut tables = table.map(|t| TableOut::<C>::new(k, t.min_count, t.parts, &p.temp));
     let mut bins = Bins::<C>::new(&sp, &chunks, kmers);
     let (hist, frags) = pool.install(|| bins.count(p, &sm, fr.as_ref(), prefix, tables.as_mut()))?;
+    if std::env::var_os("MMKT_TIMING").is_some() {
+        // the temporary files at their largest, GB
+        let gb = |t: Option<&Temp>| t.map_or(0.0, |t| t.size() as f64 / 1e9);
+        let runs = tables.as_ref().and_then(|t| t.runs.as_ref());
+        eprintln!("  @temp smer {:.2} route {:.2} frag {:.2} runs {:.2}", gb(Some(&sm)), gb(rt.as_ref()), gb(fr.as_ref()), gb(runs));
+    }
     drop(sm);
     ph.mark("s:bins");
     if let Some(t) = tables {
@@ -180,6 +186,11 @@ impl Temp {
     fn read(&self, off: u64, out: &mut [u8]) -> Result<()> {
         self.file.read_exact_at(out, off).at(&self.path)
     }
+
+    /// Bytes written.
+    fn size(&self) -> u64 {
+        self.end.load(Relaxed)
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -193,11 +204,20 @@ fn mix(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// The order of canonical m-mers: distinct m-mers never tie.
+/// The order of canonical m-mers (of at most 16 bases): murmur3's
+/// finish, a bijection of `u32`, so distinct m-mers never tie.
 #[inline(always)]
-fn mmer_hash(x: u64) -> u64 {
-    mix(x.wrapping_add(0x9e37_79b9_7f4a_7c15))
+fn mmer_hash(x: u32) -> u32 {
+    let mut x = x ^ 0x9e37_79b9;
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x85eb_ca6b);
+    x ^= x >> 13;
+    x = x.wrapping_mul(0xc2b2_ae35);
+    x ^ (x >> 16)
 }
+
+const _: () = assert!(M_LEN <= 16);
+
 
 /// A record's hash, its orientation bit left out.
 #[inline]
@@ -257,6 +277,7 @@ impl Split {
         1 + (n + self.k + 2) / 4
     }
 
+    /// The bin of a canonical minimizer (given as its hash).
     #[inline(always)]
     fn bin_of(&self, minimizer: u64) -> u16 {
         (mix(minimizer ^ 0x5851_f42d_4c95_7f2d) >> (64 - self.bbits)) as u16
@@ -267,86 +288,110 @@ impl Split {
     /// `sizes[bin]`, and its bin, or a run of positions whose k-mers touch
     /// a non-acgt base, is added to `route`. `codes`: room for the bases'
     /// codes, and the bases packed, as they are and reverse complemented.
-    fn piece(&self, seq: &[u8], codes: &mut Packed, tagged: &mut Vec<u8>, sizes: &mut [u64], route: &mut Vec<u8>) {
+    /// The key of an m-mer, `canon` (canonical) or with `rc` its reverse
+    /// complement in the sequence: its hash, then `rc`. Distinct m-mers'
+    /// keys never tie, and a window's least key gives its minimizer and
+    /// that minimizer's strand.
+    #[inline(always)]
+    fn key(canon: u64, rc: bool) -> u64 {
+        ((mmer_hash(canon as u32) as u64) << 1) | rc as u64
+    }
+
+
+    /// Cuts `seq` into super-mers (k-mers with the same least m-mer key,
+    /// at most [`MAX_N`]), appending their records, each after its bin
+    /// (u16), to `tagged` and their bins and gaps to `route`.
+    fn piece(&self, seq: &[u8], pk: &mut Packed, tagged: &mut Vec<u8>, sizes: &mut [u64], route: &mut Vec<u8>) {
         let (k, m) = (self.k, self.m);
         if seq.len() < k {
             return;
         }
-        codes.load(seq);
-        let codes = &*codes;
+        pk.load(seq);
+        let pk = &mut *pk;
+        let (w, nk) = (k - m + 1, seq.len() - k + 1);
         let mmask = (1u64 << (2 * m)) - 1;
         let rsh = 2 * (m as u32 - 1);
+        // every m-mer's key (MAX with a non-acgt base), and the least of
+        // the keys from the start of its block of w (van Herk, Gil and
+        // Werman: a window's least is that of its first m-mer's block to
+        // its end and of its last m-mer's block to it)
+        let (keys, pre, suf) = (&mut pk.keys, &mut pk.pre, &mut pk.suf);
+        let nm = seq.len() - m + 1;
+        keys.resize(nm, 0);
+        pre.resize(nm, 0);
         let (mut fwd, mut rev, mut run) = (0u64, 0u64, 0usize);
-        // the hash of the m-mer starting at s, at s & 63, and in bit s & 63
-        // whether it is its reverse complement's
-        let mut hs = [0u64; 64];
-        let mut rcs = 0u64;
-        let (mut mval, mut mpos, mut live) = (0u64, 0usize, false);
-        // the super-mer so far: first k-mer, k-mers, minimizer, flipped
-        let mut cur: Option<(usize, usize, u64, bool)> = None;
-        let mut gap = 0usize;
-        for (j, &c) in codes.codes.iter().enumerate() {
+        for &c in &pk.codes[..m - 1] {
             let c = c as u64;
+            run = if c > 3 { 0 } else { run + 1 };
+            fwd = ((fwd << 2) | (c & 3)) & mmask;
+            rev = (rev >> 2) | ((3 ^ (c & 3)) << rsh);
+        }
+        let (mut least, mut t) = (u64::MAX, 0usize);
+        for ((&c, kx), px) in pk.codes[m - 1..].iter().zip(keys.iter_mut()).zip(pre.iter_mut()) {
+            let c = c as u64;
+            run = if c > 3 { 0 } else { run + 1 };
+            fwd = ((fwd << 2) | (c & 3)) & mmask;
+            rev = (rev >> 2) | ((3 ^ (c & 3)) << rsh);
+            let rc = rev < fwd;
+            let key = if run >= m { Split::key(if rc { rev } else { fwd }, rc) } else { u64::MAX };
+            *kx = key;
+            least = if t == 0 { key } else { least.min(key) };
+            *px = least;
+            t += 1;
+            if t == w {
+                t = 0;
+            }
+        }
+        // the least from each m-mer to the end of its block
+        suf.clear();
+        suf.resize(keys.len(), 0);
+        for (sb, kb) in suf.chunks_mut(w).zip(keys.chunks(w)) {
+            let mut least = u64::MAX;
+            for (x, &y) in sb.iter_mut().zip(kb).rev() {
+                least = least.min(y);
+                *x = least;
+            }
+        }
+        let pk = &*pk;
+        let (codes, pre, suf) = (&pk.codes, &pk.pre, &pk.suf);
+        // 1 + the last non-acgt base so far
+        let mut bad = 0usize;
+        for (j, &c) in codes[..k - 1].iter().enumerate() {
             if c > 3 {
-                run = 0;
-            } else {
-                run += 1;
-                fwd = ((fwd << 2) | c) & mmask;
-                rev = (rev >> 2) | ((3 - c) << rsh);
-                if run >= m {
-                    let s = (j + 1 - m) & 63;
-                    let rc = rev < fwd;
-                    hs[s] = mmer_hash(if rc { rev } else { fwd });
-                    rcs = (rcs & !(1u64 << s)) | ((rc as u64) << s);
-                }
+                bad = j + 1;
             }
-            if j + 1 < k {
-                continue;
+        }
+        // the super-mer so far: first k-mer, k-mers, key
+        let mut cur: Option<(usize, usize, u64)> = None;
+        let mut gap = 0usize;
+        for (i, ((&c, &s), &p)) in codes[k - 1..].iter().zip(&suf[..nk]).zip(&pre[w - 1..w - 1 + nk]).enumerate() {
+            if c > 3 {
+                bad = i + k;
             }
-            let i = j + 1 - k;
-            if run < k {
+            if bad > i {
                 if let Some(c) = cur.take() {
-                    self.emit(codes, c, tagged, sizes, route);
+                    self.emit(pk, c, tagged, sizes, route);
                 }
                 gap += 1;
-                live = false;
                 continue;
             }
             if gap > 0 {
                 push_gap(route, gap);
                 gap = 0;
             }
-            // the window of m-mers starting at i ..= s
-            let s = j + 1 - m;
-            if !live || mpos < i {
-                mval = u64::MAX;
-                for t in i..=s {
-                    let h = hs[t & 63];
-                    if h <= mval {
-                        mval = h;
-                        mpos = t;
-                    }
-                }
-                live = true;
-            } else {
-                let h = hs[s & 63];
-                if h <= mval {
-                    mval = h;
-                    mpos = s;
-                }
-            }
+            let v = s.min(p);
             match &mut cur {
-                Some((_, n, v, _)) if *v == mval && *n < MAX_N => *n += 1,
+                Some((_, n, key)) if *key == v && *n < MAX_N => *n += 1,
                 _ => {
                     if let Some(c) = cur.take() {
-                        self.emit(codes, c, tagged, sizes, route);
+                        self.emit(pk, c, tagged, sizes, route);
                     }
-                    cur = Some((i, 1, mval, (rcs >> (mpos & 63)) & 1 == 1));
+                    cur = Some((i, 1, v));
                 }
             }
         }
         if let Some(c) = cur.take() {
-            self.emit(codes, c, tagged, sizes, route);
+            self.emit(pk, c, tagged, sizes, route);
         }
         if gap > 0 {
             push_gap(route, gap);
@@ -354,8 +399,10 @@ impl Split {
     }
 
     #[inline]
-    fn emit(&self, codes: &Packed, (i, n, v, flip): (usize, usize, u64, bool), tagged: &mut Vec<u8>, sizes: &mut [u64], route: &mut Vec<u8>) {
-        let bin = self.bin_of(v);
+    fn emit(&self, codes: &Packed, (i, n, key): (usize, usize, u64), tagged: &mut Vec<u8>, sizes: &mut [u64], route: &mut Vec<u8>) {
+        let flip = key & 1 == 1;
+        // (the hash of the minimizer, a function of it)
+        let bin = self.bin_of(key >> 1);
         tagged.extend_from_slice(&bin.to_le_bytes());
         tagged.push(((flip as u8) << 7) | n as u8);
         let nb = n + self.k - 1;
@@ -372,21 +419,33 @@ impl Split {
     /// after bin, and their route. `keep`: the batch's first record goes on
     /// from the last batch, whose last `keep` bases it repeats; `cut`: its
     /// last record goes on in the next.
-    fn chunk(&self, s: &Sequences, rs: Range<usize>, keep: Option<usize>, cut: bool, sm: &Temp, rt: Option<&Temp>) -> Result<Chunk> {
+    /// (With buffers from `bufs`, given back when done.)
+    #[allow(clippy::too_many_arguments)]
+    fn chunk(&self, s: &Sequences, rs: Range<usize>, keep: Option<usize>, cut: bool, sm: &Temp, rt: Option<&Temp>, bufs: &Mutex<Vec<ChunkBufs>>) -> Result<Chunk> {
+        let mut b = bufs.lock().unwrap().pop().unwrap_or_default();
+        let res = self.chunk_with(s, rs, keep, cut, sm, rt, &mut b);
+        bufs.lock().unwrap().push(b);
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn chunk_with(&self, s: &Sequences, rs: Range<usize>, keep: Option<usize>, cut: bool, sm: &Temp, rt: Option<&Temp>, bufs: &mut ChunkBufs) -> Result<Chunk> {
         let nb = self.bins();
         let bases: usize = rs.clone().map(|r| s.get(r).len()).sum();
+        let ChunkBufs { pk: codes, tagged, route, recs } = bufs;
         // records take about a byte a base at k >= 40 (super-mers of ~(k - 11) / 2
         // k-mers), more at small k
-        let mut tagged = Vec::with_capacity(bases + bases / 2 + 64);
+        tagged.clear();
+        tagged.reserve(bases + bases / 2 + 64);
         let mut sizes = vec![0u64; nb];
-        let mut route = Vec::with_capacity(bases / 8 + 64);
-        let mut codes = Packed::default();
+        route.clear();
+        route.reserve(bases / 8 + 64);
         for r in rs {
             let seq = s.get(r);
             let repeat = if r == 0 { keep.unwrap_or(0) } else { 0 };
             let goes_on = cut && r + 1 == s.len();
-            put_varint(&mut route, (((seq.len() - repeat) as u64) << 1) | goes_on as u64);
-            self.piece(seq, &mut codes, &mut tagged, &mut sizes, &mut route);
+            put_varint(route, (((seq.len() - repeat) as u64) << 1) | goes_on as u64);
+            self.piece(seq, codes, tagged, &mut sizes, route);
             route.extend_from_slice(&END.to_le_bytes());
         }
         // the records in bin order
@@ -396,7 +455,8 @@ impl Split {
             at.push(total);
             total += x as usize;
         }
-        let mut recs = vec![0u8; total];
+        recs.clear();
+        recs.resize(total, 0);
         let mut kmers = vec![0u32; nb];
         let mut i = 0;
         while i < tagged.len() {
@@ -408,49 +468,81 @@ impl Split {
             at[b] += l;
             i += 2 + l;
         }
-        drop(tagged);
-        let sm_off = sm.append(&recs)?;
+        let sm_off = sm.append(recs)?;
         let route_off = match rt {
-            Some(rt) => rt.append(&route)?,
+            Some(rt) => rt.append(route)?,
             None => 0,
         };
         Ok(Chunk { sm_off, lens: sizes.iter().map(|&x| x as u32).collect(), route_off, route_len: route.len() as u64, kmers })
     }
 }
 
+/// A thread's buffers for [`Split::chunk`], kept from chunk to chunk.
+#[derive(Default)]
+struct ChunkBufs {
+    pk: Packed,
+    tagged: Vec<u8>,
+    route: Vec<u8>,
+    recs: Vec<u8>,
+}
+
 /// A sequence's base codes (4 for a non-acgt base), and its bases packed
 /// four to a byte from the top bits, as they are and reverse complemented
-/// (non-acgt bases as any), each followed by 16 zero bytes.
+/// (non-acgt bases as any), each followed by 16 zero bytes; and room for
+/// its m-mers' keys.
 #[derive(Default)]
 struct Packed {
     codes: Vec<u8>,
     fwd: Vec<u8>,
     rc: Vec<u8>,
+    keys: Vec<u64>,
+    pre: Vec<u64>,
+    suf: Vec<u64>,
 }
 
 impl Packed {
     fn load(&mut self, seq: &[u8]) {
         self.codes.clear();
         self.codes.extend(seq.iter().map(|&b| ENCODE[b as usize]));
-        fn put(v: &mut Vec<u8>, it: impl Iterator<Item = u8>) {
-            v.clear();
-            let (mut b, mut t) = (0u8, 0u32);
-            for c in it {
-                b |= (c & 3) << (6 - 2 * t);
-                t += 1;
-                if t == 4 {
-                    v.push(b);
-                    b = 0;
-                    t = 0;
-                }
-            }
-            if t > 0 {
-                v.push(b);
-            }
-            v.extend_from_slice(&[0; 16]);
+        let (codes, n) = (&self.codes, self.codes.len());
+        // four codes (the first in the low byte) to a byte, the first in
+        // its top bits; and four complemented, the last in the top bits
+        let fwd4 = |x: u32| {
+            let x = x & 0x0303_0303;
+            ((x << 6) | (x >> 4) | (x >> 14) | (x >> 24)) as u8
+        };
+        let rc4 = |x: u32| {
+            let x = !x & 0x0303_0303;
+            ((x >> 18) | (x >> 12) | (x >> 6) | x) as u8
+        };
+        let f = &mut self.fwd;
+        f.clear();
+        f.reserve(n / 4 + 17);
+        let mut it = codes.chunks_exact(4);
+        f.extend((&mut it).map(|q| fwd4(u32::from_le_bytes([q[0], q[1], q[2], q[3]]))));
+        let tail = it.remainder();
+        if !tail.is_empty() {
+            let mut q = [0u8; 4];
+            q[..tail.len()].copy_from_slice(tail);
+            // (bases past the end as a)
+            f.push(fwd4(u32::from_le_bytes(q)) & (0xffu8 << (2 * (4 - tail.len()))));
         }
-        put(&mut self.fwd, self.codes.iter().copied());
-        put(&mut self.rc, self.codes.iter().rev().map(|&c| 3 ^ c));
+        f.extend_from_slice(&[0; 16]);
+        let r = &mut self.rc;
+        r.clear();
+        r.reserve(n / 4 + 17);
+        let mut it = codes.rchunks_exact(4);
+        r.extend((&mut it).map(|q| rc4(u32::from_le_bytes([q[0], q[1], q[2], q[3]]))));
+        let tail = it.remainder();
+        if !tail.is_empty() {
+            // the first bases, the last of the reverse complement
+            let mut b = 0u8;
+            for (t, &c) in tail.iter().rev().enumerate() {
+                b |= ((3 ^ c) & 3) << (6 - 2 * t);
+            }
+            r.push(b);
+        }
+        r.extend_from_slice(&[0; 16]);
     }
 }
 
@@ -544,6 +636,7 @@ fn split_files<P: AsRef<Path>>(sp: &Split, p: &Params, pool: &rayon::ThreadPool,
     let mut kmers = vec![0u64; sp.bins()];
     let mut tally = Tally::default();
     let mut keep: Option<usize> = None;
+    let bufs = Mutex::new(Vec::new());
     let mut take = |s: &Sequences, cut: bool| -> Result<()> {
         tally.note(s, cut, overlap);
         let mut ranges = Vec::new();
@@ -560,7 +653,7 @@ fn split_files<P: AsRef<Path>>(sp: &Split, p: &Params, pool: &rayon::ThreadPool,
             ranges.push(a..s.len());
         }
         let k0 = keep;
-        let done: Vec<Chunk> = pool.install(|| ranges.into_par_iter().map(|rs| sp.chunk(s, rs, k0, cut, sm, rt)).collect::<Result<_>>())?;
+        let done: Vec<Chunk> = pool.install(|| ranges.into_par_iter().map(|rs| sp.chunk(s, rs, k0, cut, sm, rt, &bufs)).collect::<Result<_>>())?;
         for mut c in done {
             for (t, &x) in kmers.iter_mut().zip(&c.kmers) {
                 *t += x as u64;
@@ -768,8 +861,9 @@ impl<C: Code> Scratch<C> {
 
     /// Counts the k-mers of the distinct super-mers, each weighted by its
     /// occurrences: every slot's profile value goes to `prof`, the counts
-    /// to the histogram and, in order, to `keys`/`counts` if given.
-    fn count(&mut self, sp: &Split, mut out: Option<(&mut Vec<C>, &mut Vec<u16>)>) {
+    /// to the histogram and, in order, to `keys`/`counts` if given, those
+    /// at least the count given. Returns the distinct k-mers.
+    fn count(&mut self, sp: &Split, mut out: Option<(&mut Sorted<C>, u16)>) -> u64 {
         let k = sp.k;
         let nu = self.uoff.len();
         self.first.clear();
@@ -816,6 +910,7 @@ impl<C: Code> Scratch<C> {
         }
         self.prof.clear();
         self.prof.resize(ns, 0);
+        let mut distinct = 0u64;
         for b in 0..nsb {
             let sl = &mut self.pairs[bounds[b] as usize..bounds[b + 1] as usize];
             sl.sort_unstable_by_key(|p| p.x);
@@ -832,16 +927,22 @@ impl<C: Code> Scratch<C> {
                     self.prof[p.slot as usize] = c;
                 }
                 self.hist[c as usize] += 1;
+                distinct += 1;
                 if c == MAX_COUNT {
                     self.clipped += n;
                 }
-                if let Some((ks, cs)) = &mut out {
-                    ks.push(x);
-                    cs.push(c);
+                if let Some((s, least)) = &mut out {
+                    if c >= *least {
+                        s.keys.push(x);
+                        s.counts.push(c);
+                    } else {
+                        s.dropped[(x >> (kbits - 8)).index()] += 1;
+                    }
                 }
                 a = e;
             }
         }
+        distinct
     }
 
     /// Encodes each distinct super-mer's profile, as stored and reversed
@@ -925,11 +1026,15 @@ struct Sorted<C> {
     keys: Vec<C>,
     counts: Vec<u16>,
     bounds: Vec<u32>,
+    /// distinct k-mers, those under the table's least count too
+    distinct: u64,
+    /// those under it, by first byte (the table's parts are split by all)
+    dropped: Vec<u64>,
 }
 
 impl<C: Code> Sorted<C> {
     fn new() -> Sorted<C> {
-        Sorted { keys: Vec::new(), counts: Vec::new(), bounds: Vec::new() }
+        Sorted { keys: Vec::new(), counts: Vec::new(), bounds: Vec::new(), distinct: 0, dropped: vec![0; 256] }
     }
 
     /// Notes where the windows of `tb` bits start, the counts all in.
@@ -992,7 +1097,7 @@ impl<'a, C: Code> Bins<'a, C> {
             }
             let sum = raw;
             let whole = b0 == 0 && b1 == nb;
-            let sorted = self.group(b0..b1, sm, fr, &mut frags[b0..b1], table.is_some())?;
+            let sorted = self.group(b0..b1, sm, fr, &mut frags[b0..b1], table.as_ref().map(|t| t.min_count))?;
             if let Some(t) = table.as_deref_mut() {
                 // (the counts are copied in window order before the bins' go)
                 let held: u64 = sorted.iter().map(|s| s.keys.len() as u64 * per).sum();
@@ -1016,7 +1121,9 @@ impl<'a, C: Code> Bins<'a, C> {
     }
 
     /// Reads bins `bs`' super-mers and counts them, a bin a thread.
-    fn group(&self, bs: Range<usize>, sm: &Temp, fr: Option<&Temp>, frags: &mut [Frags], sorted: bool) -> Result<Vec<Sorted<C>>> {
+    /// With `sorted` (the table's least count), also returns the bins'
+    /// counts in order.
+    fn group(&self, bs: Range<usize>, sm: &Temp, fr: Option<&Temp>, frags: &mut [Frags], sorted: Option<u16>) -> Result<Vec<Sorted<C>>> {
         let (b0, b1) = (bs.start, bs.end);
         let nb = b1 - b0;
         let nc = self.chunks.len();
@@ -1061,9 +1168,10 @@ impl<'a, C: Code> Bins<'a, C> {
                     &buf[o..o + self.chunks[c].lens[b] as usize]
                 });
                 sc.dedup(self.sp, segs, self.bytes[b] as usize);
-                let mut s = sorted.then(Sorted::new);
-                sc.count(self.sp, s.as_mut().map(|s| (&mut s.keys, &mut s.counts)));
+                let mut s = sorted.map(|_| Sorted::new());
+                let distinct = sc.count(self.sp, s.as_mut().map(|s| (s, sorted.unwrap_or(1).max(1))));
                 if let Some(s) = &mut s {
+                    s.distinct = distinct;
                     s.index(self.sp.k, window_bits(self.sp.k));
                 }
                 let (off, lens) = match fr {
@@ -1106,8 +1214,10 @@ struct TableOut<C> {
     runs: Option<Temp>,
     /// where each group's windows start in `runs` (and its end)
     groups: Vec<Vec<u64>>,
-    /// distinct k-mers so far
+    /// distinct k-mers so far (those under `min_count` too), and those
+    /// under it by first byte
     n: u64,
+    dropped: [u64; 256],
     direct: bool,
     _c: std::marker::PhantomData<C>,
 }
@@ -1115,7 +1225,7 @@ struct TableOut<C> {
 impl<C: Code> TableOut<C> {
     fn new(k: usize, min_count: u16, parts: usize, temp: &Path) -> TableOut<C> {
         let tb = window_bits(k);
-        TableOut { k, min_count, parts, tb, temp: temp.to_path_buf(), runs: None, groups: Vec::new(), n: 0, direct: false, _c: Default::default() }
+        TableOut { k, min_count, parts, tb, temp: temp.to_path_buf(), runs: None, groups: Vec::new(), n: 0, dropped: [0; 256], direct: false, _c: Default::default() }
     }
 
     fn windows(&self) -> usize {
@@ -1168,7 +1278,15 @@ impl<C: Code> TableOut<C> {
             start[w + 1] += start[w];
         }
         let n = start[nw];
-        self.n += n as u64;
+        // (the table's index is sized from all distinct k-mers, as counting
+        // k-mer by k-mer does)
+        let distinct: u64 = sorted.iter().map(|s| s.distinct).sum();
+        self.n += distinct;
+        for s in &sorted {
+            for (t, &x) in self.dropped.iter_mut().zip(&s.dropped) {
+                *t += x;
+            }
+        }
         // the bins' counts, window by window, on threads by ranges of windows
         let mut ks = vec![C::default(); n];
         let mut cs = vec![0u16; n];
@@ -1208,7 +1326,8 @@ impl<C: Code> TableOut<C> {
         drop(sorted);
         if whole {
             self.direct = true;
-            let mut out = KtabStream::create(prefix, self.k, self.min_count, self.parts, n as u64)?;
+            let mut out = KtabStream::create(prefix, self.k, self.min_count, self.parts, distinct)?;
+            out.given_also(&self.dropped);
             let enc = out.encoder();
             let chunks: Vec<_> = ranges
                 .par_iter()
@@ -1262,6 +1381,7 @@ impl<C: Code> TableOut<C> {
         }
         let Some(runs) = &self.runs else { return Ok(()) };
         let mut out = KtabStream::create(prefix, self.k, self.min_count, self.parts, self.n)?;
+        out.given_also(&self.dropped);
         let enc = out.encoder();
         let (kb, nw) = (self.kb(), self.windows());
         let eb = (kb + 2) as u64;
@@ -1741,6 +1861,45 @@ mod tests {
                 extract(&pk.rc, len - a - nb, nb, &mut got);
                 assert_eq!(got, want);
             }
+        }
+    }
+
+    /// Times the split's steps on `MMKT_SPLIT_FA` (one thread):
+    /// `cargo test --release --lib split_speed -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn split_speed() {
+        let Some(path) = std::env::var_os("MMKT_SPLIT_FA") else { return };
+        let s = Sequences::read_files_with(&[path], &ReadOptions::default()).unwrap();
+        let bases = s.total_bases() as f64;
+        for k in [48, 64] {
+            let sp = Split::new(k, 12);
+            let mut pk = Packed::default();
+            let t = std::time::Instant::now();
+            for r in 0..s.len() {
+                pk.load(s.get(r));
+            }
+            let load = t.elapsed().as_secs_f64();
+            let (mut tagged, mut sizes, mut route) = (Vec::with_capacity(s.total_bases() * 2), vec![0u64; 4096], Vec::new());
+            let t = std::time::Instant::now();
+            for r in 0..s.len() {
+                sp.piece(s.get(r), &mut pk, &mut tagged, &mut sizes, &mut route);
+            }
+            let piece = t.elapsed().as_secs_f64();
+            let dir = std::env::temp_dir();
+            let (sm, rt) = (Temp::create(&dir, "t").unwrap(), Temp::create(&dir, "t").unwrap());
+            let t = std::time::Instant::now();
+            let c = sp.chunk(&s, 0..s.len(), None, false, &sm, Some(&rt), &Mutex::new(Vec::new())).unwrap();
+            let chunk = t.elapsed().as_secs_f64();
+            eprintln!(
+                "k{k}: load {:.1} piece (incl. load) {:.1} chunk {:.1} ns/base; {:.2} bytes/base, {} super-mers",
+                load * 1e9 / bases,
+                piece * 1e9 / bases,
+                chunk * 1e9 / bases,
+                tagged.len() as f64 / bases,
+                route.len() / 2
+            );
+            drop(c);
         }
     }
 
