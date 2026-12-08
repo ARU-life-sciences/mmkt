@@ -676,6 +676,41 @@ See bottom of this file and `~/hub/projects/mmkt.md`.
   C dependencies need Apple's toolchain to cross-check); CI's macOS
   aarch64 job builds and tests it.
 
+- 2026-12-08: counting through super-mers, as FastK counts with -p
+  (src/smer.rs; MMKT_SMER=1, for count -p and count to disk, any k).
+  The k-mer-at-a-time count is about FastK's whole -p at k >= 40, and the
+  lookups cost more on top, so here only the split goes over every
+  k-mer: reads are cut into super-mers (runs of k-mers with one
+  canonical 13-mer minimizer, least splitmix hash), each turned to its
+  minimizer's strand and put in one of 4096 bins by it, written a 32 Mb
+  chunk at a time to a temporary file, bin after bin, with a route per
+  read (bin of each super-mer, runs of positions with non-acgt k-mers).
+  Then a group of bins at a time (about half --mem: super-mers plus two
+  copies of their counts, guessed at first as every k-mer distinct, then
+  from the ratio seen): a bin's equal super-mers found by hashing, the
+  k-mers of the distinct ones counted weighted by occurrences (sorted in
+  sub-buckets by their top bits), so each bin has its k-mers' full
+  counts; each distinct super-mer's profile encoded once, as stored and
+  reversed, and copied per occurrence in input order (fragments). The
+  bins' sorted counts go to the histogram and, by windows of 12 bits
+  (radix sorted with the count in the word, k <= 62), to the table
+  directly or through a run per group merged at the end. Profiles are
+  put together read by read along the routes, a window of chunks at a
+  time, fragments stitched to the bytes the whole profile encodes to.
+  - Tests: the files equal the lookups' (hist, table parts, profile
+    parts) at k 5-64 with tiny bins/chunks/batches/memory (many groups,
+    reads cut across batches, N runs, short and all-N reads, repeats),
+    with and without a table and profiles; stitching against whole
+    encodings (long runs, 15-bit steps).
+  - Full set k48 -p --mem 12 (Xeon Gold 6226R, node-12-5-4, 7 threads,
+    an early build): 295 s, peak 8.1 GiB; split 115 s (655 thread-s, gzip
+    reading included), bins 107 (501), table 36 (115), profiles 34 (145).
+    Hist, entries (= FastK's) and profiles as before. (The lookups: 1112-
+    1143 s on Xeon Gold 6242; FastK 658.)
+  - At low coverage (20k reads, 0.3x) every k-mer is distinct and
+    nothing is gained: 39 s against the lookups' 35 (-p), count alone 68
+    against 21 before the table merge was reworked.
+
 ## Deliberate differences from FastK
 
 From the review in notes/fastk_review.md (FK-nn / M-n there); results are

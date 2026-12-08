@@ -534,6 +534,7 @@ mod union;
 pub mod windows;
 mod scatter;
 mod seqs;
+mod smer;
 mod table;
 mod util;
 

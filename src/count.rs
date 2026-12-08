@@ -295,6 +295,10 @@ impl Counter {
         let (_, mode) = choose(self.k);
         let opts = self.read_options();
         let table = table.map(|t| TableOptions { threads: self.threads, ..t.clone() });
+        if use_smers(self.k) && !mode.rescan {
+            let p = crate::smer::Params::new(self.k, self.memory, self.temp());
+            return crate::smer::count_profiled(&p, &pool, paths, &opts, prefix, table.as_ref(), None);
+        }
         let ended = if mode.rescan || std::env::var_os("MMKT_STREAM").is_some_and(|v| v == "0") {
             let seqs = Sequences::read_files_with(paths, &opts)?;
             Ended::Counts(pool.install(|| self.in_memory(Input::Owned(seqs)))?)
@@ -411,9 +415,14 @@ impl Counter {
             counts.write_hist(prefix)?;
             Ok(counts.hist)
         };
+        // through super-mers the input is read once, stdin too
+        let (_, mode) = choose(self.k);
+        if use_smers(self.k) && !mode.rescan && std::env::var_os("MMKT_PROFILE_HELD").is_none() {
+            let p = crate::smer::Params::new(self.k, self.memory, self.temp());
+            return crate::smer::count_profiled(&p, &self.pool()?, paths, &self.read_options(), prefix, table.as_ref(), Some(opts.parts));
+        }
         // stdin cannot be read twice; MMKT_PROFILE_HELD (for comparisons)
         // profiles against the counts held in memory, as before 2026-12
-        let (_, mode) = choose(self.k);
         let whole = mode.rescan || std::env::var_os("MMKT_STREAM").is_some_and(|v| v == "0");
         if whole || paths.iter().any(|p| p.as_ref() == Path::new("-")) || std::env::var_os("MMKT_PROFILE_HELD").is_some() {
             return held(self.count_files_profiled(paths, prefix, opts)?);
@@ -2404,6 +2413,12 @@ impl Budget {
         let w = words as u64;
         Budget { total: usize::MAX, round: w, batch: words, fill: w, hash_fill: (HASH_FILL / word) as u64 }
     }
+}
+
+/// Whether a count with profiles goes through super-mers ([`crate::smer`]):
+/// `MMKT_SMER=1` or `0`; by default not yet.
+fn use_smers(_k: usize) -> bool {
+    std::env::var_os("MMKT_SMER").is_some_and(|v| v == "1")
 }
 
 /// The words k-mers are stored in, and the [`Mode`] (from the environment

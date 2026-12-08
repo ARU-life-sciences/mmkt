@@ -1,0 +1,1769 @@
+//! Counting with profiles through super-mers, as FastK counts with `-p`
+//! (what [`Counter::count_files_profiled_to`](crate::Counter::count_files_profiled_to)
+//! runs at k >= 40, `MMKT_SMER`).
+//!
+//! Counting k-mer by k-mer costs about what FastK's whole `-p` costs at
+//! k >= 40, and looking every k-mer of the input up again to profile it
+//! costs more. Here, as in FastK, only the first step goes over every
+//! k-mer:
+//! 1. split: every sequence is cut into super-mers, runs of k-mers that
+//!    share a minimizer (the canonical m-mer of least hash in the k-mer).
+//!    Each is turned to its minimizer's strand and put in one of 4096 bins
+//!    by its minimizer, so that every occurrence of a k-mer, on either
+//!    strand, lands in the same bin. A chunk of input at a time is written
+//!    to a temporary file, bin after bin, with its route: for each read,
+//!    the bin of each super-mer in turn, and the runs of k-mers that touch
+//!    a non-acgt base.
+//! 2. bins, as many at a time as the memory allows: a bin's equal
+//!    super-mers are found (a hash table) and the k-mers of the distinct
+//!    ones counted, each weighted by its super-mer's occurrences, which
+//!    gives the bin's k-mers their counts in full. Each distinct
+//!    super-mer's profile is encoded once and copied for each occurrence,
+//!    in input order (its fragments). The bin's counts, in order, go to the
+//!    histogram and, merged with the other bins', to the table.
+//! 3. the table is merged from the groups of bins, and the profiles put
+//!    together read by read from the fragments, in the order the routes
+//!    give.
+
+use std::fs::File;
+use std::ops::Range;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use rayon::prelude::*;
+
+use crate::error::IoContext;
+use crate::fastk::ktab::KtabStream;
+use crate::hist::{Histogram, MAX_COUNT};
+use crate::kmer::{with_code, Code, ENCODE};
+use crate::profile::{PartWriter, encode_profile};
+use crate::scatter::Phases;
+use crate::seqs::{Batcher, Sequences, Tally};
+use crate::{Error, ReadOptions, Result, TableOptions};
+
+/// Most k-mers in a super-mer (7 bits of its record's first byte).
+const MAX_N: usize = 127;
+/// Length of the minimizers (odd, so no m-mer is its own reverse complement).
+const M_LEN: usize = 13;
+/// Route tokens: a bin below `GAP`; `GAP | (n - 1)` for `n` positions
+/// with no k-mer; `END` after a piece of a read.
+const GAP: u16 = 0x8000;
+const MAX_GAP: usize = 0x7fff;
+const END: u16 = 0xffff;
+
+/// How the engine runs (all but `k` set from the environment, for tests
+/// and comparisons).
+#[derive(Clone, Debug)]
+pub(crate) struct Params {
+    pub(crate) k: usize,
+    pub(crate) memory: usize,
+    pub(crate) temp: PathBuf,
+    /// bins are `1 << bbits` (1 to 15 bits)
+    pub(crate) bbits: u32,
+    /// bases per chunk of input (the unit the files are written in)
+    pub(crate) chunk: usize,
+    /// bases per batch read
+    pub(crate) batch: usize,
+}
+
+impl Params {
+    /// The engine's settings for `k` within `memory`, temporary files in
+    /// `temp`: 4096 bins, chunks of 32 Mb, batches of an eighth of the
+    /// memory (64 Mb to 1 Gb). `MMKT_SMER_BITS`, `MMKT_SMER_CHUNK` and
+    /// `MMKT_SMER_BATCH` change them.
+    pub(crate) fn new(k: usize, memory: usize, temp: PathBuf) -> Params {
+        let env = |v: &str, d: usize| std::env::var(v).ok().and_then(|s| s.parse().ok()).unwrap_or(d);
+        Params {
+            k,
+            memory,
+            temp,
+            bbits: env("MMKT_SMER_BITS", 12).clamp(1, 15) as u32,
+            chunk: env("MMKT_SMER_CHUNK", 32 << 20).max(1),
+            batch: env("MMKT_SMER_BATCH", (memory / 8).clamp(64 << 20, 1 << 30)).max(1),
+        }
+    }
+}
+
+/// Counts the k-mers of `paths` and writes their histogram, their table
+/// if `table` is given, and with `profiles` (parts) every read's profile,
+/// as [`Counter::count_files_profiled_to`](crate::Counter::count_files_profiled_to)
+/// and [`Counter::count_files_to`](crate::Counter::count_files_to) do, on
+/// `pool`.
+pub(crate) fn count_profiled<P: AsRef<Path>>(
+    p: &Params,
+    pool: &rayon::ThreadPool,
+    paths: &[P],
+    read: &ReadOptions,
+    prefix: &Path,
+    table: Option<&TableOptions>,
+    profiles: Option<usize>,
+) -> Result<Histogram> {
+    with_code!(p.k, C => run::<C, P>(p, pool, paths, read, prefix, table, profiles))
+}
+
+fn run<C: Code, P: AsRef<Path>>(
+    p: &Params,
+    pool: &rayon::ThreadPool,
+    paths: &[P],
+    read: &ReadOptions,
+    prefix: &Path,
+    table: Option<&TableOptions>,
+    profiles: Option<usize>,
+) -> Result<Histogram> {
+    let k = p.k;
+    let mut ph = Phases::new();
+    let sp = Split::new(k, p.bbits);
+    let sm = Temp::create(&p.temp, "smer")?;
+    let rt = profiles.map(|_| Temp::create(&p.temp, "route")).transpose()?;
+    let (chunks, tally, kmers) = split_files(&sp, p, pool, paths, read, &sm, rt.as_ref())?;
+    ph.mark("s:split");
+
+    let fr = profiles.map(|_| Temp::create(&p.temp, "frag")).transpose()?;
+    let mut tables = table.map(|t| TableOut::<C>::new(k, t.min_count, t.parts, &p.temp));
+    let mut bins = Bins::<C>::new(&sp, &chunks, kmers);
+    let (hist, frags) = pool.install(|| bins.count(p, &sm, fr.as_ref(), prefix, tables.as_mut()))?;
+    drop(sm);
+    ph.mark("s:bins");
+    if let Some(t) = tables {
+        pool.install(|| t.finish(prefix))?;
+        ph.mark("s:table");
+    }
+
+    if let (Some(parts), Some(fr), Some(rt)) = (profiles, &fr, &rt) {
+        let mut w = PartWriter::new(prefix, k, parts, tally.records, tally.bases)?;
+        pool.install(|| assemble(&sp, p, &chunks, &frags, fr, rt, &mut w))?;
+        w.finish()?;
+        ph.mark("s:prof");
+    }
+    hist.write(prefix)?;
+    Ok(hist)
+}
+
+// ---------------------------------------------------------------------
+// temporary files
+
+/// A temporary file, nameless from the moment it is made, written at its
+/// end from any thread.
+struct Temp {
+    file: File,
+    path: PathBuf,
+    end: AtomicU64,
+}
+
+impl Temp {
+    fn create(dir: &Path, what: &str) -> Result<Temp> {
+        let pid = std::process::id();
+        for i in 0..1000 {
+            let path = dir.join(format!(".mmkt-{what}.{pid}.{i}"));
+            match std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path) {
+                Ok(file) => {
+                    // the open file keeps its space until it is closed
+                    let _ = std::fs::remove_file(&path);
+                    return Ok(Temp { file, path, end: AtomicU64::new(0) });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(Error::io(&path, e)),
+            }
+        }
+        Err(Error::Invalid(format!("cannot make a temporary file in {}: too many there already", dir.display())))
+    }
+
+    /// Writes `b` after what has been written; returns where.
+    fn append(&self, b: &[u8]) -> Result<u64> {
+        let off = self.end.fetch_add(b.len() as u64, Relaxed);
+        self.file.write_all_at(b, off).at(&self.path)?;
+        Ok(off)
+    }
+
+    fn read(&self, off: u64, out: &mut [u8]) -> Result<()> {
+        self.file.read_exact_at(out, off).at(&self.path)
+    }
+}
+
+// ---------------------------------------------------------------------
+// hashing
+
+/// A bijection of `u64` (splitmix64's finish).
+#[inline(always)]
+fn mix(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// The order of canonical m-mers: distinct m-mers never tie.
+#[inline(always)]
+fn mmer_hash(x: u64) -> u64 {
+    mix(x.wrapping_add(0x9e37_79b9_7f4a_7c15))
+}
+
+/// A record's hash, its orientation bit left out.
+#[inline]
+fn record_hash(r: &[u8]) -> u64 {
+    let mut h = ((r[0] & 0x7f) as u64) ^ ((r.len() as u64) << 8) ^ 0x243f_6a88_85a3_08d3;
+    let mut it = r[1..].chunks_exact(8);
+    for x in &mut it {
+        h = (h ^ u64::from_le_bytes(x.try_into().unwrap())).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(27);
+    }
+    let rest = it.remainder();
+    if !rest.is_empty() {
+        let mut t = [0u8; 8];
+        t[..rest.len()].copy_from_slice(rest);
+        h = (h ^ u64::from_le_bytes(t)).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(27);
+    }
+    mix(h)
+}
+
+// ---------------------------------------------------------------------
+// 1. split
+
+/// How sequences are cut into super-mers.
+#[derive(Clone, Copy, Debug)]
+struct Split {
+    k: usize,
+    m: usize,
+    bbits: u32,
+}
+
+/// A chunk of input as written: its super-mers, bin after bin (`lens[b]`
+/// bytes of bin `b`), and its route.
+struct Chunk {
+    sm_off: u64,
+    lens: Vec<u32>,
+    route_off: u64,
+    route_len: u64,
+    /// k-mers in each bin (summed over the chunks once split, then empty)
+    kmers: Vec<u32>,
+}
+
+impl Split {
+    fn new(k: usize, bbits: u32) -> Split {
+        let m = M_LEN.min(k);
+        Split { k, m, bbits }
+    }
+
+    fn bins(&self) -> usize {
+        1 << self.bbits
+    }
+
+    /// Bytes of the record of a super-mer of `n` k-mers: a byte with `n`
+    /// (and in its top bit whether it is the reverse complement of the
+    /// input), then its `n + k - 1` bases, four to a byte, the first in the
+    /// top bits.
+    #[inline(always)]
+    fn rec_len(&self, n: usize) -> usize {
+        1 + (n + self.k + 2) / 4
+    }
+
+    #[inline(always)]
+    fn bin_of(&self, minimizer: u64) -> u16 {
+        (mix(minimizer ^ 0x5851_f42d_4c95_7f2d) >> (64 - self.bbits)) as u16
+    }
+
+    /// Cuts `seq` into super-mers: each is appended to `tagged` as its bin
+    /// (2 bytes) then its record, its record's bytes are added to
+    /// `sizes[bin]`, and its bin, or a run of positions whose k-mers touch
+    /// a non-acgt base, is added to `route`. `codes`: room for the bases'
+    /// codes, and the bases packed, as they are and reverse complemented.
+    fn piece(&self, seq: &[u8], codes: &mut Packed, tagged: &mut Vec<u8>, sizes: &mut [u64], route: &mut Vec<u8>) {
+        let (k, m) = (self.k, self.m);
+        if seq.len() < k {
+            return;
+        }
+        codes.load(seq);
+        let codes = &*codes;
+        let mmask = (1u64 << (2 * m)) - 1;
+        let rsh = 2 * (m as u32 - 1);
+        let (mut fwd, mut rev, mut run) = (0u64, 0u64, 0usize);
+        // the hash of the m-mer starting at s, at s & 63, and in bit s & 63
+        // whether it is its reverse complement's
+        let mut hs = [0u64; 64];
+        let mut rcs = 0u64;
+        let (mut mval, mut mpos, mut live) = (0u64, 0usize, false);
+        // the super-mer so far: first k-mer, k-mers, minimizer, flipped
+        let mut cur: Option<(usize, usize, u64, bool)> = None;
+        let mut gap = 0usize;
+        for (j, &c) in codes.codes.iter().enumerate() {
+            let c = c as u64;
+            if c > 3 {
+                run = 0;
+            } else {
+                run += 1;
+                fwd = ((fwd << 2) | c) & mmask;
+                rev = (rev >> 2) | ((3 - c) << rsh);
+                if run >= m {
+                    let s = (j + 1 - m) & 63;
+                    let rc = rev < fwd;
+                    hs[s] = mmer_hash(if rc { rev } else { fwd });
+                    rcs = (rcs & !(1u64 << s)) | ((rc as u64) << s);
+                }
+            }
+            if j + 1 < k {
+                continue;
+            }
+            let i = j + 1 - k;
+            if run < k {
+                if let Some(c) = cur.take() {
+                    self.emit(codes, c, tagged, sizes, route);
+                }
+                gap += 1;
+                live = false;
+                continue;
+            }
+            if gap > 0 {
+                push_gap(route, gap);
+                gap = 0;
+            }
+            // the window of m-mers starting at i ..= s
+            let s = j + 1 - m;
+            if !live || mpos < i {
+                mval = u64::MAX;
+                for t in i..=s {
+                    let h = hs[t & 63];
+                    if h <= mval {
+                        mval = h;
+                        mpos = t;
+                    }
+                }
+                live = true;
+            } else {
+                let h = hs[s & 63];
+                if h <= mval {
+                    mval = h;
+                    mpos = s;
+                }
+            }
+            match &mut cur {
+                Some((_, n, v, _)) if *v == mval && *n < MAX_N => *n += 1,
+                _ => {
+                    if let Some(c) = cur.take() {
+                        self.emit(codes, c, tagged, sizes, route);
+                    }
+                    cur = Some((i, 1, mval, (rcs >> (mpos & 63)) & 1 == 1));
+                }
+            }
+        }
+        if let Some(c) = cur.take() {
+            self.emit(codes, c, tagged, sizes, route);
+        }
+        if gap > 0 {
+            push_gap(route, gap);
+        }
+    }
+
+    #[inline]
+    fn emit(&self, codes: &Packed, (i, n, v, flip): (usize, usize, u64, bool), tagged: &mut Vec<u8>, sizes: &mut [u64], route: &mut Vec<u8>) {
+        let bin = self.bin_of(v);
+        tagged.extend_from_slice(&bin.to_le_bytes());
+        tagged.push(((flip as u8) << 7) | n as u8);
+        let nb = n + self.k - 1;
+        if flip {
+            extract(&codes.rc, codes.codes.len() - i - nb, nb, tagged);
+        } else {
+            extract(&codes.fwd, i, nb, tagged);
+        }
+        sizes[bin as usize] += self.rec_len(n) as u64;
+        route.extend_from_slice(&bin.to_le_bytes());
+    }
+
+    /// Cuts records `rs` of a batch into super-mers and writes them, bin
+    /// after bin, and their route. `keep`: the batch's first record goes on
+    /// from the last batch, whose last `keep` bases it repeats; `cut`: its
+    /// last record goes on in the next.
+    fn chunk(&self, s: &Sequences, rs: Range<usize>, keep: Option<usize>, cut: bool, sm: &Temp, rt: Option<&Temp>) -> Result<Chunk> {
+        let nb = self.bins();
+        let bases: usize = rs.clone().map(|r| s.get(r).len()).sum();
+        // records take about a byte a base at k >= 40 (super-mers of ~(k - 11) / 2
+        // k-mers), more at small k
+        let mut tagged = Vec::with_capacity(bases + bases / 2 + 64);
+        let mut sizes = vec![0u64; nb];
+        let mut route = Vec::with_capacity(bases / 8 + 64);
+        let mut codes = Packed::default();
+        for r in rs {
+            let seq = s.get(r);
+            let repeat = if r == 0 { keep.unwrap_or(0) } else { 0 };
+            let goes_on = cut && r + 1 == s.len();
+            put_varint(&mut route, (((seq.len() - repeat) as u64) << 1) | goes_on as u64);
+            self.piece(seq, &mut codes, &mut tagged, &mut sizes, &mut route);
+            route.extend_from_slice(&END.to_le_bytes());
+        }
+        // the records in bin order
+        let mut at = Vec::with_capacity(nb);
+        let mut total = 0usize;
+        for &x in &sizes {
+            at.push(total);
+            total += x as usize;
+        }
+        let mut recs = vec![0u8; total];
+        let mut kmers = vec![0u32; nb];
+        let mut i = 0;
+        while i < tagged.len() {
+            let b = u16::from_le_bytes([tagged[i], tagged[i + 1]]) as usize;
+            let n = (tagged[i + 2] & 0x7f) as usize;
+            kmers[b] += n as u32;
+            let l = self.rec_len(n);
+            recs[at[b]..at[b] + l].copy_from_slice(&tagged[i + 2..i + 2 + l]);
+            at[b] += l;
+            i += 2 + l;
+        }
+        drop(tagged);
+        let sm_off = sm.append(&recs)?;
+        let route_off = match rt {
+            Some(rt) => rt.append(&route)?,
+            None => 0,
+        };
+        Ok(Chunk { sm_off, lens: sizes.iter().map(|&x| x as u32).collect(), route_off, route_len: route.len() as u64, kmers })
+    }
+}
+
+/// A sequence's base codes (4 for a non-acgt base), and its bases packed
+/// four to a byte from the top bits, as they are and reverse complemented
+/// (non-acgt bases as any), each followed by 16 zero bytes.
+#[derive(Default)]
+struct Packed {
+    codes: Vec<u8>,
+    fwd: Vec<u8>,
+    rc: Vec<u8>,
+}
+
+impl Packed {
+    fn load(&mut self, seq: &[u8]) {
+        self.codes.clear();
+        self.codes.extend(seq.iter().map(|&b| ENCODE[b as usize]));
+        fn put(v: &mut Vec<u8>, it: impl Iterator<Item = u8>) {
+            v.clear();
+            let (mut b, mut t) = (0u8, 0u32);
+            for c in it {
+                b |= (c & 3) << (6 - 2 * t);
+                t += 1;
+                if t == 4 {
+                    v.push(b);
+                    b = 0;
+                    t = 0;
+                }
+            }
+            if t > 0 {
+                v.push(b);
+            }
+            v.extend_from_slice(&[0; 16]);
+        }
+        put(&mut self.fwd, self.codes.iter().copied());
+        put(&mut self.rc, self.codes.iter().rev().map(|&c| 3 ^ c));
+    }
+}
+
+/// Appends bases `a..a + nb` of `p` (packed four to a byte from the top
+/// bits, then at least 9 zero bytes) packed from the top bits, the bits
+/// past the last base clear.
+#[inline]
+fn extract(p: &[u8], a: usize, nb: usize, out: &mut Vec<u8>) {
+    let ob = nb.div_ceil(4);
+    let s = 2 * (a & 3) as u32;
+    let src = &p[a >> 2..];
+    let start = out.len();
+    let mut t = 0;
+    while t < ob {
+        let x = u64::from_be_bytes(src[t..t + 8].try_into().unwrap());
+        let v = if s == 0 { x } else { (x << s) | (src[t + 8] as u64 >> (8 - s)) };
+        out.extend_from_slice(&v.to_be_bytes());
+        t += 8;
+    }
+    out.truncate(start + ob);
+    let spare = 4 * ob - nb;
+    if spare > 0 {
+        *out.last_mut().unwrap() &= 0xffu8 << (2 * spare);
+    }
+}
+
+/// Appends `s`'s bases (all a/c/g/t), or their reverse complement, four
+/// to a byte, the first in the top bits.
+#[cfg(test)]
+fn pack(s: &[u8], flip: bool, out: &mut Vec<u8>) {
+    let (mut b, mut t) = (0u8, 0u32);
+    let mut put = |c: u8| {
+        b |= c << (6 - 2 * t);
+        t += 1;
+        if t == 4 {
+            out.push(b);
+            b = 0;
+            t = 0;
+        }
+    };
+    if flip {
+        for &x in s.iter().rev() {
+            put(3 - ENCODE[x as usize]);
+        }
+    } else {
+        for &x in s {
+            put(ENCODE[x as usize]);
+        }
+    }
+    if t > 0 {
+        out.push(b);
+    }
+}
+
+fn push_gap(route: &mut Vec<u8>, mut g: usize) {
+    while g > 0 {
+        let t = g.min(MAX_GAP);
+        route.extend_from_slice(&(GAP | (t - 1) as u16).to_le_bytes());
+        g -= t;
+    }
+}
+
+fn put_varint(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        out.push(v as u8 | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+fn get_varint(b: &[u8], i: &mut usize) -> u64 {
+    let (mut v, mut s) = (0u64, 0u32);
+    loop {
+        let x = b[*i];
+        *i += 1;
+        v |= ((x & 0x7f) as u64) << s;
+        if x < 0x80 {
+            return v;
+        }
+        s += 7;
+    }
+}
+
+/// Reads `paths` in batches and cuts them into super-mers, chunk by chunk
+/// on `pool`, while the next batch is read; returns the chunks, in input
+/// order, and the reads and bases read.
+/// Also returns the k-mers in each bin.
+fn split_files<P: AsRef<Path>>(sp: &Split, p: &Params, pool: &rayon::ThreadPool, paths: &[P], read: &ReadOptions, sm: &Temp, rt: Option<&Temp>) -> Result<(Vec<Chunk>, Tally, Vec<u64>)> {
+    let overlap = p.k - 1;
+    let mut chunks = Vec::new();
+    let mut kmers = vec![0u64; sp.bins()];
+    let mut tally = Tally::default();
+    let mut keep: Option<usize> = None;
+    let mut take = |s: &Sequences, cut: bool| -> Result<()> {
+        tally.note(s, cut, overlap);
+        let mut ranges = Vec::new();
+        let (mut a, mut acc) = (0usize, 0usize);
+        for r in 0..s.len() {
+            acc += s.get(r).len();
+            if acc >= p.chunk {
+                ranges.push(a..r + 1);
+                a = r + 1;
+                acc = 0;
+            }
+        }
+        if a < s.len() {
+            ranges.push(a..s.len());
+        }
+        let k0 = keep;
+        let done: Vec<Chunk> = pool.install(|| ranges.into_par_iter().map(|rs| sp.chunk(s, rs, k0, cut, sm, rt)).collect::<Result<_>>())?;
+        for mut c in done {
+            for (t, &x) in kmers.iter_mut().zip(&c.kmers) {
+                *t += x as u64;
+            }
+            c.kmers = Vec::new();
+            chunks.push(c);
+        }
+        keep = if cut && !s.is_empty() { Some(s.get(s.len() - 1).len().min(overlap)) } else { None };
+        Ok(())
+    };
+    read_overlapped(paths, read, p.batch, overlap, &mut take)?;
+    Ok((chunks, tally, kmers))
+}
+
+/// Reads `paths` in batches of about `batch` bases on this thread and
+/// hands each, and whether its last record goes on in the next, to `take`
+/// on another, which works on one batch while the next is read.
+fn read_overlapped<P: AsRef<Path>>(paths: &[P], read: &ReadOptions, batch: usize, overlap: usize, take: &mut (dyn FnMut(&Sequences, bool) -> Result<()> + Send)) -> Result<()> {
+    std::thread::scope(|sc| {
+        let (btx, brx) = std::sync::mpsc::sync_channel::<(Sequences, bool)>(0);
+        let (ftx, frx) = std::sync::mpsc::sync_channel::<Sequences>(1);
+        // the memory the reader fills while the first batch is taken
+        let _ = ftx.send(Sequences::new());
+        let worker = sc.spawn(move || -> Result<()> {
+            while let Ok((s, cut)) = brx.recv() {
+                take(&s, cut)?;
+                let _ = ftx.try_send(s);
+            }
+            Ok(())
+        });
+        let to = &btx;
+        let mut sink = move |s: Sequences, cut: bool| -> anyhow::Result<Sequences> {
+            to.send((s, cut)).map_err(|_| anyhow::anyhow!("stopped"))?;
+            frx.recv().map_err(|_| anyhow::anyhow!("stopped"))
+        };
+        let res = Sequences::read_files_batched(paths, read, &mut Batcher { target: batch, then: batch, overlap, sink: &mut sink, handed: 0 });
+        drop(sink);
+        let res = res.map(|last| {
+            let _ = btx.send((last, false));
+        });
+        drop(btx);
+        let taken = worker.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+        // the worker's own error first (the reader only sees it stop)
+        taken?;
+        res?;
+        Ok(())
+    })
+}
+
+// ---------------------------------------------------------------------
+// 2. bins
+
+/// Where a bin's fragments are: from `off` in the fragment file, `lens[c]`
+/// bytes for chunk `c`.
+#[derive(Default)]
+struct Frags {
+    off: u64,
+    lens: Vec<u32>,
+}
+
+/// A k-mer of a distinct super-mer: its slot (position among the distinct
+/// super-mers' k-mers) and its super-mer's occurrences.
+#[derive(Clone, Copy, Default)]
+struct Pair<C> {
+    x: C,
+    slot: u32,
+    w: u32,
+}
+
+/// One thread's memory for a bin, kept from bin to bin.
+struct Scratch<C> {
+    /// equal super-mers: (top 32 bits of hash, id + 1), 0 empty
+    table: Vec<u64>,
+    hashes: Vec<u64>,
+    /// the distinct super-mers' records (their orientation bit clear), at `uoff`
+    arena: Vec<u8>,
+    uoff: Vec<u32>,
+    weight: Vec<u32>,
+    /// bit 0: an occurrence as stored, bit 1: one reversed
+    orient: Vec<u8>,
+    /// each occurrence: id, reversed in the top bit
+    occ: Vec<u32>,
+    /// occurrences up to the end of each chunk
+    occ_ends: Vec<u32>,
+    /// each distinct super-mer's first slot (and the end)
+    first: Vec<u32>,
+    xs: Vec<C>,
+    pairs: Vec<Pair<C>>,
+    prof: Vec<u16>,
+    enc: Vec<u8>,
+    /// each distinct super-mer's encoded profile in `enc` (offset, length),
+    /// as stored and reversed
+    encs: Vec<[(u32, u8); 2]>,
+    rev: Vec<u16>,
+    frag: Vec<u8>,
+    hist: Vec<u64>,
+    clipped: u64,
+}
+
+impl<C: Code> Scratch<C> {
+    fn new() -> Scratch<C> {
+        Scratch {
+            table: Vec::new(),
+            hashes: Vec::new(),
+            arena: Vec::new(),
+            uoff: Vec::new(),
+            weight: Vec::new(),
+            orient: Vec::new(),
+            occ: Vec::new(),
+            occ_ends: Vec::new(),
+            first: Vec::new(),
+            xs: Vec::new(),
+            pairs: Vec::new(),
+            prof: Vec::new(),
+            enc: Vec::new(),
+            encs: Vec::new(),
+            rev: Vec::new(),
+            frag: Vec::new(),
+            hist: vec![0; MAX_COUNT as usize + 1],
+            clipped: 0,
+        }
+    }
+
+    /// Gives back the memory a bin took (all but the histogram).
+    fn shrink(&mut self) {
+        let hist = std::mem::take(&mut self.hist);
+        let clipped = self.clipped;
+        *self = Scratch::new();
+        self.hist = hist;
+        self.clipped = clipped;
+    }
+
+    /// Finds the distinct super-mers of a bin's records, `segs` (one per
+    /// chunk, in order).
+    fn dedup<'a>(&mut self, sp: &Split, segs: impl Iterator<Item = &'a [u8]>, bytes: usize) {
+        let cap = (bytes / 64).next_power_of_two().max(1024);
+        self.table.clear();
+        self.table.resize(cap, 0);
+        self.hashes.clear();
+        self.arena.clear();
+        self.uoff.clear();
+        self.weight.clear();
+        self.orient.clear();
+        self.occ.clear();
+        self.occ_ends.clear();
+        let mut mask = cap - 1;
+        for seg in segs {
+            let mut i = 0;
+            while i < seg.len() {
+                let hdr = seg[i];
+                let l = sp.rec_len((hdr & 0x7f) as usize);
+                let rec = &seg[i..i + l];
+                let h = record_hash(rec);
+                let tag = h >> 32;
+                let mut q = h as usize & mask;
+                let id = loop {
+                    let e = self.table[q];
+                    if e == 0 {
+                        let id = self.uoff.len() as u32;
+                        self.table[q] = (tag << 32) | (id as u64 + 1);
+                        self.hashes.push(h);
+                        self.uoff.push(self.arena.len() as u32);
+                        self.arena.push(hdr & 0x7f);
+                        self.arena.extend_from_slice(&rec[1..]);
+                        self.weight.push(0);
+                        self.orient.push(0);
+                        break id;
+                    }
+                    if e >> 32 == tag {
+                        let id = (e as u32) - 1;
+                        let o = self.uoff[id as usize] as usize;
+                        if self.arena[o] == hdr & 0x7f && self.arena[o + 1..o + l] == rec[1..] {
+                            break id;
+                        }
+                    }
+                    q = (q + 1) & mask;
+                };
+                self.weight[id as usize] += 1;
+                self.orient[id as usize] |= 1 << (hdr >> 7);
+                self.occ.push(id | ((hdr as u32 >> 7) << 31));
+                if self.uoff.len() * 2 > self.table.len() {
+                    mask = self.grow();
+                }
+                i += l;
+            }
+            self.occ_ends.push(self.occ.len() as u32);
+        }
+    }
+
+    /// Doubles the table of distinct super-mers; returns its mask.
+    fn grow(&mut self) -> usize {
+        let cap = self.table.len() * 2;
+        let mask = cap - 1;
+        self.table.clear();
+        self.table.resize(cap, 0);
+        for (id, &h) in self.hashes.iter().enumerate() {
+            let mut q = h as usize & mask;
+            while self.table[q] != 0 {
+                q = (q + 1) & mask;
+            }
+            self.table[q] = ((h >> 32) << 32) | (id as u64 + 1);
+        }
+        mask
+    }
+
+    /// Counts the k-mers of the distinct super-mers, each weighted by its
+    /// occurrences: every slot's profile value goes to `prof`, the counts
+    /// to the histogram and, in order, to `keys`/`counts` if given.
+    fn count(&mut self, sp: &Split, mut out: Option<(&mut Vec<C>, &mut Vec<u16>)>) {
+        let k = sp.k;
+        let nu = self.uoff.len();
+        self.first.clear();
+        let mut slots = 0u32;
+        for u in 0..nu {
+            self.first.push(slots);
+            slots += (self.arena[self.uoff[u] as usize] & 0x7f) as u32;
+        }
+        self.first.push(slots);
+        let ns = slots as usize;
+        // every slot's k-mer
+        self.xs.clear();
+        self.xs.reserve(ns);
+        for u in 0..nu {
+            let o = self.uoff[u] as usize;
+            let n = (self.arena[o] & 0x7f) as usize;
+            let xs = &mut self.xs;
+            kmers_of::<C>(&self.arena[o + 1..], n + k - 1, k, |x| xs.push(x));
+        }
+        // into sub-buckets by their top bits, each small enough to sort in
+        // cache, in order
+        let kbits = 2 * k as u32;
+        let sbits = (ns / 2048).next_power_of_two().trailing_zeros().min(kbits).min(16);
+        let top = |x: C| if sbits == 0 { 0 } else { (x >> (kbits - sbits)).index() };
+        let nsb = 1usize << sbits;
+        let mut at = vec![0u32; nsb + 1];
+        for &x in &self.xs {
+            at[top(x) + 1] += 1;
+        }
+        for b in 0..nsb {
+            at[b + 1] += at[b];
+        }
+        let bounds = at.clone();
+        self.pairs.clear();
+        self.pairs.resize(ns, Pair::default());
+        for u in 0..nu {
+            let w = self.weight[u];
+            for s in self.first[u]..self.first[u + 1] {
+                let x = self.xs[s as usize];
+                let b = top(x);
+                self.pairs[at[b] as usize] = Pair { x, slot: s, w };
+                at[b] += 1;
+            }
+        }
+        self.prof.clear();
+        self.prof.resize(ns, 0);
+        for b in 0..nsb {
+            let sl = &mut self.pairs[bounds[b] as usize..bounds[b + 1] as usize];
+            sl.sort_unstable_by_key(|p| p.x);
+            let mut a = 0;
+            while a < sl.len() {
+                let x = sl[a].x;
+                let (mut e, mut n) = (a, 0u64);
+                while e < sl.len() && sl[e].x == x {
+                    n += sl[e].w as u64;
+                    e += 1;
+                }
+                let c = n.min(MAX_COUNT as u64) as u16;
+                for p in &sl[a..e] {
+                    self.prof[p.slot as usize] = c;
+                }
+                self.hist[c as usize] += 1;
+                if c == MAX_COUNT {
+                    self.clipped += n;
+                }
+                if let Some((ks, cs)) = &mut out {
+                    ks.push(x);
+                    cs.push(c);
+                }
+                a = e;
+            }
+        }
+    }
+
+    /// Encodes each distinct super-mer's profile, as stored and reversed
+    /// as its occurrences need, then appends every occurrence's (its
+    /// fragment: length byte, then the encoding) to `frag`; returns the
+    /// fragments' bytes for each chunk.
+    fn fragments(&mut self) -> Vec<u32> {
+        let nu = self.uoff.len();
+        self.enc.clear();
+        self.encs.clear();
+        for u in 0..nu {
+            let v = &self.prof[self.first[u] as usize..self.first[u + 1] as usize];
+            let mut e = [(0u32, 0u8); 2];
+            if self.orient[u] & 1 != 0 {
+                let o = self.enc.len();
+                encode_profile(v, &mut self.enc);
+                e[0] = (o as u32, (self.enc.len() - o) as u8);
+            }
+            if self.orient[u] & 2 != 0 {
+                self.rev.clear();
+                self.rev.extend(v.iter().rev());
+                let o = self.enc.len();
+                encode_profile(&self.rev, &mut self.enc);
+                e[1] = (o as u32, (self.enc.len() - o) as u8);
+            }
+            self.encs.push(e);
+        }
+        self.frag.clear();
+        let mut lens = Vec::with_capacity(self.occ_ends.len());
+        let mut i = 0usize;
+        for &end in &self.occ_ends {
+            let f0 = self.frag.len();
+            for &o in &self.occ[i..end as usize] {
+                let (off, len) = self.encs[(o & 0x7fff_ffff) as usize][(o >> 31) as usize];
+                self.frag.push(len);
+                self.frag.extend_from_slice(&self.enc[off as usize..off as usize + len as usize]);
+            }
+            lens.push((self.frag.len() - f0) as u32);
+            i = end as usize;
+        }
+        lens
+    }
+}
+
+/// Bits of the windows the table is merged in: 4096 of them, or every
+/// k-mer for k < 6.
+fn window_bits(k: usize) -> u32 {
+    (2 * k as u32).min(12)
+}
+
+/// Calls `f` with the canonical k-mers of `nb` bases packed four to a byte.
+#[inline]
+fn kmers_of<C: Code>(packed: &[u8], nb: usize, k: usize, mut f: impl FnMut(C)) {
+    let mask = C::mask(k);
+    let shift = 2 * (k as u32 - 1);
+    let (mut fwd, mut rev) = (C::default(), C::default());
+    for q in 0..nb {
+        let c = ((packed[q >> 2] >> (6 - 2 * (q & 3))) & 3) as u64;
+        fwd = ((fwd << 2) | C::from_u64(c)) & mask;
+        rev = (rev >> 2) | (C::from_u64(3 - c) << shift);
+        if q + 1 >= k {
+            f(fwd.min(rev));
+        }
+    }
+}
+
+/// The bins' counting: bins in groups, as many as the memory allows.
+struct Bins<'a, C> {
+    sp: &'a Split,
+    chunks: &'a [Chunk],
+    /// every bin's bytes, and the mean, and its k-mers
+    bytes: Vec<u64>,
+    kmers: Vec<u64>,
+    mean: u64,
+    scratch: Mutex<Vec<Scratch<C>>>,
+}
+
+/// A bin's counts, in order, for the table, and where each window of
+/// them starts (and the end).
+struct Sorted<C> {
+    keys: Vec<C>,
+    counts: Vec<u16>,
+    bounds: Vec<u32>,
+}
+
+impl<C: Code> Sorted<C> {
+    fn new() -> Sorted<C> {
+        Sorted { keys: Vec::new(), counts: Vec::new(), bounds: Vec::new() }
+    }
+
+    /// Notes where the windows of `tb` bits start, the counts all in.
+    fn index(&mut self, k: usize, tb: u32) {
+        let sh = 2 * k as u32 - tb;
+        let nw = 1usize << tb;
+        self.bounds.clear();
+        self.bounds.reserve(nw + 1);
+        for (i, &x) in self.keys.iter().enumerate() {
+            let w = (x >> sh).index();
+            while self.bounds.len() <= w {
+                self.bounds.push(i as u32);
+            }
+        }
+        self.bounds.resize(nw + 1, self.keys.len() as u32);
+    }
+}
+
+impl<'a, C: Code> Bins<'a, C> {
+    fn new(sp: &'a Split, chunks: &'a [Chunk], kmers: Vec<u64>) -> Bins<'a, C> {
+        let mut bytes = vec![0u64; sp.bins()];
+        for c in chunks {
+            for (b, &l) in bytes.iter_mut().zip(&c.lens) {
+                *b += l as u64;
+            }
+        }
+        let mean = bytes.iter().sum::<u64>() / bytes.len() as u64;
+        Bins { sp, chunks, bytes, kmers, mean, scratch: Mutex::new(Vec::new()) }
+    }
+
+    /// Counts every bin, writing the fragments to `fr` and the counts to
+    /// `table` if given; returns the histogram and where each bin's
+    /// fragments are.
+    fn count(&mut self, p: &Params, sm: &Temp, fr: Option<&Temp>, prefix: &Path, mut table: Option<&mut TableOut<C>>) -> Result<(Histogram, Vec<Frags>)> {
+        let nb = self.sp.bins();
+        let mut frags: Vec<Frags> = (0..nb).map(|_| Frags::default()).collect();
+        // a group's super-mers and its counts for the table (two copies at
+        // most, `per` bytes a k-mer) take about half the memory. Its counts
+        // are guessed from its k-mers (every one distinct) until a group
+        // has been counted, then from its super-mers' bytes, `rho` times as
+        // many as the most seen so far, with a quarter to spare
+        let budget = (p.memory as f64 * 0.5) as u64;
+        let per = if table.is_some() { 2 * (C::BYTES as u64 + 2) } else { 0 };
+        let mut rho: Option<f64> = None;
+        let held = |raw: u64, kmers: u64, rho: Option<f64>| -> u64 {
+            let worst = kmers * per;
+            rho.map_or(worst, |r| ((r * raw as f64) as u64).min(worst))
+        };
+        let mut b0 = 0;
+        while b0 < nb {
+            let mut b1 = b0 + 1;
+            let (mut raw, mut kmers) = (self.bytes[b0], self.kmers[b0]);
+            while b1 < nb {
+                let (r, x) = (raw + self.bytes[b1], kmers + self.kmers[b1]);
+                if r + held(r, x, rho) > budget {
+                    break;
+                }
+                (raw, kmers) = (r, x);
+                b1 += 1;
+            }
+            let sum = raw;
+            let whole = b0 == 0 && b1 == nb;
+            let sorted = self.group(b0..b1, sm, fr, &mut frags[b0..b1], table.is_some())?;
+            if let Some(t) = table.as_deref_mut() {
+                // (the counts are copied in window order before the bins' go)
+                let held: u64 = sorted.iter().map(|s| s.keys.len() as u64 * per).sum();
+                if sum > 0 {
+                    let r = 1.25 * held as f64 / sum as f64;
+                    rho = Some(rho.map_or(r, |x| x.max(r)));
+                }
+                t.add_group(sorted, whole, prefix)?;
+            }
+            b0 = b1;
+        }
+        let mut unique = vec![0u64; MAX_COUNT as usize + 1];
+        let mut clipped = 0u64;
+        for s in self.scratch.get_mut().unwrap().iter() {
+            for (u, h) in unique.iter_mut().zip(&s.hist) {
+                *u += h;
+            }
+            clipped += s.clipped;
+        }
+        Ok((Histogram::from_unique(self.sp.k, &unique, clipped), frags))
+    }
+
+    /// Reads bins `bs`' super-mers and counts them, a bin a thread.
+    fn group(&self, bs: Range<usize>, sm: &Temp, fr: Option<&Temp>, frags: &mut [Frags], sorted: bool) -> Result<Vec<Sorted<C>>> {
+        let (b0, b1) = (bs.start, bs.end);
+        let nb = b1 - b0;
+        let nc = self.chunks.len();
+        // each chunk's slice of the group, and each bin's place in it
+        let mut offs = vec![0u32; nc * nb];
+        let mut src = Vec::with_capacity(nc);
+        let mut base = Vec::with_capacity(nc);
+        let mut total = 0usize;
+        for (c, ch) in self.chunks.iter().enumerate() {
+            let pre: u64 = ch.lens[..b0].iter().map(|&x| x as u64).sum();
+            let mut acc = 0u32;
+            for b in b0..b1 {
+                offs[c * nb + b - b0] = acc;
+                acc += ch.lens[b];
+            }
+            src.push((ch.sm_off + pre, acc as usize));
+            base.push(total);
+            total += acc as usize;
+        }
+        let mut buf = vec![0u8; total];
+        {
+            let mut rest = &mut buf[..];
+            let mut jobs = Vec::with_capacity(nc);
+            for &(off, len) in &src {
+                let (a, r) = rest.split_at_mut(len);
+                jobs.push((off, a));
+                rest = r;
+            }
+            jobs.into_par_iter().with_max_len(1).try_for_each(|(off, a)| sm.read(off, a))?;
+        }
+        let buf = &buf;
+        // the largest bins first, so that no thread is left with one at the end
+        let mut order: Vec<usize> = (b0..b1).collect();
+        order.sort_by_key(|&b| std::cmp::Reverse(self.bytes[b]));
+        let done: Vec<(usize, Frags, Option<Sorted<C>>)> = order
+            .into_par_iter()
+            .with_max_len(1)
+            .map(|b| -> Result<(usize, Frags, Option<Sorted<C>>)> {
+                let mut sc = self.scratch.lock().unwrap().pop().unwrap_or_else(Scratch::new);
+                let segs = (0..nc).map(|c| {
+                    let o = base[c] + offs[c * nb + b - b0] as usize;
+                    &buf[o..o + self.chunks[c].lens[b] as usize]
+                });
+                sc.dedup(self.sp, segs, self.bytes[b] as usize);
+                let mut s = sorted.then(Sorted::new);
+                sc.count(self.sp, s.as_mut().map(|s| (&mut s.keys, &mut s.counts)));
+                if let Some(s) = &mut s {
+                    s.index(self.sp.k, window_bits(self.sp.k));
+                }
+                let (off, lens) = match fr {
+                    Some(fr) => {
+                        let lens = sc.fragments();
+                        (fr.append(&sc.frag)?, lens)
+                    }
+                    None => (0, Vec::new()),
+                };
+                // a big bin's memory is not kept for the small ones after it
+                if self.bytes[b] > 4 * self.mean {
+                    sc.shrink();
+                }
+                self.scratch.lock().unwrap().push(sc);
+                Ok((b, Frags { off, lens }, s))
+            })
+            .collect::<Result<_>>()?;
+        let mut out: Vec<Option<Sorted<C>>> = (0..nb).map(|_| None).collect();
+        for (b, f, s) in done {
+            frags[b - b0] = f;
+            out[b - b0] = s;
+        }
+        Ok(out.into_iter().flatten().collect())
+    }
+}
+
+// ---------------------------------------------------------------------
+// the table
+
+/// The table, merged from the groups' sorted counts: directly if there is
+/// one group, else through runs on disk.
+struct TableOut<C> {
+    k: usize,
+    min_count: u16,
+    parts: usize,
+    /// window bits: a window is the k-mers with the same top `tb` bits
+    tb: u32,
+    /// where the runs go, made when a second group comes
+    temp: PathBuf,
+    runs: Option<Temp>,
+    /// where each group's windows start in `runs` (and its end)
+    groups: Vec<Vec<u64>>,
+    /// distinct k-mers so far
+    n: u64,
+    direct: bool,
+    _c: std::marker::PhantomData<C>,
+}
+
+impl<C: Code> TableOut<C> {
+    fn new(k: usize, min_count: u16, parts: usize, temp: &Path) -> TableOut<C> {
+        let tb = window_bits(k);
+        TableOut { k, min_count, parts, tb, temp: temp.to_path_buf(), runs: None, groups: Vec::new(), n: 0, direct: false, _c: Default::default() }
+    }
+
+    fn windows(&self) -> usize {
+        1 << self.tb
+    }
+
+    /// Bytes of a k-mer in a run (its bits, big-endian).
+    fn kb(&self) -> usize {
+        (2 * self.k).div_ceil(8)
+    }
+
+    /// Sorts window `w`'s counts (distinct k-mers) in place: with a
+    /// k-mer's bits below the window and its count in one word, by mmkt's
+    /// radix sort, if they fit (k <= 62 here), else as pairs.
+    fn sort_window(&self, w: usize, ks: &mut [C], cs: &mut [u16], buf: &mut Vec<C>, tmp: &mut Vec<C>) {
+        let low = 2 * self.k as u32 - self.tb;
+        if low + 16 <= C::BITS {
+            let lmask = !(!C::default() << low);
+            buf.clear();
+            buf.extend(ks.iter().zip(cs.iter()).map(|(&x, &c)| ((x & lmask) << 16) | C::from_u64(c as u64)));
+            tmp.clear();
+            tmp.resize(buf.len(), C::default());
+            crate::radix::msd_sort(buf, tmp, low + 16);
+            let top = C::from_u64(w as u64) << low;
+            for ((x, c), &p) in ks.iter_mut().zip(cs.iter_mut()).zip(buf.iter()) {
+                *x = top | (p >> 16);
+                *c = p.to_u64() as u16;
+            }
+        } else {
+            let mut v: Vec<(C, u16)> = ks.iter().copied().zip(cs.iter().copied()).collect();
+            v.sort_unstable_by_key(|e| e.0);
+            for ((x, c), e) in ks.iter_mut().zip(cs.iter_mut()).zip(v) {
+                (*x, *c) = e;
+            }
+        }
+    }
+
+    /// Takes a group of bins' counts, sorted: with `whole` (one group)
+    /// written to the table at once, else as a run, window after window.
+    fn add_group(&mut self, sorted: Vec<Sorted<C>>, whole: bool, prefix: &Path) -> Result<()> {
+        let nw = self.windows();
+        // where each window starts
+        let mut start = vec![0usize; nw + 1];
+        for s in &sorted {
+            for w in 0..nw {
+                start[w + 1] += (s.bounds[w + 1] - s.bounds[w]) as usize;
+            }
+        }
+        for w in 0..nw {
+            start[w + 1] += start[w];
+        }
+        let n = start[nw];
+        self.n += n as u64;
+        // the bins' counts, window by window, on threads by ranges of windows
+        let mut ks = vec![C::default(); n];
+        let mut cs = vec![0u16; n];
+        let ranges = window_ranges(&start, 4 * rayon::current_num_threads());
+        {
+            let (mut kr, mut cr) = (&mut ks[..], &mut cs[..]);
+            let mut jobs = Vec::with_capacity(ranges.len());
+            for r in &ranges {
+                let l = start[r.end] - start[r.start];
+                let (ka, kb) = kr.split_at_mut(l);
+                let (ca, cb) = cr.split_at_mut(l);
+                jobs.push((r.clone(), ka, ca));
+                (kr, cr) = (kb, cb);
+            }
+            let sorted = &sorted;
+            jobs.into_par_iter().for_each_init(
+                || (Vec::new(), Vec::new()),
+                |(buf, tmp), (r, ka, ca)| {
+                    let base = start[r.start];
+                    let mut at: Vec<usize> = (r.clone()).map(|w| start[w] - base).collect();
+                    for s in sorted {
+                        for w in r.clone() {
+                            let (lo, hi) = (s.bounds[w] as usize, s.bounds[w + 1] as usize);
+                            let o = at[w - r.start];
+                            ka[o..o + hi - lo].copy_from_slice(&s.keys[lo..hi]);
+                            ca[o..o + hi - lo].copy_from_slice(&s.counts[lo..hi]);
+                            at[w - r.start] += hi - lo;
+                        }
+                    }
+                    for w in r.clone() {
+                        let (a, b) = (start[w] - base, start[w + 1] - base);
+                        self.sort_window(w, &mut ka[a..b], &mut ca[a..b], buf, tmp);
+                    }
+                },
+            );
+        }
+        drop(sorted);
+        if whole {
+            self.direct = true;
+            let mut out = KtabStream::create(prefix, self.k, self.min_count, self.parts, n as u64)?;
+            let enc = out.encoder();
+            let chunks: Vec<_> = ranges
+                .par_iter()
+                .map(|r| {
+                    let (a, b) = (start[r.start], start[r.end]);
+                    let (mut bytes, mut runs) = (Vec::new(), Vec::new());
+                    enc.encode(&ks[a..b], &cs[a..b], &mut bytes, &mut runs);
+                    (bytes, runs)
+                })
+                .collect();
+            out.append(&chunks)?;
+            out.finish()?;
+            return Ok(());
+        }
+        if self.runs.is_none() {
+            self.runs = Some(Temp::create(&self.temp, "runs")?);
+        }
+        let kb = self.kb();
+        let bytes: Vec<Vec<u8>> = ranges
+            .par_iter()
+            .map(|r| {
+                let (a, b) = (start[r.start], start[r.end]);
+                let mut v = Vec::with_capacity((b - a) * (kb + 2));
+                let mut t = [0u8; 16];
+                for (&x, &c) in ks[a..b].iter().zip(&cs[a..b]) {
+                    // SAFETY: t holds 16 bytes, at least C::BYTES
+                    unsafe { x.store_be(t.as_mut_ptr()) };
+                    v.extend_from_slice(&t[C::BYTES - kb..C::BYTES]);
+                    v.extend_from_slice(&c.to_le_bytes());
+                }
+                v
+            })
+            .collect();
+        drop((ks, cs));
+        // the windows in order, one after another
+        let runs = self.runs.as_ref().unwrap();
+        let mut off = None;
+        for b in &bytes {
+            let o = runs.append(b)?;
+            off.get_or_insert(o);
+        }
+        let off = off.unwrap_or(0);
+        self.groups.push(start.iter().map(|&x| off + (x * (kb + 2)) as u64).collect());
+        Ok(())
+    }
+
+    /// Writes the table from the runs (when there was more than one group).
+    fn finish(self, prefix: &Path) -> Result<()> {
+        if self.direct {
+            return Ok(());
+        }
+        let Some(runs) = &self.runs else { return Ok(()) };
+        let mut out = KtabStream::create(prefix, self.k, self.min_count, self.parts, self.n)?;
+        let enc = out.encoder();
+        let (kb, nw) = (self.kb(), self.windows());
+        let eb = (kb + 2) as u64;
+        // windows a batch, about the same entries in each
+        let total: Vec<usize> = (0..=nw).map(|w| self.groups.iter().map(|g| ((g[w] - g[0]) / eb) as usize).sum()).collect();
+        let ranges = window_ranges(&total, 16 * rayon::current_num_threads());
+        for rs in ranges.chunks(rayon::current_num_threads()) {
+            let chunks: Vec<_> = rs
+                .par_iter()
+                .map(|r| -> Result<_> {
+                    // each group's windows `r`, read at once
+                    let n = total[r.end] - total[r.start];
+                    let mut raw = vec![0u8; n * (kb + 2)];
+                    let mut parts = Vec::with_capacity(self.groups.len());
+                    let mut at = 0usize;
+                    for g in &self.groups {
+                        let l = (g[r.end] - g[r.start]) as usize;
+                        runs.read(g[r.start], &mut raw[at..at + l])?;
+                        parts.push(at);
+                        at += l;
+                    }
+                    let (mut ks, mut cs) = (Vec::with_capacity(n), Vec::with_capacity(n));
+                    let (mut buf, mut tmp) = (Vec::new(), Vec::new());
+                    let mut t = [0u8; 16];
+                    for w in r.clone() {
+                        let a = ks.len();
+                        for (g, &p) in self.groups.iter().zip(&parts) {
+                            let (lo, hi) = ((g[w] - g[r.start]) as usize, (g[w + 1] - g[r.start]) as usize);
+                            for e in raw[p + lo..p + hi].chunks_exact(kb + 2) {
+                                t[C::BYTES - kb..C::BYTES].copy_from_slice(&e[..kb]);
+                                // SAFETY: t holds 16 bytes, at least C::BYTES
+                                ks.push(unsafe { C::load_be(t.as_ptr()) });
+                                cs.push(u16::from_le_bytes([e[kb], e[kb + 1]]));
+                            }
+                        }
+                        let b = ks.len();
+                        self.sort_window(w, &mut ks[a..b], &mut cs[a..b], &mut buf, &mut tmp);
+                    }
+                    let (mut bytes, mut rs) = (Vec::new(), Vec::new());
+                    enc.encode(&ks, &cs, &mut bytes, &mut rs);
+                    Ok((bytes, rs))
+                })
+                .collect::<Result<_>>()?;
+            out.append(&chunks)?;
+        }
+        out.finish()?;
+        Ok(())
+    }
+}
+
+/// Windows cut into about `parts` ranges of about equal entries (`start`:
+/// where each window starts, and the end).
+fn window_ranges(start: &[usize], parts: usize) -> Vec<Range<usize>> {
+    let nw = start.len() - 1;
+    let total = start[nw].max(1);
+    let mut out = Vec::new();
+    let mut a = 0;
+    for p in 1..=parts {
+        let goal = total * p / parts;
+        let mut b = a;
+        while b < nw && (start[b] < goal || b == a) {
+            b += 1;
+        }
+        if p == parts {
+            b = nw;
+        }
+        if b > a {
+            out.push(a..b);
+            a = b;
+        }
+    }
+    if a < nw {
+        out.push(a..nw);
+    }
+    out
+}
+
+// ---------------------------------------------------------------------
+// 3. the profiles
+
+/// A read's encoded profile put together from encoded pieces, to the bytes
+/// [`encode_profile`] gives the whole.
+#[derive(Default)]
+struct Stitch {
+    out: Vec<u8>,
+    /// the last value so far
+    last: u16,
+    /// where the last token starts if it is a run
+    tail: Option<usize>,
+}
+
+impl Stitch {
+    /// Appends `f`, an encoded profile.
+    fn push(&mut self, f: &[u8]) {
+        if f.is_empty() {
+            return;
+        }
+        let (v1, mut i) = if f[0] < 0x80 { (f[0] as u16, 1) } else { ((((f[0] & 0x7f) as u16) << 8) | f[1] as u16, 2) };
+        if self.out.is_empty() {
+            self.out.extend_from_slice(f);
+            self.last = v1;
+            self.tail = None;
+            self.scan(i);
+            return;
+        }
+        if v1 == self.last {
+            // the last run goes on through `f`'s first value and its runs
+            let mut e = 1usize;
+            while i < f.len() && f[i] < 0x40 {
+                e += f[i] as usize;
+                i += 1;
+            }
+            if let Some(t) = self.tail.take() {
+                e += self.out[t] as usize;
+                self.out.truncate(t);
+            }
+            let q = (e - 1) / 63;
+            self.out.extend(std::iter::repeat_n(63u8, q));
+            self.tail = Some(self.out.len());
+            self.out.push((e - 63 * q) as u8);
+        } else {
+            let d = v1.wrapping_sub(self.last) as i16;
+            if (-31..=31).contains(&d) {
+                self.out.push(0x40 | (d as u8 & 0x3f));
+            } else {
+                let d = d as u16;
+                self.out.push(0x80 | (d >> 8) as u8);
+                self.out.push(d as u8);
+            }
+            self.last = v1;
+            self.tail = None;
+        }
+        if i < f.len() {
+            let at = self.out.len();
+            self.out.extend_from_slice(&f[i..]);
+            self.scan(at);
+        }
+    }
+
+    /// Follows the tokens from `at` to the end: the last value, and
+    /// whether the last token is a run.
+    fn scan(&mut self, mut at: usize) {
+        let b = &self.out;
+        while at < b.len() {
+            let x = b[at];
+            if x < 0x40 {
+                self.tail = Some(at);
+                at += 1;
+            } else if x < 0x80 {
+                self.last = self.last.wrapping_add((((x << 2) as i8) >> 2) as i16 as u16);
+                self.tail = None;
+                at += 1;
+            } else {
+                // a difference modulo 2^15 (counts are below it)
+                let d = (((x & 0x7f) as u16) << 8) | b[at + 1] as u16;
+                self.last = self.last.wrapping_add(d) & 0x7fff;
+                self.tail = None;
+                at += 2;
+            }
+        }
+    }
+
+    /// Appends `n` positions with no k-mer (count 0).
+    fn zeros(&mut self, n: usize) {
+        let mut f = vec![0u8];
+        let r = n - 1;
+        if r > 0 {
+            let q = (r - 1) / 63;
+            f.extend(std::iter::repeat_n(63u8, q));
+            f.push((r - 63 * q) as u8);
+        }
+        self.push(&f);
+    }
+}
+
+/// A piece of a read's profile: its encoding, its new bases, and whether
+/// the read goes on in the next piece.
+type Piece = (Vec<u8>, u64, bool);
+
+/// Puts the profiles together, read by read, from the fragments as the
+/// routes give them, a window of chunks at a time, and writes them.
+fn assemble(sp: &Split, p: &Params, chunks: &[Chunk], frags: &[Frags], fr: &Temp, rt: &Temp, w: &mut PartWriter) -> Result<()> {
+    let nb = sp.bins();
+    let nc = chunks.len();
+    let mut cursor: Vec<u64> = frags.iter().map(|f| f.off).collect();
+    let mut open: Option<(Stitch, u64)> = None;
+    let limit = (p.memory / 6).max(1 << 20) as u64;
+    let mut c0 = 0;
+    while c0 < nc {
+        // a window of chunks whose fragments take about `limit`
+        let mut c1 = c0;
+        let mut bytes = 0u64;
+        while c1 < nc && (c1 == c0 || bytes < limit) {
+            bytes += frags.iter().map(|f| f.lens[c1] as u64).sum::<u64>();
+            c1 += 1;
+        }
+        // each bin's fragments for the window
+        let lens: Vec<usize> = frags.iter().map(|f| f.lens[c0..c1].iter().map(|&l| l as usize).sum()).collect();
+        let mut buf = vec![0u8; lens.iter().sum()];
+        let mut wbase = Vec::with_capacity(nb);
+        {
+            let mut rest = &mut buf[..];
+            let mut jobs = Vec::with_capacity(nb);
+            let mut acc = 0usize;
+            for b in 0..nb {
+                let (a, r) = rest.split_at_mut(lens[b]);
+                jobs.push((cursor[b], a));
+                rest = r;
+                cursor[b] += lens[b] as u64;
+                wbase.push(acc);
+                acc += lens[b];
+            }
+            jobs.into_par_iter().with_min_len(16).try_for_each(|(off, a)| if a.is_empty() { Ok(()) } else { fr.read(off, a) })?;
+        }
+        // where each chunk's fragments start in each bin
+        let mut starts = Vec::with_capacity(c1 - c0);
+        let mut at = wbase.clone();
+        for c in c0..c1 {
+            starts.push(at.clone());
+            for b in 0..nb {
+                at[b] += frags[b].lens[c] as usize;
+            }
+        }
+        let buf = &buf;
+        let pieces: Vec<Vec<Piece>> = (c0..c1)
+            .into_par_iter()
+            .with_max_len(1)
+            .map(|c| -> Result<Vec<Piece>> {
+                let ch = &chunks[c];
+                let mut route = vec![0u8; ch.route_len as usize];
+                rt.read(ch.route_off, &mut route)?;
+                let mut cur = starts[c - c0].clone();
+                Ok(stitch_chunk(&route, buf, &mut cur))
+            })
+            .collect::<Result<_>>()?;
+        let mut group = Vec::new();
+        for ps in pieces {
+            for (e, bases, goes_on) in ps {
+                match open.take() {
+                    None if !goes_on => group.push((e, bases as usize)),
+                    None => {
+                        let mut st = Stitch::default();
+                        st.push(&e);
+                        open = Some((st, bases));
+                    }
+                    Some((mut st, b)) => {
+                        st.push(&e);
+                        if goes_on {
+                            open = Some((st, b + bases));
+                        } else {
+                            group.push((st.out, (b + bases) as usize));
+                        }
+                    }
+                }
+            }
+        }
+        w.push_group(&group)?;
+        c0 = c1;
+    }
+    if let Some((st, b)) = open {
+        w.push_group(&[(st.out, b as usize)])?;
+    }
+    Ok(())
+}
+
+/// The pieces of reads of a chunk's route, their fragments taken from
+/// `buf`, bin `b`'s next at `cur[b]`.
+fn stitch_chunk(route: &[u8], buf: &[u8], cur: &mut [usize]) -> Vec<Piece> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < route.len() {
+        let h = get_varint(route, &mut i);
+        let mut st = Stitch::default();
+        loop {
+            let t = u16::from_le_bytes([route[i], route[i + 1]]);
+            i += 2;
+            if t == END {
+                break;
+            }
+            if t >= GAP {
+                st.zeros((t - GAP) as usize + 1);
+            } else {
+                let o = cur[t as usize];
+                let l = buf[o] as usize;
+                st.push(&buf[o + 1..o + 1 + l]);
+                cur[t as usize] = o + 1 + l;
+            }
+        }
+        out.push((st.out, h >> 1, h & 1 == 1));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::decode_profile;
+
+    fn lcg(seed: &mut u64) -> u64 {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *seed >> 33
+    }
+
+    #[test]
+    fn stitching_gives_the_encoding_of_the_whole() {
+        let mut seed = 7u64;
+        for round in 0..3000 {
+            let n = 1 + lcg(&mut seed) as usize % 400;
+            // runs and small and large steps, and long runs (> 63)
+            let mut v = Vec::with_capacity(n);
+            let mut c = (lcg(&mut seed) % 40) as u16;
+            while v.len() < n {
+                match lcg(&mut seed) % 6 {
+                    0 => c = (lcg(&mut seed) % 0x7fff) as u16,
+                    1 | 2 => c = (c as i32 + (lcg(&mut seed) % 9) as i32 - 4).clamp(0, 0x7fff) as u16,
+                    _ => {}
+                }
+                let r = if round % 7 == 0 { 1 + lcg(&mut seed) as usize % 200 } else { 1 + lcg(&mut seed) as usize % 5 };
+                v.extend(std::iter::repeat_n(c, r.min(n - v.len())));
+            }
+            let mut whole = Vec::new();
+            encode_profile(&v, &mut whole);
+            let mut st = Stitch::default();
+            let mut i = 0;
+            while i < n {
+                let j = (i + 1 + lcg(&mut seed) as usize % 130).min(n);
+                if v[i..j].iter().all(|&x| x == 0) && lcg(&mut seed) % 2 == 0 {
+                    st.zeros(j - i);
+                } else {
+                    let mut e = Vec::new();
+                    encode_profile(&v[i..j], &mut e);
+                    st.push(&e);
+                }
+                i = j;
+            }
+            assert_eq!(st.out, whole, "round {round}: {v:?}");
+            let mut d = Vec::new();
+            decode_profile(&st.out, &mut d).unwrap();
+            assert_eq!(d, v);
+        }
+    }
+
+    /// Reads of a random genome with errors, either strand, N runs, reads
+    /// shorter than k, an all-N read, tandem repeats and a read longer
+    /// than a batch, as FASTA.
+    fn reads(seed: &mut u64) -> String {
+        let g: Vec<u8> = (0..4000).map(|_| b"ACGT"[lcg(seed) as usize % 4]).collect();
+        let mut fa = String::new();
+        let rc = |s: &[u8]| -> Vec<u8> {
+            s.iter().rev().map(|&b| match b { b'A' => b'T', b'C' => b'G', b'G' => b'C', b'T' => b'A', x => x }).collect()
+        };
+        for r in 0..300 {
+            let len = match r % 20 {
+                0 => 1 + lcg(seed) as usize % 12,
+                1 => 3000,
+                _ => 30 + lcg(seed) as usize % 500,
+            };
+            let a = lcg(seed) as usize % (g.len() - len);
+            let mut s = g[a..a + len].to_vec();
+            for b in s.iter_mut() {
+                match lcg(seed) % 400 {
+                    0 => *b = b"ACGT"[lcg(seed) as usize % 4],
+                    1 => *b = b'N',
+                    2 => *b = b'a',
+                    _ => {}
+                }
+            }
+            if r % 37 == 5 {
+                let at = lcg(seed) as usize % len;
+                let n = (1 + lcg(seed) as usize % 80).min(len - at);
+                s[at..at + n].fill(b'N');
+            }
+            if r % 3 == 1 {
+                s = rc(&s);
+            }
+            if r == 7 {
+                s = b"NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN".to_vec();
+            }
+            if r % 50 == 9 {
+                s = b"AT".repeat(100 + r);
+                s.extend_from_slice(&b"A".repeat(200));
+                s.extend_from_slice(&g[..300]);
+            }
+            fa.push_str(&format!(">r{r}\n{}\n", String::from_utf8(s).unwrap()));
+        }
+        fa
+    }
+
+    /// Every file under `dir`, name and bytes, sorted.
+    fn files(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut v: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .filter(|e| e.file_name() != "r.fa")
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), std::fs::read(e.path()).unwrap()))
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn same_files_as_counting_kmer_by_kmer() {
+        let base = std::env::temp_dir().join(format!("mmkt-smer-{}", std::process::id()));
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
+        let read = ReadOptions { threads: 2, ..Default::default() };
+        let mut seed = 11u64;
+        for (case, &(k, bbits, memory, min_count, parts)) in
+            [(5, 2, 1 << 30, 1, 1), (12, 3, 1 << 16, 2, 3), (21, 4, 1 << 30, 1, 2), (31, 4, 1 << 14, 1, 1), (33, 5, 1 << 20, 3, 4), (40, 6, 1 << 15, 1, 1), (48, 4, 1 << 30, 2, 2), (57, 7, 1 << 17, 1, 3), (64, 4, 1 << 15, 1, 1)]
+                .iter()
+                .enumerate()
+        {
+            let fa = reads(&mut seed);
+            let (a, b) = (base.join(format!("a{case}")), base.join(format!("b{case}")));
+            for d in [&a, &b] {
+                std::fs::create_dir_all(d).unwrap();
+                std::fs::write(d.join("r.fa"), &fa).unwrap();
+            }
+            let topts = TableOptions { min_count, parts, threads: 2 };
+            let popts = crate::ProfileOptions { parts, threads: 2 };
+            let ha = crate::Counter::new(k).unwrap().threads(2).count_files_profiled_to(&[a.join("r.fa")], a.join("r"), Some(&topts), &popts).unwrap();
+            let p = Params { k, memory, temp: b.clone(), bbits, chunk: 700, batch: 2500 };
+            let hb = count_profiled(&p, &pool, &[b.join("r.fa")], &read, &b.join("r"), Some(&topts), Some(parts)).unwrap();
+            assert_eq!(ha, hb, "k {k}");
+            let (fa_, fb) = (files(&a), files(&b));
+            assert_eq!(fa_.iter().map(|f| &f.0).collect::<Vec<_>>(), fb.iter().map(|f| &f.0).collect::<Vec<_>>(), "k {k}");
+            for (x, y) in fa_.iter().zip(&fb) {
+                assert!(x.1 == y.1, "k {k}: {} differs", x.0);
+            }
+            // without a table: the histogram and profiles alone
+            let c = base.join(format!("c{case}"));
+            std::fs::create_dir_all(&c).unwrap();
+            std::fs::write(c.join("r.fa"), &fa).unwrap();
+            let hc = count_profiled(&p, &pool, &[c.join("r.fa")], &read, &c.join("r"), None, Some(parts)).unwrap();
+            assert_eq!(ha, hc, "k {k}");
+            let fc = files(&c);
+            for (x, y) in fa_.iter().filter(|f| !f.0.contains("ktab")).zip(&fc) {
+                assert!(x.0 == y.0 && x.1 == y.1, "k {k}: {} differs", x.0);
+            }
+            // a table without profiles
+            let d = base.join(format!("d{case}"));
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("r.fa"), &fa).unwrap();
+            let hd = count_profiled(&p, &pool, &[d.join("r.fa")], &read, &d.join("r"), Some(&topts), None).unwrap();
+            assert_eq!(ha, hd, "k {k}");
+            let fd = files(&d);
+            let want: Vec<_> = fa_.iter().filter(|f| !f.0.contains("prof") && !f.0.contains("pidx")).collect();
+            assert_eq!(want.len(), fd.len(), "k {k}");
+            for (x, y) in want.iter().zip(&fd) {
+                assert!(x.0 == y.0 && x.1 == y.1, "k {k}: {} differs", x.0);
+            }
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn extract_matches_packing_base_by_base() {
+        let mut seed = 5u64;
+        let mut pk = Packed::default();
+        for _ in 0..300 {
+            let len = 1 + lcg(&mut seed) as usize % 300;
+            let s: Vec<u8> = (0..len).map(|_| b"ACGTNacgt"[lcg(&mut seed) as usize % 9]).collect();
+            pk.load(&s);
+            for _ in 0..20 {
+                let a = lcg(&mut seed) as usize % len;
+                let nb = 1 + lcg(&mut seed) as usize % (len - a);
+                let part = &s[a..a + nb];
+                if part.iter().any(|&b| ENCODE[b as usize] > 3) {
+                    continue;
+                }
+                let (mut want, mut got) = (Vec::new(), Vec::new());
+                pack(part, false, &mut want);
+                extract(&pk.fwd, a, nb, &mut got);
+                assert_eq!(got, want);
+                want.clear();
+                got.clear();
+                pack(part, true, &mut want);
+                extract(&pk.rc, len - a - nb, nb, &mut got);
+                assert_eq!(got, want);
+            }
+        }
+    }
+
+    #[test]
+    fn records_round_trip() {
+        let sp = Split::new(21, 4);
+        let mut seed = 3u64;
+        for _ in 0..200 {
+            let n = 1 + lcg(&mut seed) as usize % MAX_N;
+            let s: Vec<u8> = (0..n + 20).map(|_| b"ACGT"[lcg(&mut seed) as usize % 4]).collect();
+            for flip in [false, true] {
+                let mut out = Vec::new();
+                pack(&s, flip, &mut out);
+                assert_eq!(out.len() + 1, sp.rec_len(n));
+                let mut got = Vec::new();
+                kmers_of::<u64>(&out, s.len(), 21, |x| got.push(x));
+                let mut want = Vec::new();
+                crate::kmer::for_each_canonical::<u64>(&s, 21, |_, x| want.push(x));
+                if flip {
+                    want.reverse();
+                }
+                assert_eq!(got, want);
+            }
+        }
+    }
+}
