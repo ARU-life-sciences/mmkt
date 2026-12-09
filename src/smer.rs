@@ -1635,6 +1635,40 @@ struct TableOut<C> {
 /// A group's runs, where they go and their pieces in order.
 type RunBatch = (u64, Vec<Vec<u8>>);
 
+/// Empties `v`, with room for `n` items: if it has less, in an allocation
+/// of just that, the old freed first (a vector grown a step at a time
+/// leaves the steps' blocks resident in glibc's heaps).
+/// Says if it had to.
+fn room<T>(v: &mut Vec<T>, n: usize) -> bool {
+    v.clear();
+    let less = v.capacity() < n;
+    if less {
+        *v = Vec::new();
+        v.reserve_exact(n);
+    }
+    less
+}
+
+/// A thread's buffers for merging the runs of a range of windows, each
+/// mapped on its own: the runs' bytes, their k-mers and counts, and room
+/// to sort a window.
+struct FinBufs<C: Copy> {
+    raw: crate::util::Buf<u8>,
+    ks: crate::util::Buf<C>,
+    cs: crate::util::Buf<u16>,
+    buf: crate::util::Buf<C>,
+    tmp: crate::util::Buf<C>,
+}
+
+impl<C: Code> FinBufs<C> {
+    /// For a range of `n` entries at most (of `kb` bytes of k-mer in a run).
+    fn new(n: usize, kb: usize, sort: bool) -> FinBufs<C> {
+        use crate::util::Buf;
+        let s = if sort { n } else { 0 };
+        FinBufs { raw: Buf::zeroed(n * (kb + 2)), ks: Buf::zeroed(n), cs: Buf::zeroed(n), buf: Buf::zeroed(s), tmp: Buf::zeroed(s) }
+    }
+}
+
 struct RunWriter {
     tx: std::sync::mpsc::SyncSender<RunBatch>,
     thread: std::thread::JoinHandle<Result<()>>,
@@ -1736,13 +1770,29 @@ impl<C: Code> TableOut<C> {
     /// k-mer's bits below the window and its count in one word, by mmkt's
     /// radix sort, if they fit (k <= 62 here), else as pairs.
     fn sort_window(&self, w: usize, ks: &mut [C], cs: &mut [u16], buf: &mut Vec<C>, tmp: &mut Vec<C>) {
+        if self.radix_sorted() {
+            for v in [&mut *buf, &mut *tmp] {
+                room(v, ks.len());
+                v.resize(ks.len(), C::default());
+            }
+        }
+        self.sort_window_in(w, ks, cs, buf, tmp);
+    }
+
+    /// Whether [`TableOut::sort_window_in`] sorts by radix (in its room).
+    fn radix_sorted(&self) -> bool {
+        2 * self.k as u32 - self.tb + 16 <= C::BITS
+    }
+
+    /// [`TableOut::sort_window`] with room to sort of the window's length
+    /// in `buf` and `tmp` (none needed if not [`TableOut::radix_sorted`]).
+    fn sort_window_in(&self, w: usize, ks: &mut [C], cs: &mut [u16], buf: &mut [C], tmp: &mut [C]) {
         let low = 2 * self.k as u32 - self.tb;
-        if low + 16 <= C::BITS {
+        if self.radix_sorted() {
             let lmask = !(!C::default() << low);
-            buf.clear();
-            buf.extend(ks.iter().zip(cs.iter()).map(|(&x, &c)| ((x & lmask) << 16) | C::from_u64(c as u64)));
-            tmp.clear();
-            tmp.resize(buf.len(), C::default());
+            for ((b, &x), &c) in buf.iter_mut().zip(ks.iter()).zip(cs.iter()) {
+                *b = ((x & lmask) << 16) | C::from_u64(c as u64);
+            }
             crate::radix::msd_sort(buf, tmp, low + 16);
             let top = C::from_u64(w as u64) << low;
             for ((x, c), &p) in ks.iter_mut().zip(cs.iter_mut()).zip(buf.iter()) {
@@ -1773,7 +1823,6 @@ impl<C: Code> TableOut<C> {
         for w in 0..nw {
             start[w + 1] += start[w];
         }
-        let n = start[nw];
         // (the table's index is sized from all distinct k-mers, as counting
         // k-mer by k-mer does)
         let distinct: u64 = sorted.iter().map(|s| s.distinct).sum();
@@ -1783,15 +1832,64 @@ impl<C: Code> TableOut<C> {
                 *t += x;
             }
         }
-        // the bins' counts, window by window, on threads by ranges of windows
         let t0 = std::time::Instant::now();
+        let ranges = window_ranges(&start, 4 * rayon::current_num_threads());
+        if whole {
+            return self.add_whole(sorted, &start, &ranges, distinct, prefix, t0);
+        }
+        if self.runs.is_none() {
+            let runs = Temp::create(&self.temp, "runs")?;
+            let (file, path) = runs.handle()?;
+            self.writer = Some(RunWriter::start(file, path, self.pending.clone()));
+            self.runs = Some(runs);
+        }
+        // each range of windows' run straight from the bins' counts: a
+        // window's from each bin in turn (runs are sorted when merged)
+        let kb = self.kb();
+        let bytes: Vec<Vec<u8>> = ranges
+            .par_iter()
+            .map(|r| {
+                let (a, b) = (start[r.start], start[r.end]);
+                let mut v = Vec::with_capacity((b - a) * (kb + 2));
+                let mut t = [0u8; 16];
+                for w in r.clone() {
+                    for s in &sorted {
+                        let (lo, hi) = (s.bounds[w] as usize, s.bounds[w + 1] as usize);
+                        for (&x, &c) in s.keys[lo..hi].iter().zip(&s.counts[lo..hi]) {
+                            // SAFETY: t holds 16 bytes, at least C::BYTES
+                            unsafe { x.store_be(t.as_mut_ptr()) };
+                            v.extend_from_slice(&t[C::BYTES - kb..C::BYTES]);
+                            v.extend_from_slice(&c.to_le_bytes());
+                        }
+                    }
+                }
+                v
+            })
+            .collect();
+        drop(sorted);
+        let t0 = tick(Ck::AddEncode, t0);
+        // the windows in order, one after another, written while the next
+        // group is counted
+        let len: u64 = bytes.iter().map(|b| b.len() as u64).sum();
+        let off = self.runs.as_ref().unwrap().reserve(len);
+        self.groups.push(start.iter().map(|&x| off + (x * (kb + 2)) as u64).collect());
+        self.pending.fetch_add(len, Relaxed);
+        self.writer.as_mut().unwrap().send((off, bytes))?;
+        tick(Ck::AddWait, t0);
+        Ok(())
+    }
+
+    /// [`TableOut::add_group`] of the only group: the bins' counts
+    /// gathered window by window, each window sorted, and the table
+    /// written from them at once.
+    fn add_whole(&mut self, sorted: Vec<Sorted<C>>, start: &[usize], ranges: &[Range<usize>], distinct: u64, prefix: &Path, t0: std::time::Instant) -> Result<()> {
+        let n = start[start.len() - 1];
         let mut ks = vec![C::default(); n];
         let mut cs = vec![0u16; n];
-        let ranges = window_ranges(&start, 4 * rayon::current_num_threads());
         {
             let (mut kr, mut cr) = (&mut ks[..], &mut cs[..]);
             let mut jobs = Vec::with_capacity(ranges.len());
-            for r in &ranges {
+            for r in ranges {
                 let l = start[r.end] - start[r.start];
                 let (ka, kb) = kr.split_at_mut(l);
                 let (ca, cb) = cr.split_at_mut(l);
@@ -1813,74 +1911,35 @@ impl<C: Code> TableOut<C> {
                             at[w - r.start] += hi - lo;
                         }
                     }
-                    // (runs are sorted when merged: only a table written at
-                    // once needs its windows sorted here)
-                    if whole {
-                        for w in r.clone() {
-                            let (a, b) = (start[w] - base, start[w + 1] - base);
-                            self.sort_window(w, &mut ka[a..b], &mut ca[a..b], buf, tmp);
-                        }
+                    for w in r.clone() {
+                        let (a, b) = (start[w] - base, start[w + 1] - base);
+                        self.sort_window(w, &mut ka[a..b], &mut ca[a..b], buf, tmp);
                     }
                 },
             );
         }
         drop(sorted);
         let t0 = tick(Ck::AddCopy, t0);
-        if whole {
-            self.direct = true;
-            let mut out = KtabStream::create(prefix, self.k, self.min_count, self.parts, distinct)?;
-            out.given_also(&self.dropped);
-            if let Some(f) = self.by_first_byte(|w| (start[w + 1] - start[w]) as u64) {
-                out.split_now(&f)?;
-            }
-            let enc = out.encoder();
-            let chunks: Vec<_> = ranges
-                .par_iter()
-                .map(|r| {
-                    let (a, b) = (start[r.start], start[r.end]);
-                    let (mut bytes, mut runs) = (Vec::new(), Vec::new());
-                    enc.encode(&ks[a..b], &cs[a..b], &mut bytes, &mut runs);
-                    (bytes, runs)
-                })
-                .collect();
-            let t0 = tick(Ck::AddEncode, t0);
-            out.append(&chunks)?;
-            out.finish()?;
-            tick(Ck::AddWrite, t0);
-            return Ok(());
+        self.direct = true;
+        let mut out = KtabStream::create(prefix, self.k, self.min_count, self.parts, distinct)?;
+        out.given_also(&self.dropped);
+        if let Some(f) = self.by_first_byte(|w| (start[w + 1] - start[w]) as u64) {
+            out.split_now(&f)?;
         }
-        if self.runs.is_none() {
-            let runs = Temp::create(&self.temp, "runs")?;
-            let (file, path) = runs.handle()?;
-            self.writer = Some(RunWriter::start(file, path, self.pending.clone()));
-            self.runs = Some(runs);
-        }
-        let kb = self.kb();
-        let bytes: Vec<Vec<u8>> = ranges
+        let enc = out.encoder();
+        let chunks: Vec<_> = ranges
             .par_iter()
             .map(|r| {
                 let (a, b) = (start[r.start], start[r.end]);
-                let mut v = Vec::with_capacity((b - a) * (kb + 2));
-                let mut t = [0u8; 16];
-                for (&x, &c) in ks[a..b].iter().zip(&cs[a..b]) {
-                    // SAFETY: t holds 16 bytes, at least C::BYTES
-                    unsafe { x.store_be(t.as_mut_ptr()) };
-                    v.extend_from_slice(&t[C::BYTES - kb..C::BYTES]);
-                    v.extend_from_slice(&c.to_le_bytes());
-                }
-                v
+                let (mut bytes, mut runs) = (Vec::new(), Vec::new());
+                enc.encode(&ks[a..b], &cs[a..b], &mut bytes, &mut runs);
+                (bytes, runs)
             })
             .collect();
-        drop((ks, cs));
         let t0 = tick(Ck::AddEncode, t0);
-        // the windows in order, one after another, written while the next
-        // group is counted
-        let len: u64 = bytes.iter().map(|b| b.len() as u64).sum();
-        let off = self.runs.as_ref().unwrap().reserve(len);
-        self.groups.push(start.iter().map(|&x| off + (x * (kb + 2)) as u64).collect());
-        self.pending.fetch_add(len, Relaxed);
-        self.writer.as_mut().unwrap().send((off, bytes))?;
-        tick(Ck::AddWait, t0);
+        out.append(&chunks)?;
+        out.finish()?;
+        tick(Ck::AddWrite, t0);
         Ok(())
     }
 
@@ -1898,7 +1957,11 @@ impl<C: Code> TableOut<C> {
         if let Some(w) = self.writer.take() {
             w.finish()?;
         }
-        tick(Ck::AddWait, t0);
+        let t0 = tick(Ck::AddWait, t0);
+        // (the last runs, freed once written, go back: the merge's buffers
+        // are mapped on their own and would not use their room)
+        crate::util::trim_heap();
+        tick(Ck::Trim, t0);
         let mut out = KtabStream::create(prefix, self.k, self.min_count, self.parts, self.n)?;
         out.given_also(&self.dropped);
         let enc = out.encoder();
@@ -1916,13 +1979,25 @@ impl<C: Code> TableOut<C> {
         let threads = rayon::current_num_threads();
         let per = 3 * (kb + 2) + 3 * C::BYTES + 2;
         let most = ((self.memory as f64 * 0.7) as usize / (threads * per)).max(1);
-        let ranges = window_ranges(&total, (16 * threads).max(total[nw].div_ceil(most)));
+        // (ranges of `most` entries at most, but for a window bigger alone,
+        // so that a thread's kept buffers take nearly every range)
+        let ranges = window_ranges_within(&total, most.min(total[nw].div_ceil(16 * threads)).max(1));
+        // the threads' buffers and the batches' bytes, once written, are
+        // kept for the next batch (a fresh page costs a fault, and a batch
+        // takes about as much as the one before)
+        let pool: Mutex<Vec<FinBufs<C>>> = Mutex::new(Vec::new());
+        let most_bytes = most * enc.entry_bytes() + 2 * C::BYTES;
+        let rss = std::env::var_os("MMKT_RSS").is_some();
+        let spare: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
         let out = std::thread::scope(|sc| -> Result<KtabStream> {
             let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<crate::fastk::ktab::Chunk>>(0);
+            let spare = &spare;
             let writer = sc.spawn(move || -> Result<KtabStream> {
                 for chunks in rx {
                     let t0 = std::time::Instant::now();
                     out.append(&chunks)?;
+                    // (only the vectors of the planned size are kept)
+                    spare.lock().unwrap().extend(chunks.into_iter().map(|(b, _)| b).filter(|b| b.capacity() == most_bytes));
                     tick(Ck::FinAppend, t0);
                 }
                 Ok(out)
@@ -1933,9 +2008,17 @@ impl<C: Code> TableOut<C> {
                     let chunks: Vec<_> = rs
                         .par_iter()
                         .map(|r| -> Result<_> {
-                            // each group's windows `r`, read at once
+                            // (a range within a thread's plan takes its kept
+                            // buffers; a bigger one, from a big window, its own)
                             let n = total[r.end] - total[r.start];
-                            let mut raw = vec![0u8; n * (kb + 2)];
+                            let kept = n <= most;
+                            let sort = self.radix_sorted();
+                            let mut fb = match kept {
+                                true => pool.lock().unwrap().pop().unwrap_or_else(|| FinBufs::new(most, kb, sort)),
+                                false => FinBufs::new(n, kb, sort),
+                            };
+                            let FinBufs { raw, ks, cs, buf, tmp } = &mut fb;
+                            // each group's windows `r`, read at once
                             let mut parts = Vec::with_capacity(self.groups.len());
                             let mut at = 0usize;
                             for g in &self.groups {
@@ -1944,29 +2027,49 @@ impl<C: Code> TableOut<C> {
                                 parts.push(at);
                                 at += l;
                             }
-                            let (mut ks, mut cs) = (Vec::with_capacity(n), Vec::with_capacity(n));
-                            let (mut buf, mut tmp) = (Vec::new(), Vec::new());
                             let mut t = [0u8; 16];
+                            let mut i = 0;
                             for w in r.clone() {
-                                let a = ks.len();
+                                let a = i;
                                 for (g, &p) in self.groups.iter().zip(&parts) {
                                     let (lo, hi) = ((g[w] - g[r.start]) as usize, (g[w + 1] - g[r.start]) as usize);
                                     for e in raw[p + lo..p + hi].chunks_exact(kb + 2) {
                                         t[C::BYTES - kb..C::BYTES].copy_from_slice(&e[..kb]);
                                         // SAFETY: t holds 16 bytes, at least C::BYTES
-                                        ks.push(unsafe { C::load_be(t.as_ptr()) });
-                                        cs.push(u16::from_le_bytes([e[kb], e[kb + 1]]));
+                                        ks[i] = unsafe { C::load_be(t.as_ptr()) };
+                                        cs[i] = u16::from_le_bytes([e[kb], e[kb + 1]]);
+                                        i += 1;
                                     }
                                 }
-                                let b = ks.len();
-                                self.sort_window(w, &mut ks[a..b], &mut cs[a..b], &mut buf, &mut tmp);
+                                let m = if sort { i - a } else { 0 };
+                                self.sort_window_in(w, &mut ks[a..i], &mut cs[a..i], &mut buf[..m], &mut tmp[..m]);
                             }
-                            let (mut bytes, mut rs) = (Vec::new(), Vec::new());
-                            enc.encode(&ks, &cs, &mut bytes, &mut rs);
+                            let need = n * enc.entry_bytes() + 2 * C::BYTES;
+                            let mut bytes = match need <= most_bytes {
+                                true => spare.lock().unwrap().pop().unwrap_or_else(|| Vec::with_capacity(most_bytes)),
+                                false => Vec::with_capacity(need),
+                            };
+                            bytes.clear();
+                            let mut rs = Vec::new();
+                            enc.encode(&ks[..n], &cs[..n], &mut bytes, &mut rs);
+                            if kept {
+                                let mut p = pool.lock().unwrap();
+                                if p.len() < threads {
+                                    p.push(fb);
+                                }
+                            }
                             Ok((bytes, rs))
                         })
                         .collect::<Result<_>>()?;
                     let t0 = tick(Ck::FinCompute, t0);
+                    if rss {
+                        let mib = |b: usize| b as f64 / (1u64 << 20) as f64;
+                        let fb: usize = pool.lock().unwrap().iter().map(|f| f.raw.len() + (f.ks.len() + f.buf.len() + f.tmp.len()) * C::BYTES + f.cs.len() * 2).sum();
+                        let sp: usize = spare.lock().unwrap().iter().map(|b| b.capacity()).sum();
+                        let now: usize = chunks.iter().map(|(b, _)| b.capacity()).sum();
+                        let n: usize = rs.iter().map(|r| total[r.end] - total[r.start]).sum();
+                        eprintln!("  @fin entries {n} pool {:.0} spare {:.0} batch {:.0} MiB | {}", mib(fb), mib(sp), mib(now), crate::util::mem_parts());
+                    }
                     // (the writer stopped on an error, which its join gives)
                     let sent = tx.send(chunks);
                     tick(Ck::FinWait, t0);
@@ -2012,6 +2115,24 @@ fn window_ranges(start: &[usize], parts: usize) -> Vec<Range<usize>> {
     }
     if a < nw {
         out.push(a..nw);
+    }
+    out
+}
+
+/// Windows cut into ranges of at most `most` entries each, but for a
+/// window of more on its own (`start`: where each window starts, and the
+/// end).
+fn window_ranges_within(start: &[usize], most: usize) -> Vec<Range<usize>> {
+    let nw = start.len() - 1;
+    let mut out = Vec::new();
+    let mut a = 0;
+    while a < nw {
+        let mut b = a + 1;
+        while b < nw && start[b + 1] - start[a] <= most {
+            b += 1;
+        }
+        out.push(a..b);
+        a = b;
     }
     out
 }
