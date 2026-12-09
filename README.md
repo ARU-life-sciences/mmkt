@@ -24,6 +24,8 @@ It is faster. The table gives wall-clock seconds on an AMD EPYC 7713 node, at k 
 | Count a 604 Mb genome | 16 | 26.7 | 5.4 |
 | Shared k-mers of every pair of 24 tables | 4 | 94.9 (50 Logex runs) | 15.2 (`mmkt shared`) |
 
+On 26.8 Gb of HiFi reads with 7 threads, counting with a table and profiles (`-t -p`) took mmkt 284-353 s from k31 to k64, and FastK 701-861 s, on one Intel Xeon node; the details are under [Memory](#memory).
+
 Where FastK has a bug, mmkt gives the correct result. For example, FastK drops the last record of a FASTA file without a final newline, and crashes on input with no k-mers. Its Fastmerge writes k-mers out of order with two or three inputs. notes/fastk_review.md lists every case, and PLAN.md ("Deliberate differences from FastK") lists what mmkt does instead.
 
 Not supported yet:
@@ -81,19 +83,21 @@ Otherwise mmkt counts k-mer by k-mer, as it reads a batch at a time. The budget 
 
 Counting k-mer by k-mer is faster without profiles up to k 32, where a k-mer fits a 64-bit word, and at low coverage, where few super-mers repeat. Through super-mers, profiles cost little more than the count, and at high coverage above k 32 the count is faster too. On the read set below, without profiles, k-mer by k-mer took 140 s at k21, 169 s at k31 and 379 s at k40, and through super-mers 274, 192 and 238 s; with profiles, k-mer by k-mer took 346 s at k21 and 436 s at k31, and through super-mers 286 and 248 s (December 2026). `MMKT_SMER=1` or `MMKT_SMER=0` makes mmkt count one way or the other.
 
-These are runs of version 4f01e0c on 26.8 Gb of PacBio HiFi reads (gzipped FASTA; 888 million distinct 31-mers), with 7 threads on one Intel Xeon Gold 6242 node. All of them gave the same histogram, the mmkt runs the same table, and the two mmkt runs with `-p` the same profiles:
+These are runs of version f5dc94f on 26.8 Gb of PacBio HiFi reads (gzipped FASTA; 888 million distinct 31-mers), with 7 threads on one Intel Xeon Gold 6242 node: mmkt with its defaults (there `--mem 12`) and `--parts 7`, FastK with `-T7` (December 2026). Every run gave FastK's histogram and table, and those with `-p` profiles with FastK's counts. FastK writes some runs of equal counts as two bytes where mmkt writes one, so the profile files themselves differ.
 
-| Run | Wall-clock (s) | Peak memory (GiB) |
-|---|---:|---:|
-| `mmkt count -k 31 -t --mem 12` (the default there) | 244 | 12.0 |
-| `mmkt count -k 31 -t --mem 4` | 368 | 4.0 |
-| `mmkt count -k 31 -t --mem 2` | 403 | 2.0 |
-| `FastK -k31 -t1` | 426 | 8.9 |
-| `mmkt count -k 31 -t -p --parts 7 --mem 12` | 760 | 12.0 |
-| `mmkt count -k 31 -t -p --parts 7 --mem 4` | 920 | 4.0 |
-| `FastK -k31 -t1 -p` | 723 | 8.9 |
+| Run | mmkt (s) | FastK (s) | mmkt peak (GiB) | FastK peak (GiB) |
+|---|---:|---:|---:|---:|
+| k31, table (`-t`), counted k-mer by k-mer | 197 | 497 | 11.8 | 8.9 |
+| k31, table and profiles (`-t -p`) | 290 | 701 | 6.9 | 8.9 |
+| k40, `-t -p` | 284 | 861 | 6.3 | 11.2 |
+| k48, `-t -p` | 312 | 767 | 6.1 | 11.3 |
+| k64, `-t -p` | 353 | 717 | 8.0 | 11.3 |
 
-The count keeps within `--mem`, the program and the reader's buffers included: on this read set, k31 at `--mem 1` peaked at 0.85 GiB and at `--mem 12` at 11.8 GiB, and k64 at `--mem 4` at 3.9 GiB. With `-p` at `--mem 4`, k40 peaked at 3.9 GiB, k48 at 3.91 GiB and k64 at 3.87 GiB; before the profiling read the table a window at a time (December 2026), it took k48 to 4.02 GiB and k64 to 4.5 GiB. Some 64 MB, and 8 MB a thread, of the budget are kept for memory it does not track (the program, the threads' stacks, the pages of a file being read). Before version 05043f2 the program and the reader's buffers were not counted, and before the merge's windows were all sized from the budget (December 2026), k64 at `--mem 4` peaked at 4.4 GiB and k31 at `--mem 1` at 1.1 GiB. Before the table was written as it was merged, the `--mem 4` count peaked at 9.4 GiB, and before the budget (version 505d02b) a count took 24 GiB. Before `-p` profiled against the table on disk (version 4f01e0c), `-p --mem 12` peaked at 15.5 GiB. Profiling looks k-mers up at random in the table, which suits a large CPU cache: here 312 of the 760 s went on lookups, while on AMD EPYC 7713 nodes (256 MB of cache) the count with `-p --mem 12` took 401 s against FastK's 573 s on the same node (December 2026; at k40, where mmkt looks up 16-byte keys, 616 s against 505 s). Counting longer k-mers, on another EPYC node, `mmkt count -t --mem 12` took 366-384 s at k48 against FastK's 414 s, and 452-484 s at k64 against 480 s (version 08204e6). With `-p --mem 12`, on another Xeon Gold 6242 node, mmkt took 939 s against FastK's 628 s at k40, 1143 s against 658 s at k48 and 1332 s against 884 s at k64 (version 8c1394f): above k31, profiling costs mmkt more than it costs FastK. Times on these shared nodes vary from run to run: an earlier run on another node of the same model gave 186 s for `--mem 12` (then not spilling), 407 s for FastK and 581 s for FastK with `-p`.
+Counting k-mer by k-mer fills its budget before it spills, hence its peak at k31.
+
+The count keeps within `--mem`, the program and the reader's buffers included. Counting k-mer by k-mer on this read set, k31 at `--mem 1` peaked at 0.85 GiB and at `--mem 12` at 11.8 GiB; some 64 MB, and 8 MB a thread, of the budget are kept for memory it does not track (the program, the threads' stacks, the pages of a file being read). Through super-mers, with `-t -p` on an AMD EPYC 7713 node, k64 at `--mem 4` peaked at 3.67 GiB (350 s) and k31 at `--mem 1` at 0.90 GiB (346 s); a quarter of the budget is kept for what it does not track. A bin whose super-mers rarely repeat takes more memory than its size suggests: here one of the 4096 bins, 128 MB of super-mers seen 1.9 times each on average, took 3.1 GiB at k64, 24 bytes a byte against at most 13 for the bins before it. So the threads take the memory a bin needs in shares once its distinct super-mers are known, and wait for each other when the memory runs short; before version b94320b, k64 at `--mem 4` peaked at 4.72 GiB in 353 s on the same node, and k31 at `--mem 1` at 1.08 GiB in 361 s. A single bin that needs more than the budget is still counted, on its own.
+
+Before mmkt counted through super-mers by default (version f5dc94f, December 2026), it profiled by looking every k-mer up again in the table: on the Xeon node above, k31 with `-t -p --mem 12` took 760 s against FastK's 723 s, and at k40, k48 and k64, 939, 1143 and 1332 s against FastK's 628, 658 and 884 s. Before version 05043f2 the program and the reader's buffers were not counted in the budget, before the table was written as it was merged a `--mem 4` count peaked at 9.4 GiB, and before the budget (version 505d02b) a count took 24 GiB. Times on these shared nodes vary from run to run, and more between nodes: the AMD node took 350 s for k64 `-t -p --mem 4`, where a Xeon Gold 6226R node had taken 307 s.
 
 ## Quick start
 

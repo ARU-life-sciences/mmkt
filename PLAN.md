@@ -763,6 +763,32 @@ See bottom of this file and `~/hub/projects/mmkt.md`.
     input (a satellite making up much of a genome) would pass --mem;
     chunk and fragment indexes take 8 bytes a bin a chunk (4096 bins,
     32 Mb chunks: 26 MB for 26.8 Gb). Faster split (SIMD keys).
+- 2026-12-09: super-mers against FastK, and held within --mem (b94320b).
+  - Defaults against FastK, full set, one Xeon Gold 6242 node (f5dc94f;
+    mmkt --mem 12 --parts 7 -T 7, FastK -T7): k31 -t 197 s against 497;
+    -t -p k31 290 against 701, k40 284 against 861, k48 312 against 767,
+    k64 353 against 717; peaks 6.1-8.0 GiB with -p against 8.9-11.3.
+    Hist, entries and profile counts all = FastK's (14 checks).
+  - --mem 4 overran at k64 (4.72 GiB) and --mem 1 at k31 (1.05):
+    MMKT_RSS_GROUPS showed one bin (2493: 128 MB of super-mers, seen 1.9
+    times each, slots 60% of its k-mers against 5-30%) taking 3.08 GiB
+    against 2.10 planned (24 bytes a byte; at most 13 before it), the
+    idle threads' scratches keeping 0.7 GiB, and 0.85 GiB of freed heap
+    resident. Per bin (MMKT_BINLOG, 3.1 Gb): bytes a byte p99 20, k-mers
+    a byte p99 17, neither bounds that bin; its slots, known once it is
+    deduplicated, do (about 50 bytes a slot at k64, 35 at k31).
+  - So a Gate: a group's n threads hold n shares of its per-thread
+    estimate; a bin takes the shares its projected size needs once
+    deduplicated, from free ones, else idle scratches' (given back,
+    biggest first), else waits; with no other bin running it goes on.
+    Scratches keep their memory until shares are wanted; the heap is
+    trimmed at each group. Shrinking at every bin instead (gate1) did
+    not cost time on 3.1 Gb either. Same EPYC 7713 node, full set, -t -p:
+    k64 --mem 4 350 s, 3.67 GiB against 353 s, 4.72 GiB; k31 --mem 1
+    346 s, 0.90 GiB against 361 s, 1.08 GiB. 3.1 Gb k48 --mem 12: 83-87 s against 84, peak
+    8.1-8.5 GiB against 9.0-9.6.
+  - The same runs take longer on the EPYC nodes than on Xeons (k64 --mem
+    4: 350 s against 307 on a 6226R; system time 400+ s against 250).
 
 ## Deliberate differences from FastK
 
