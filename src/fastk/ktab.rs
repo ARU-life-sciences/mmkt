@@ -1325,13 +1325,25 @@ pub(crate) struct KtabStream {
     k: usize,
     stub: PathBuf,
     hidden: Vec<PathBuf>,
-    file: File,
+    /// The parts being written: the first only, or all of them once split
+    /// ([`KtabStream::split_now`]).
+    files: Vec<File>,
+    /// Entries written to each of `files`.
+    fill: Vec<u64>,
+    /// Each first byte's part and the k-mers the split was by, once split.
+    early: Option<Box<Early>>,
     enc: Encoder,
     /// Entries written.
     n: u64,
     /// Entries per prefix of `enc.fbits` bits.
     fine: Vec<u64>,
     /// K-mers given, kept or not, per first byte (which parts split by).
+    firsts: [u64; 256],
+}
+
+/// A [`KtabStream`] split into parts before its entries came.
+struct Early {
+    part_of: [u32; 256],
     firsts: [u64; 256],
 }
 
@@ -1346,7 +1358,33 @@ impl KtabStream {
         let file = open_rw(&hidden[0])?;
         let enc = Encoder::new(k, min_count.max(1), index_bytes(guess, k));
         let fine = vec![0u64; 1 << enc.fbits];
-        Ok(KtabStream { k, stub, hidden, file, enc, n: 0, fine, firsts: [0; 256] })
+        Ok(KtabStream { k, stub, hidden, files: vec![file], fill: vec![0], early: None, enc, n: 0, fine, firsts: [0; 256] })
+    }
+
+    /// Splits the table into its parts now, before any entry comes, from
+    /// the k-mers yet to come (kept or not) by first byte, which with those
+    /// given before are all it is split by: each entry then goes straight
+    /// to its part, and [`KtabStream::finish`] has none to copy (and checks
+    /// the k-mers that came were those).
+    pub(crate) fn split_now(&mut self, coming: &[u64; 256]) -> Result<()> {
+        let parts = self.hidden.len();
+        if parts == 1 || self.n > 0 || self.early.is_some() {
+            return Ok(());
+        }
+        let mut firsts = self.firsts;
+        for (t, &x) in firsts.iter_mut().zip(coming) {
+            *t += x;
+        }
+        let mut part_of = [0u32; 256];
+        for (j, &(a, b)) in split_first_bytes(&firsts, parts).iter().enumerate() {
+            part_of[a..b].fill(j as u32);
+        }
+        for path in &self.hidden[1..] {
+            self.files.push(open_rw(path)?);
+        }
+        self.fill = vec![0; parts];
+        self.early = Some(Box::new(Early { part_of, firsts }));
+        Ok(())
     }
 
     /// Notes k-mers given before [`KtabStream::append`] saw them (dropped
@@ -1371,18 +1409,37 @@ impl KtabStream {
     /// entries so far, on this thread (a count writes one window of buckets
     /// while the next is merged).
     pub(crate) fn append(&mut self, chunks: &[Chunk]) -> Result<()> {
-        use std::os::unix::fs::FileExt;
-        let eb = self.enc.entry_bytes() as u64;
-        let mut at = PART_HEADER as u64 + self.n * eb;
+        let eb = self.enc.entry_bytes();
+        let sh = self.enc.fbits - 8;
         for (bytes, runs) in chunks {
-            self.file.write_all_at(bytes, at).at(&self.hidden[0])?;
-            at += bytes.len() as u64;
+            // each part's entries to its file (all to the first if not split)
+            let (mut part, mut from, mut at) = (0usize, 0usize, 0usize);
             for &(p, c, a) in runs {
                 self.fine[p as usize] += c;
-                self.firsts[(p >> (self.enc.fbits - 8)) as usize] += a;
+                self.firsts[(p >> sh) as usize] += a;
+                let q = self.early.as_ref().map_or(0, |e| e.part_of[(p >> sh) as usize] as usize);
+                if q != part {
+                    self.put(part, &bytes[from..at])?;
+                    (part, from) = (q, at);
+                }
+                at += c as usize * eb;
             }
+            debug_assert_eq!(at, bytes.len());
+            self.put(part, &bytes[from..])?;
         }
-        self.n = (at - PART_HEADER as u64) / eb;
+        self.n = self.fill.iter().sum();
+        Ok(())
+    }
+
+    /// Writes `bytes` (whole entries) after part `part`'s entries so far.
+    fn put(&mut self, part: usize, bytes: &[u8]) -> Result<()> {
+        use std::os::unix::fs::FileExt;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let eb = self.enc.entry_bytes() as u64;
+        self.files[part].write_all_at(bytes, PART_HEADER as u64 + self.fill[part] * eb).at(&self.hidden[part])?;
+        self.fill[part] += bytes.len() as u64 / eb;
         Ok(())
     }
 
@@ -1409,17 +1466,26 @@ impl KtabStream {
             })
             .collect();
         let parts = self.hidden.len();
-        let mut fill = vec![total];
-        if parts > 1 {
+        if let Some(e) = &self.early {
+            if e.firsts != self.firsts {
+                return Err(Error::Invalid(format!(
+                    "{}: its parts were split by k-mers other than those that came (a bug in mmkt)",
+                    self.stub.display()
+                )));
+            }
+            for j in 1..parts {
+                self.files[j].write_all_at(&part_header(k, self.fill[j]), 0).at(&self.hidden[j])?;
+            }
+        } else if parts > 1 {
             let mut kept = [0u64; 256];
             for (b, c) in kept.iter_mut().zip(self.fine.chunks(1 << (fbits - 8))) {
                 *b = c.iter().sum();
             }
             let split = split_first_bytes(&self.firsts, parts);
             let first = |x: usize| kept[..x.min(256)].iter().sum::<u64>();
-            fill = split.iter().map(|&(a, b)| first(b) - first(a)).collect();
+            let fill: Vec<u64> = split.iter().map(|&(a, b)| first(b) - first(a)).collect();
             let from: Vec<u64> = split.iter().map(|&(a, _)| first(a)).collect();
-            let src = &self.file;
+            let src = &self.files[0];
             let hidden = &self.hidden;
             let fl = &fill;
             (1..parts).into_par_iter().try_for_each(|p| -> Result<()> {
@@ -1427,9 +1493,10 @@ impl KtabStream {
                 dst.write_all_at(&part_header(k, fl[p]), 0).at(&hidden[p])?;
                 copy_at(src, &hidden[0], PART_HEADER as u64 + from[p] * eb, fl[p] * eb, &dst, &hidden[p], PART_HEADER as u64)
             })?;
-            self.file.set_len(PART_HEADER as u64 + fill[0] * eb).at(&self.hidden[0])?;
+            self.files[0].set_len(PART_HEADER as u64 + fill[0] * eb).at(&self.hidden[0])?;
+            self.fill = fill;
         }
-        self.file.write_all_at(&part_header(k, fill[0]), 0).at(&self.hidden[0])?;
+        self.files[0].write_all_at(&part_header(k, self.fill[0]), 0).at(&self.hidden[0])?;
         let mut head = Vec::with_capacity(16);
         for v in [k as i32, parts as i32, self.enc.keep as i32, ibyte as i32] {
             head.extend_from_slice(&v.to_le_bytes());
@@ -1450,38 +1517,41 @@ impl KtabStream {
         let (old, new) = (self.enc, Encoder::new(self.k, self.enc.keep, ibyte));
         let (oeb, kbits) = (old.entry_bytes(), 8 * kmer_bytes(self.k) as u32);
         let low = kbits - old.fbits; // bits of a padded k-mer below its prefix
-        let path = self.hidden[0].clone();
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let tmp = path.with_file_name(format!("{name}.re{}", std::process::id()));
-        let out = open_rw(&tmp)?;
+        // (the parts' entries in order: a prefix's run may go on into the next)
         let (mut p, mut left) = (0usize, 0u64);
-        let (mut i, mut w) = (0u64, PART_HEADER as u64);
         let (mut buf, mut bytes, mut runs) = (vec![0u8; oeb << 16], Vec::new(), Vec::new());
-        while i < self.n {
-            let m = (self.n - i).min(1 << 16) as usize;
-            self.file.read_exact_at(&mut buf[..m * oeb], PART_HEADER as u64 + i * oeb as u64).at(&path)?;
-            bytes.clear();
-            for e in buf[..m * oeb].chunks_exact(oeb) {
-                while left == 0 {
-                    left = self.fine[p];
-                    p += 1;
+        for j in 0..self.files.len() {
+            let path = self.hidden[j].clone();
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let tmp = path.with_file_name(format!("{name}.re{}", std::process::id()));
+            let out = open_rw(&tmp)?;
+            let (mut i, mut w) = (0u64, PART_HEADER as u64);
+            while i < self.fill[j] {
+                let m = (self.fill[j] - i).min(1 << 16) as usize;
+                self.files[j].read_exact_at(&mut buf[..m * oeb], PART_HEADER as u64 + i * oeb as u64).at(&path)?;
+                bytes.clear();
+                for e in buf[..m * oeb].chunks_exact(oeb) {
+                    while left == 0 {
+                        left = self.fine[p];
+                        p += 1;
+                    }
+                    left -= 1;
+                    let mut s = [0u8; 16];
+                    s[C::BYTES - old.hbyte..C::BYTES].copy_from_slice(&e[..old.hbyte]);
+                    // SAFETY: s holds 16 bytes, at least C::BYTES
+                    let low_bits = unsafe { C::load_be(s.as_ptr()) } & !(!C::default() << low);
+                    let x = ((C::from_u64((p - 1) as u64) << low) | low_bits) >> old.pad;
+                    new.put(x, u16::from_le_bytes([e[old.hbyte], e[old.hbyte + 1]]), &mut bytes, &mut runs);
                 }
-                left -= 1;
-                let mut s = [0u8; 16];
-                s[C::BYTES - old.hbyte..C::BYTES].copy_from_slice(&e[..old.hbyte]);
-                // SAFETY: s holds 16 bytes, at least C::BYTES
-                let low_bits = unsafe { C::load_be(s.as_ptr()) } & !(!C::default() << low);
-                let x = ((C::from_u64((p - 1) as u64) << low) | low_bits) >> old.pad;
-                new.put(x, u16::from_le_bytes([e[old.hbyte], e[old.hbyte + 1]]), &mut bytes, &mut runs);
+                runs.clear();
+                out.write_all_at(&bytes, w).at(&tmp)?;
+                w += bytes.len() as u64;
+                i += m as u64;
             }
-            runs.clear();
-            out.write_all_at(&bytes, w).at(&tmp)?;
-            w += bytes.len() as u64;
-            i += m as u64;
+            // the open file is the part from here on, under its name
+            std::fs::rename(&tmp, &path).at(&path)?;
+            self.files[j] = out;
         }
-        // the open file is the part from here on, under its name
-        std::fs::rename(&tmp, &path).at(&path)?;
-        self.file = out;
         self.enc = new;
         Ok(())
     }
@@ -1664,10 +1734,19 @@ mod tests {
                 write_ktab(&whole, k, &[Piece { base: 0u64, keys: Keys::U64(&narrow), counts: &cs }], keep, parts).unwrap();
                 assert!(read_all(&whole, parts) == want, "k={k} u64 words");
             }
-            for guess in [0u64, ks.len() as u64, u64::MAX] {
-                let tag = format!("k={k} n={} -t{keep} parts={parts} guess={guess}", ks.len());
+            // (split at the end, or before any entry comes by every k-mer's
+            // first byte)
+            for (guess, early) in [0u64, ks.len() as u64, u64::MAX].into_iter().flat_map(|g| [(g, false), (g, k >= 4)]) {
+                let tag = format!("k={k} n={} -t{keep} parts={parts} guess={guess} early={early}", ks.len());
                 let streamed = dir.join("streamed");
                 let mut s = KtabStream::create(&streamed, k, keep, parts, guess).unwrap();
+                if early {
+                    let mut coming = [0u64; 256];
+                    for &x in &all {
+                        coming[(x >> (2 * k - 8)) as usize] += 1;
+                    }
+                    s.split_now(&coming).unwrap();
+                }
                 let e = s.encoder();
                 let mut chunks = Vec::new();
                 for (i, (kc, cc)) in ks.chunks(977).zip(cs.chunks(977)).enumerate() {

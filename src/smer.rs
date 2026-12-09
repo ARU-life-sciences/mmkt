@@ -51,6 +51,43 @@ use crate::scatter::Phases;
 use crate::seqs::{Batcher, Sequences, Tally};
 use crate::{Error, ReadOptions, Result, TableOptions};
 
+/// `MMKT_TIMING`'s finer clocks: wall time, or for the `+` ones time
+/// summed over threads, printed at the end as `@t` lines (seconds).
+static CLOCKS: [AtomicU64; 22] = [const { AtomicU64::new(0) }; 22];
+const CLOCK_NAMES: [&str; 22] = [
+    "split:wait", "split:take", "split:chunks+", "read:wait",
+    "bins:par", "bins:busy+", "bins:gate+", "bins:dedup+",
+    "add:copy", "add:encode", "add:write", "add:wait",
+    "fin:compute", "fin:append", "fin:wait", "fin:finish",
+    "asm:read", "asm:stitch", "asm:combine", "asm:write+",
+    "close+", "trim",
+];
+#[derive(Clone, Copy)]
+enum Ck {
+    SplitWait, SplitTake, SplitChunks, ReadWait,
+    BinsPar, BinsBusy, GateWait, BinsDedup,
+    AddCopy, AddEncode, AddWrite, AddWait,
+    FinCompute, FinAppend, FinWait, FinFinish,
+    AsmRead, AsmStitch, AsmCombine, AsmWrite,
+    Close, Trim,
+}
+
+/// Adds the time since `t0` to clock `c`; returns now.
+fn tick(c: Ck, t0: std::time::Instant) -> std::time::Instant {
+    let now = std::time::Instant::now();
+    CLOCKS[c as usize].fetch_add((now - t0).as_nanos() as u64, Relaxed);
+    now
+}
+
+fn print_clocks() {
+    for (c, n) in CLOCKS.iter().zip(CLOCK_NAMES) {
+        let v = c.swap(0, Relaxed);
+        if v > 0 {
+            eprintln!("  @t {n} {:.2}", v as f64 / 1e9);
+        }
+    }
+}
+
 /// Most k-mers in a super-mer (7 bits of its record's first byte).
 const MAX_N: usize = 127;
 /// Length of the minimizers (odd, so no m-mer is its own reverse complement).
@@ -137,17 +174,21 @@ fn run<C: Code, P: AsRef<Path>>(
     let (hist, frags) = pool.install(|| bins.count(p, &sm, fr.as_ref(), prefix, tables.as_mut()))?;
     // (the threads' memory for bins goes back before the table's merge)
     drop(bins);
+    let t0 = std::time::Instant::now();
     crate::util::trim_heap();
+    tick(Ck::Trim, t0);
     if std::env::var_os("MMKT_TIMING").is_some() {
         // the temporary files at their largest, GB
         let gb = |t: Option<&Temp>| t.map_or(0.0, |t| t.size() as f64 / 1e9);
         let runs = tables.as_ref().and_then(|t| t.runs.as_ref());
         eprintln!("  @temp smer {:.2} route {:.2} frag {:.2} runs {:.2}", gb(Some(&sm)), gb(rt.as_ref()), gb(fr.as_ref()), gb(runs));
     }
-    drop(sm);
+    // (the super-mers', table runs' and profile pieces' files are closed
+    // while the next steps go on)
+    let mut closing = vec![sm.close_later()];
     ph.mark("s:bins");
     if let Some(t) = tables {
-        pool.install(|| t.finish(prefix))?;
+        closing.extend(pool.install(|| t.finish(prefix))?);
         ph.mark("s:table");
     }
 
@@ -158,6 +199,12 @@ fn run<C: Code, P: AsRef<Path>>(
         ph.mark("s:prof");
     }
     hist.write(prefix)?;
+    for c in closing {
+        c.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+    }
+    if std::env::var_os("MMKT_TIMING").is_some() {
+        print_clocks();
+    }
     Ok(hist)
 }
 
@@ -201,9 +248,31 @@ impl Temp {
         self.file.read_exact_at(out, off).at(&self.path)
     }
 
+    /// Reserves `n` bytes after what has been written (or reserved), to be
+    /// written later; returns where.
+    fn reserve(&self, n: u64) -> u64 {
+        self.end.fetch_add(n, Relaxed)
+    }
+
+    /// Another handle on the file, and its name, for another thread.
+    fn handle(&self) -> Result<(File, PathBuf)> {
+        Ok((self.file.try_clone().at(&self.path)?, self.path.clone()))
+    }
+
     /// Bytes written.
     fn size(&self) -> u64 {
         self.end.load(Relaxed)
+    }
+
+    /// Closes the file on a thread of its own: the file system frees a
+    /// big file's blocks as it is closed, which takes seconds (ext4: about
+    /// a second for 10 GB) that other work can go on through.
+    fn close_later(self) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            let t0 = std::time::Instant::now();
+            drop(self);
+            tick(Ck::Close, t0);
+        })
     }
 }
 
@@ -298,11 +367,6 @@ impl Split {
         (mix(minimizer ^ 0x5851_f42d_4c95_7f2d) >> (64 - self.bbits)) as u16
     }
 
-    /// Cuts `seq` into super-mers: each is appended to `tagged` as its bin
-    /// (2 bytes) then its record, its record's bytes are added to
-    /// `sizes[bin]`, and its bin, or a run of positions whose k-mers touch
-    /// a non-acgt base, is added to `route`. `codes`: room for the bases'
-    /// codes, and the bases packed, as they are and reverse complemented.
     /// The key of an m-mer, `canon` (canonical) or with `rc` its reverse
     /// complement in the sequence: its hash, then `rc`. Distinct m-mers'
     /// keys never tie, and a window's least key gives its minimizer and
@@ -312,18 +376,87 @@ impl Split {
         ((mmer_hash(canon as u32) as u64) << 1) | rc as u64
     }
 
-
     /// Cuts `seq` into super-mers (k-mers with the same least m-mer key,
     /// at most [`MAX_N`]), appending their records, each after its bin
     /// (u16), to `tagged` and their bins and gaps to `route`.
     fn piece(&self, seq: &[u8], pk: &mut Packed, tagged: &mut Vec<u8>, sizes: &mut [u64], route: &mut Vec<u8>) {
-        let (k, m) = (self.k, self.m);
-        if seq.len() < k {
+        if seq.len() < self.k {
             return;
         }
         pk.load(seq);
-        let pk = &mut *pk;
-        let (w, nk) = (k - m + 1, seq.len() - k + 1);
+        // (reads are mostly all acgt: those take the shorter way)
+        if pk.codes.iter().fold(0u8, |a, &c| a | c) < 4 {
+            self.piece_acgt(pk, tagged, sizes, route);
+        } else {
+            self.piece_any(pk, tagged, sizes, route);
+        }
+    }
+
+    /// [`Split::piece`] of a sequence of a, c, g and t only, loaded in `pk`:
+    /// what [`Split::piece_any`] gives, without tracking other bases.
+    fn piece_acgt(&self, pk: &mut Packed, tagged: &mut Vec<u8>, sizes: &mut [u64], route: &mut Vec<u8>) {
+        let (k, m) = (self.k, self.m);
+        let len = pk.codes.len();
+        let (w, nk, nm) = (k - m + 1, len - k + 1, len - m + 1);
+        let mmask = (1u64 << (2 * m)) - 1;
+        let rsh = 2 * (m as u32 - 1);
+        let (keys, pre, suf) = (&mut pk.keys, &mut pk.pre, &mut pk.suf);
+        keys.resize(nm, 0);
+        pre.resize(nm, 0);
+        suf.resize(nm, 0);
+        let codes = &pk.codes;
+        let (mut fwd, mut rev) = (0u64, 0u64);
+        for &c in &codes[..m - 1] {
+            let c = c as u64;
+            fwd = ((fwd << 2) | c) & mmask;
+            rev = (rev >> 2) | ((3 ^ c) << rsh);
+        }
+        // every m-mer's key, and the least from its block's start to it,
+        // a block of w at a time
+        for ((cb, kb), pb) in codes[m - 1..].chunks(w).zip(keys.chunks_mut(w)).zip(pre.chunks_mut(w)) {
+            let mut least = u64::MAX;
+            for ((&c, kx), px) in cb.iter().zip(kb.iter_mut()).zip(pb.iter_mut()) {
+                let c = c as u64;
+                fwd = ((fwd << 2) | c) & mmask;
+                rev = (rev >> 2) | ((3 ^ c) << rsh);
+                let rc = rev < fwd;
+                let key = Split::key(if rc { rev } else { fwd }, rc);
+                least = least.min(key);
+                *kx = key;
+                *px = least;
+            }
+        }
+        // the least from each m-mer to the end of its block
+        for (sb, kb) in suf.chunks_mut(w).zip(keys.chunks(w)) {
+            let mut least = u64::MAX;
+            for (x, &y) in sb.iter_mut().zip(kb).rev() {
+                least = least.min(y);
+                *x = least;
+            }
+        }
+        let pk = &*pk;
+        // the super-mer so far: first k-mer, k-mers (0: none), key
+        let (mut first, mut n, mut cur) = (0usize, 0usize, 0u64);
+        for (i, (&s, &p)) in pk.suf[..nk].iter().zip(&pk.pre[w - 1..w - 1 + nk]).enumerate() {
+            let v = s.min(p);
+            if v == cur && n > 0 && n < MAX_N {
+                n += 1;
+            } else {
+                if n > 0 {
+                    self.emit(pk, (first, n, cur), tagged, sizes, route);
+                }
+                (first, n, cur) = (i, 1, v);
+            }
+        }
+        self.emit(pk, (first, n, cur), tagged, sizes, route);
+    }
+
+    /// [`Split::piece`] of any sequence loaded in `pk`: runs of k-mers that
+    /// touch a base other than a, c, g and t go to the route as gaps.
+    fn piece_any(&self, pk: &mut Packed, tagged: &mut Vec<u8>, sizes: &mut [u64], route: &mut Vec<u8>) {
+        let (k, m) = (self.k, self.m);
+        let len = pk.codes.len();
+        let (w, nk) = (k - m + 1, len - k + 1);
         let mmask = (1u64 << (2 * m)) - 1;
         let rsh = 2 * (m as u32 - 1);
         // every m-mer's key (MAX with a non-acgt base), and the least of
@@ -331,7 +464,7 @@ impl Split {
         // Werman: a window's least is that of its first m-mer's block to
         // its end and of its last m-mer's block to it)
         let (keys, pre, suf) = (&mut pk.keys, &mut pk.pre, &mut pk.suf);
-        let nm = seq.len() - m + 1;
+        let nm = len - m + 1;
         keys.resize(nm, 0);
         pre.resize(nm, 0);
         let (mut fwd, mut rev, mut run) = (0u64, 0u64, 0usize);
@@ -668,7 +801,17 @@ fn split_files<P: AsRef<Path>>(sp: &Split, p: &Params, pool: &rayon::ThreadPool,
             ranges.push(a..s.len());
         }
         let k0 = keep;
-        let done: Vec<Chunk> = pool.install(|| ranges.into_par_iter().map(|rs| sp.chunk(s, rs, k0, cut, sm, rt, &bufs)).collect::<Result<_>>())?;
+        let done: Vec<Chunk> = pool.install(|| {
+            ranges
+                .into_par_iter()
+                .map(|rs| {
+                    let t0 = std::time::Instant::now();
+                    let c = sp.chunk(s, rs, k0, cut, sm, rt, &bufs);
+                    tick(Ck::SplitChunks, t0);
+                    c
+                })
+                .collect::<Result<_>>()
+        })?;
         for mut c in done {
             for (t, &x) in kmers.iter_mut().zip(&c.kmers) {
                 *t += x as u64;
@@ -693,8 +836,11 @@ fn read_overlapped<P: AsRef<Path>>(paths: &[P], read: &ReadOptions, batch: usize
         // the memory the reader fills while the first batch is taken
         let _ = ftx.send(Sequences::new());
         let worker = sc.spawn(move || -> Result<()> {
+            let mut t = std::time::Instant::now();
             while let Ok((s, cut)) = brx.recv() {
+                t = tick(Ck::SplitWait, t);
                 take(&s, cut)?;
+                t = tick(Ck::SplitTake, t);
                 let _ = ftx.try_send(s);
             }
             Ok(())
@@ -702,7 +848,10 @@ fn read_overlapped<P: AsRef<Path>>(paths: &[P], read: &ReadOptions, batch: usize
         let to = &btx;
         let mut sink = move |s: Sequences, cut: bool| -> anyhow::Result<Sequences> {
             to.send((s, cut)).map_err(|_| anyhow::anyhow!("stopped"))?;
-            frx.recv().map_err(|_| anyhow::anyhow!("stopped"))
+            let t0 = std::time::Instant::now();
+            let r = frx.recv().map_err(|_| anyhow::anyhow!("stopped"));
+            tick(Ck::ReadWait, t0);
+            r
         };
         let res = Sequences::read_files_batched(paths, read, &mut Batcher { target: batch, then: batch, overlap, sink: &mut sink, handed: 0 });
         drop(sink);
@@ -1244,6 +1393,8 @@ impl<'a, C: Code> Bins<'a, C> {
         };
         while b0 < nb {
             groups += 1;
+            // (less the last group's runs, while they are written)
+            let budget = budget.saturating_sub(table.as_ref().map_or(0, |t| t.pending()));
             let mut b1 = b0 + 1;
             let (mut raw, mut kmers) = (self.bytes[b0], self.kmers[b0]);
             let mut big = self.scratch_for(b0);
@@ -1259,7 +1410,9 @@ impl<'a, C: Code> Bins<'a, C> {
             // the heap's free memory goes back (glibc keeps it resident, and
             // the bins' biggest vectors, mapped on their own, cannot use it);
             // the scratches' memory goes back as the group needs it ([`Gate`])
+            let t0 = std::time::Instant::now();
             crate::util::trim_heap();
+            tick(Ck::Trim, t0);
             let sum = raw;
             let whole = b0 == 0 && b1 == nb;
             if rss {
@@ -1380,10 +1533,12 @@ impl<'a, C: Code> Bins<'a, C> {
         // the largest bins first, so that no thread is left with one at the end
         let mut order: Vec<usize> = (b0..b1).collect();
         order.sort_by_key(|&b| std::cmp::Reverse(self.bytes[b]));
+        let tpar = std::time::Instant::now();
         let done: Vec<(usize, Frags, Option<Sorted<C>>)> = order
             .into_par_iter()
             .with_max_len(1)
             .map(|b| -> Result<(usize, Frags, Option<Sorted<C>>)> {
+                let tb = std::time::Instant::now();
                 // the idle scratch holding the most memory
                 let mut sc = {
                     let mut pool = self.scratch.lock().unwrap();
@@ -1392,14 +1547,19 @@ impl<'a, C: Code> Bins<'a, C> {
                 };
                 let mut held = gate.shares(sc.bytes(true) as u64);
                 gate.st.lock().unwrap().running += 1;
+                let tg = std::time::Instant::now();
                 gate.take(&mut held, 1, &self.scratch);
+                let mut gated = tg.elapsed();
+                let td = std::time::Instant::now();
                 let segs = (0..nc).map(|c| {
                     let o = base[c] + offs[c * nb + b - b0] as usize;
                     &buf[o..o + self.chunks[c].lens[b] as usize]
                 });
                 sc.dedup(self.sp, segs, self.bytes[b] as usize);
+                let tg = tick(Ck::BinsDedup, td);
                 let want = gate.shares(sc.projected(sc.slots())).max(1);
                 gate.take(&mut held, want, &self.scratch);
+                gated += tg.elapsed();
                 let mut s = sorted.map(|_| Sorted::new());
                 let distinct = sc.count(self.sp, s.as_mut().map(|s| (s, sorted.unwrap_or(1).max(1))));
                 if let Some(s) = &mut s {
@@ -1427,9 +1587,12 @@ impl<'a, C: Code> Bins<'a, C> {
                     st.running -= 1;
                 }
                 gate.cv.notify_all();
+                CLOCKS[Ck::GateWait as usize].fetch_add(gated.as_nanos() as u64, Relaxed);
+                CLOCKS[Ck::BinsBusy as usize].fetch_add((tb.elapsed() - gated).as_nanos() as u64, Relaxed);
                 Ok((b, Frags { off, lens }, s))
             })
             .collect::<Result<_>>()?;
+        tick(Ck::BinsPar, tpar);
         let mut out: Vec<Option<Sorted<C>>> = (0..nb).map(|_| None).collect();
         for (b, f, s) in done {
             frags[b - b0] = f;
@@ -1462,17 +1625,106 @@ struct TableOut<C> {
     n: u64,
     dropped: [u64; 256],
     direct: bool,
+    /// the thread writing the runs, which takes a group's while the next
+    /// is counted, and the bytes it has yet to write
+    writer: Option<RunWriter>,
+    pending: std::sync::Arc<AtomicU64>,
     _c: std::marker::PhantomData<C>,
+}
+
+/// A group's runs, where they go and their pieces in order.
+type RunBatch = (u64, Vec<Vec<u8>>);
+
+struct RunWriter {
+    tx: std::sync::mpsc::SyncSender<RunBatch>,
+    thread: std::thread::JoinHandle<Result<()>>,
+}
+
+impl RunWriter {
+    /// Starts a thread writing batches to `file` (a handle on `path`), one
+    /// at a time, freeing each piece (and taking it off `pending`) once
+    /// written.
+    fn start(file: File, path: PathBuf, pending: std::sync::Arc<AtomicU64>) -> RunWriter {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<RunBatch>(0);
+        let thread = std::thread::spawn(move || -> Result<()> {
+            for (mut at, pieces) in rx {
+                let t0 = std::time::Instant::now();
+                for b in pieces {
+                    file.write_all_at(&b, at).at(&path)?;
+                    at += b.len() as u64;
+                    pending.fetch_sub(b.len() as u64, Relaxed);
+                }
+                tick(Ck::AddWrite, t0);
+            }
+            Ok(())
+        });
+        RunWriter { tx, thread }
+    }
+
+    /// Hands a batch over once the one before is written; an error if the
+    /// thread stopped on one.
+    fn send(&mut self, batch: RunBatch) -> Result<()> {
+        if self.tx.send(batch).is_err() {
+            // (the thread's error)
+            let RunWriter { tx, thread } = std::mem::replace(self, RunWriter::done());
+            drop(tx);
+            thread.join().unwrap_or_else(|e| std::panic::resume_unwind(e))?;
+        }
+        Ok(())
+    }
+
+    /// Waits for every batch to be written.
+    fn finish(self) -> Result<()> {
+        drop(self.tx);
+        self.thread.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
+    }
+
+    /// A writer that has stopped.
+    fn done() -> RunWriter {
+        let (tx, _) = std::sync::mpsc::sync_channel(0);
+        RunWriter { tx, thread: std::thread::spawn(|| Ok(())) }
+    }
 }
 
 impl<C: Code> TableOut<C> {
     fn new(k: usize, min_count: u16, parts: usize, temp: &Path, memory: usize) -> TableOut<C> {
         let tb = window_bits(k);
-        TableOut { k, min_count, parts, tb, temp: temp.to_path_buf(), memory, runs: None, groups: Vec::new(), n: 0, dropped: [0; 256], direct: false, _c: Default::default() }
+        TableOut {
+            k,
+            min_count,
+            parts,
+            tb,
+            temp: temp.to_path_buf(),
+            memory,
+            runs: None,
+            groups: Vec::new(),
+            n: 0,
+            dropped: [0; 256],
+            direct: false,
+            writer: None,
+            pending: Default::default(),
+            _c: Default::default(),
+        }
     }
 
     fn windows(&self) -> usize {
         1 << self.tb
+    }
+
+    /// The k-mers by first byte from those of each window (window `w` has
+    /// `per_window(w)`), if each window is within a first byte.
+    fn by_first_byte(&self, per_window: impl Fn(usize) -> u64) -> Option<[u64; 256]> {
+        let sh = self.tb.checked_sub(8)?;
+        let mut f = [0u64; 256];
+        for w in 0..self.windows() {
+            f[w >> sh] += per_window(w);
+        }
+        Some(f)
+    }
+
+    /// Bytes of runs handed to the writer and not yet written.
+    fn pending(&self) -> u64 {
+        self.pending.load(Relaxed)
     }
 
     /// Bytes of a k-mer in a run (its bits, big-endian).
@@ -1532,6 +1784,7 @@ impl<C: Code> TableOut<C> {
             }
         }
         // the bins' counts, window by window, on threads by ranges of windows
+        let t0 = std::time::Instant::now();
         let mut ks = vec![C::default(); n];
         let mut cs = vec![0u16; n];
         let ranges = window_ranges(&start, 4 * rayon::current_num_threads());
@@ -1572,10 +1825,14 @@ impl<C: Code> TableOut<C> {
             );
         }
         drop(sorted);
+        let t0 = tick(Ck::AddCopy, t0);
         if whole {
             self.direct = true;
             let mut out = KtabStream::create(prefix, self.k, self.min_count, self.parts, distinct)?;
             out.given_also(&self.dropped);
+            if let Some(f) = self.by_first_byte(|w| (start[w + 1] - start[w]) as u64) {
+                out.split_now(&f)?;
+            }
             let enc = out.encoder();
             let chunks: Vec<_> = ranges
                 .par_iter()
@@ -1586,12 +1843,17 @@ impl<C: Code> TableOut<C> {
                     (bytes, runs)
                 })
                 .collect();
+            let t0 = tick(Ck::AddEncode, t0);
             out.append(&chunks)?;
             out.finish()?;
+            tick(Ck::AddWrite, t0);
             return Ok(());
         }
         if self.runs.is_none() {
-            self.runs = Some(Temp::create(&self.temp, "runs")?);
+            let runs = Temp::create(&self.temp, "runs")?;
+            let (file, path) = runs.handle()?;
+            self.writer = Some(RunWriter::start(file, path, self.pending.clone()));
+            self.runs = Some(runs);
         }
         let kb = self.kb();
         let bytes: Vec<Vec<u8>> = ranges
@@ -1610,24 +1872,33 @@ impl<C: Code> TableOut<C> {
             })
             .collect();
         drop((ks, cs));
-        // the windows in order, one after another
-        let runs = self.runs.as_ref().unwrap();
-        let mut off = None;
-        for b in &bytes {
-            let o = runs.append(b)?;
-            off.get_or_insert(o);
-        }
-        let off = off.unwrap_or(0);
+        let t0 = tick(Ck::AddEncode, t0);
+        // the windows in order, one after another, written while the next
+        // group is counted
+        let len: u64 = bytes.iter().map(|b| b.len() as u64).sum();
+        let off = self.runs.as_ref().unwrap().reserve(len);
         self.groups.push(start.iter().map(|&x| off + (x * (kb + 2)) as u64).collect());
+        self.pending.fetch_add(len, Relaxed);
+        self.writer.as_mut().unwrap().send((off, bytes))?;
+        tick(Ck::AddWait, t0);
         Ok(())
     }
 
-    /// Writes the table from the runs (when there was more than one group).
-    fn finish(self, prefix: &Path) -> Result<()> {
+    /// Writes the table from the runs (when there was more than one group):
+    /// a batch of window ranges at a time, merged on the threads while a
+    /// thread of its own writes the batch before. Returns the thread
+    /// closing the runs' file.
+    fn finish(mut self, prefix: &Path) -> Result<Option<std::thread::JoinHandle<()>>> {
         if self.direct {
-            return Ok(());
+            return Ok(None);
         }
-        let Some(runs) = &self.runs else { return Ok(()) };
+        let Some(runs) = &self.runs else { return Ok(None) };
+        // every run written
+        let t0 = std::time::Instant::now();
+        if let Some(w) = self.writer.take() {
+            w.finish()?;
+        }
+        tick(Ck::AddWait, t0);
         let mut out = KtabStream::create(prefix, self.k, self.min_count, self.parts, self.n)?;
         out.given_also(&self.dropped);
         let enc = out.encoder();
@@ -1635,54 +1906,86 @@ impl<C: Code> TableOut<C> {
         let eb = (kb + 2) as u64;
         // windows a batch, about the same entries in each
         let total: Vec<usize> = (0..=nw).map(|w| self.groups.iter().map(|g| ((g[w] - g[0]) / eb) as usize).sum()).collect();
-        // a thread's range takes, an entry, its bytes read and written,
-        // the k-mer and count, and twice the k-mer to sort: all threads'
-        // within about 70% of the memory
+        if let Some(f) = self.by_first_byte(|w| (total[w + 1] - total[w]) as u64) {
+            out.split_now(&f)?;
+        }
+        // a thread's range takes, an entry, its bytes read and written
+        // (and written again while the next batch is merged), the k-mer
+        // and count, and twice the k-mer to sort: all threads' within
+        // about 70% of the memory
         let threads = rayon::current_num_threads();
-        let per = 2 * (kb + 2) + 3 * C::BYTES + 2;
+        let per = 3 * (kb + 2) + 3 * C::BYTES + 2;
         let most = ((self.memory as f64 * 0.7) as usize / (threads * per)).max(1);
         let ranges = window_ranges(&total, (16 * threads).max(total[nw].div_ceil(most)));
-        for rs in ranges.chunks(rayon::current_num_threads()) {
-            let chunks: Vec<_> = rs
-                .par_iter()
-                .map(|r| -> Result<_> {
-                    // each group's windows `r`, read at once
-                    let n = total[r.end] - total[r.start];
-                    let mut raw = vec![0u8; n * (kb + 2)];
-                    let mut parts = Vec::with_capacity(self.groups.len());
-                    let mut at = 0usize;
-                    for g in &self.groups {
-                        let l = (g[r.end] - g[r.start]) as usize;
-                        runs.read(g[r.start], &mut raw[at..at + l])?;
-                        parts.push(at);
-                        at += l;
-                    }
-                    let (mut ks, mut cs) = (Vec::with_capacity(n), Vec::with_capacity(n));
-                    let (mut buf, mut tmp) = (Vec::new(), Vec::new());
-                    let mut t = [0u8; 16];
-                    for w in r.clone() {
-                        let a = ks.len();
-                        for (g, &p) in self.groups.iter().zip(&parts) {
-                            let (lo, hi) = ((g[w] - g[r.start]) as usize, (g[w + 1] - g[r.start]) as usize);
-                            for e in raw[p + lo..p + hi].chunks_exact(kb + 2) {
-                                t[C::BYTES - kb..C::BYTES].copy_from_slice(&e[..kb]);
-                                // SAFETY: t holds 16 bytes, at least C::BYTES
-                                ks.push(unsafe { C::load_be(t.as_ptr()) });
-                                cs.push(u16::from_le_bytes([e[kb], e[kb + 1]]));
+        let out = std::thread::scope(|sc| -> Result<KtabStream> {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<crate::fastk::ktab::Chunk>>(0);
+            let writer = sc.spawn(move || -> Result<KtabStream> {
+                for chunks in rx {
+                    let t0 = std::time::Instant::now();
+                    out.append(&chunks)?;
+                    tick(Ck::FinAppend, t0);
+                }
+                Ok(out)
+            });
+            let merged = (|| -> Result<()> {
+                for rs in ranges.chunks(threads) {
+                    let t0 = std::time::Instant::now();
+                    let chunks: Vec<_> = rs
+                        .par_iter()
+                        .map(|r| -> Result<_> {
+                            // each group's windows `r`, read at once
+                            let n = total[r.end] - total[r.start];
+                            let mut raw = vec![0u8; n * (kb + 2)];
+                            let mut parts = Vec::with_capacity(self.groups.len());
+                            let mut at = 0usize;
+                            for g in &self.groups {
+                                let l = (g[r.end] - g[r.start]) as usize;
+                                runs.read(g[r.start], &mut raw[at..at + l])?;
+                                parts.push(at);
+                                at += l;
                             }
-                        }
-                        let b = ks.len();
-                        self.sort_window(w, &mut ks[a..b], &mut cs[a..b], &mut buf, &mut tmp);
+                            let (mut ks, mut cs) = (Vec::with_capacity(n), Vec::with_capacity(n));
+                            let (mut buf, mut tmp) = (Vec::new(), Vec::new());
+                            let mut t = [0u8; 16];
+                            for w in r.clone() {
+                                let a = ks.len();
+                                for (g, &p) in self.groups.iter().zip(&parts) {
+                                    let (lo, hi) = ((g[w] - g[r.start]) as usize, (g[w + 1] - g[r.start]) as usize);
+                                    for e in raw[p + lo..p + hi].chunks_exact(kb + 2) {
+                                        t[C::BYTES - kb..C::BYTES].copy_from_slice(&e[..kb]);
+                                        // SAFETY: t holds 16 bytes, at least C::BYTES
+                                        ks.push(unsafe { C::load_be(t.as_ptr()) });
+                                        cs.push(u16::from_le_bytes([e[kb], e[kb + 1]]));
+                                    }
+                                }
+                                let b = ks.len();
+                                self.sort_window(w, &mut ks[a..b], &mut cs[a..b], &mut buf, &mut tmp);
+                            }
+                            let (mut bytes, mut rs) = (Vec::new(), Vec::new());
+                            enc.encode(&ks, &cs, &mut bytes, &mut rs);
+                            Ok((bytes, rs))
+                        })
+                        .collect::<Result<_>>()?;
+                    let t0 = tick(Ck::FinCompute, t0);
+                    // (the writer stopped on an error, which its join gives)
+                    let sent = tx.send(chunks);
+                    tick(Ck::FinWait, t0);
+                    if sent.is_err() {
+                        break;
                     }
-                    let (mut bytes, mut rs) = (Vec::new(), Vec::new());
-                    enc.encode(&ks, &cs, &mut bytes, &mut rs);
-                    Ok((bytes, rs))
-                })
-                .collect::<Result<_>>()?;
-            out.append(&chunks)?;
-        }
+                }
+                Ok(())
+            })();
+            drop(tx);
+            let out = writer.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+            merged?;
+            out
+        })?;
+        let closing = self.runs.take().map(Temp::close_later);
+        let t0 = std::time::Instant::now();
         out.finish()?;
-        Ok(())
+        tick(Ck::FinFinish, t0);
+        Ok(closing)
     }
 }
 
@@ -1816,12 +2119,36 @@ impl Stitch {
 type Piece = (Vec<u8>, u64, bool);
 
 /// Puts the profiles together, read by read, from the fragments as the
-/// routes give them, a window of chunks at a time, and writes them.
+/// routes give them, a window of chunks at a time, and writes them: a
+/// window's on a thread of its own while the next is put together.
 fn assemble(sp: &Split, p: &Params, chunks: &[Chunk], frags: &[Frags], fr: &Temp, rt: &Temp, w: &mut PartWriter) -> Result<()> {
+    std::thread::scope(|sc| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<(Vec<u8>, usize)>>(0);
+        let writer = sc.spawn(move || -> Result<()> {
+            for group in rx {
+                let t0 = std::time::Instant::now();
+                w.push_group(&group)?;
+                tick(Ck::AsmWrite, t0);
+            }
+            Ok(())
+        });
+        // (the writer stopped on an error, which its join gives)
+        let put = assemble_into(sp, p, chunks, frags, fr, rt, &mut |g| tx.send(g).is_ok());
+        drop(tx);
+        writer.join().unwrap_or_else(|e| std::panic::resume_unwind(e))?;
+        put
+    })
+}
+
+/// [`assemble`]'s windows, each read's profile handed to `put` in order, a
+/// window at a time (until `put` says to stop).
+fn assemble_into(sp: &Split, p: &Params, chunks: &[Chunk], frags: &[Frags], fr: &Temp, rt: &Temp, put: &mut dyn FnMut(Vec<(Vec<u8>, usize)>) -> bool) -> Result<()> {
     let nb = sp.bins();
     let nc = chunks.len();
     let mut cursor: Vec<u64> = frags.iter().map(|f| f.off).collect();
     let mut open: Option<(Stitch, u64)> = None;
+    // a window's fragments, their pieces and profiles, and the window
+    // before's profiles being written: about 4/6 of the memory
     let limit = (p.memory / 6).max(1 << 20) as u64;
     let mut c0 = 0;
     while c0 < nc {
@@ -1833,6 +2160,7 @@ fn assemble(sp: &Split, p: &Params, chunks: &[Chunk], frags: &[Frags], fr: &Temp
             c1 += 1;
         }
         // each bin's fragments for the window
+        let t0 = std::time::Instant::now();
         let lens: Vec<usize> = frags.iter().map(|f| f.lens[c0..c1].iter().map(|&l| l as usize).sum()).collect();
         let mut buf = vec![0u8; lens.iter().sum()];
         let mut wbase = Vec::with_capacity(nb);
@@ -1850,6 +2178,7 @@ fn assemble(sp: &Split, p: &Params, chunks: &[Chunk], frags: &[Frags], fr: &Temp
             }
             jobs.into_par_iter().with_min_len(16).try_for_each(|(off, a)| if a.is_empty() { Ok(()) } else { fr.read(off, a) })?;
         }
+        let t0 = tick(Ck::AsmRead, t0);
         // where each chunk's fragments start in each bin
         let mut starts = Vec::with_capacity(c1 - c0);
         let mut at = wbase.clone();
@@ -1871,6 +2200,7 @@ fn assemble(sp: &Split, p: &Params, chunks: &[Chunk], frags: &[Frags], fr: &Temp
                 Ok(stitch_chunk(&route, buf, &mut cur))
             })
             .collect::<Result<_>>()?;
+        let t0 = tick(Ck::AsmStitch, t0);
         let mut group = Vec::new();
         for ps in pieces {
             for (e, bases, goes_on) in ps {
@@ -1892,11 +2222,14 @@ fn assemble(sp: &Split, p: &Params, chunks: &[Chunk], frags: &[Frags], fr: &Temp
                 }
             }
         }
-        w.push_group(&group)?;
+        tick(Ck::AsmCombine, t0);
+        if !put(group) {
+            return Ok(());
+        }
         c0 = c1;
     }
     if let Some((st, b)) = open {
-        w.push_group(&[(st.out, b as usize)])?;
+        put(vec![(st.out, b as usize)]);
     }
     Ok(())
 }
@@ -2157,6 +2490,38 @@ mod tests {
                 route.len() / 2
             );
             drop(c);
+        }
+    }
+
+    /// Reads of a, c, g and t only cut the same either way.
+    #[test]
+    fn acgt_reads_cut_as_any() {
+        let mut seed = 5u64;
+        for round in 0..2000 {
+            let k = [5usize, 13, 21, 31, 32, 33, 48, 63, 64][round % 9];
+            let m = [1usize, 5, 9, 11, 13, 16][(round / 9) % 6].min(k);
+            let sp = Split { k, m, bbits: 6 };
+            let len = match round % 4 {
+                0 => k + lcg(&mut seed) as usize % 3,
+                1 => k + lcg(&mut seed) as usize % 300,
+                _ => k + lcg(&mut seed) as usize % 3000,
+            };
+            let mut s: Vec<u8> = (0..len).map(|_| b"ACGTacgt"[lcg(&mut seed) as usize % 8]).collect();
+            // low complexity: repeats of a short unit, so ties and long super-mers
+            if round % 5 == 0 {
+                let unit: Vec<u8> = (0..1 + lcg(&mut seed) as usize % 6).map(|_| b"ACGT"[lcg(&mut seed) as usize % 4]).collect();
+                let a = lcg(&mut seed) as usize % len;
+                for (i, x) in s[a..].iter_mut().enumerate() {
+                    *x = unit[i % unit.len()];
+                }
+            }
+            let run = |f: fn(&Split, &mut Packed, &mut Vec<u8>, &mut [u64], &mut Vec<u8>)| {
+                let (mut pk, mut tagged, mut sizes, mut route) = (Packed::default(), Vec::new(), vec![0u64; 64], Vec::new());
+                pk.load(&s);
+                f(&sp, &mut pk, &mut tagged, &mut sizes, &mut route);
+                (tagged, sizes, route)
+            };
+            assert!(run(Split::piece_acgt) == run(Split::piece_any), "round {round}, k {k}, m {m}, {}", String::from_utf8_lossy(&s));
         }
     }
 

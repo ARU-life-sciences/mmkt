@@ -45,17 +45,20 @@ pub(crate) fn plan(seqs: &Sequences, k: usize, target: usize) -> (Vec<Seg>, Vec<
 
 /// Phase timer, printing to stderr when `MMKT_TIMING` is set: each phase's
 /// time, then (`@cpu`) its time and the process's CPU time meanwhile (user
-/// and system, all threads'), so how many threads were busy.
-pub(crate) struct Phases(Option<(std::time::Instant, f64)>);
+/// and system, all threads'), so how many threads were busy, and (`@sys`)
+/// the user and system time apart and the page faults (minor, major).
+pub(crate) struct Phases(Option<(std::time::Instant, [f64; 4])>);
 impl Phases {
     pub(crate) fn new() -> Phases {
-        Phases(std::env::var_os("MMKT_TIMING").map(|_| (std::time::Instant::now(), cpu_secs())))
+        Phases(std::env::var_os("MMKT_TIMING").map(|_| (std::time::Instant::now(), usage())))
     }
     pub(crate) fn mark(&mut self, what: &str) {
         if let Some((t, c)) = self.0 {
-            let (wall, cpu) = (t.elapsed().as_secs_f64(), cpu_secs());
+            let (wall, u) = (t.elapsed().as_secs_f64(), usage());
+            let d: Vec<f64> = u.iter().zip(&c).map(|(a, b)| a - b).collect();
             eprintln!("  {what:<10} {wall:7.3}s");
-            eprintln!("  @cpu {what} {wall:.3} {:.3}", cpu - c);
+            eprintln!("  @cpu {what} {wall:.3} {:.3}", d[0] + d[1]);
+            eprintln!("  @sys {what} user {:.3} sys {:.3} minflt {} majflt {}", d[0], d[1], d[2], d[3]);
             if std::env::var_os("MMKT_RSS").is_some() {
                 // resident and peak memory at the end of the phase, GiB
                 let st = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
@@ -63,7 +66,7 @@ impl Phases {
                 eprintln!("  @rss {what} {:.2} {:.2}", kb("VmRSS:") / 1048576.0, kb("VmHWM:") / 1048576.0);
                 eprintln!("  @mem {what} {}", crate::util::mem_parts());
             }
-            self.0 = Some((std::time::Instant::now(), cpu_secs()));
+            self.0 = Some((std::time::Instant::now(), usage()));
         }
     }
 
@@ -71,20 +74,21 @@ impl Phases {
     /// last mark is another timer's).
     pub(crate) fn skip(&mut self) {
         if self.0.is_some() {
-            self.0 = Some((std::time::Instant::now(), cpu_secs()));
+            self.0 = Some((std::time::Instant::now(), usage()));
         }
     }
 }
 
-/// The process's CPU time so far, user and system (seconds).
-fn cpu_secs() -> f64 {
+/// The process's user and system time so far (seconds), and its minor and
+/// major page faults.
+fn usage() -> [f64; 4] {
     // SAFETY: getrusage writes the struct given.
     let mut u: libc::rusage = unsafe { std::mem::zeroed() };
     if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut u) } != 0 {
-        return 0.0;
+        return [0.0; 4];
     }
     let s = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 * 1e-6;
-    s(u.ru_utime) + s(u.ru_stime)
+    [s(u.ru_utime), s(u.ru_stime), u.ru_minflt as f64, u.ru_majflt as f64]
 }
 
 pub(crate) fn env_bits(name: &str) -> Option<u32> {
