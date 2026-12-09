@@ -344,6 +344,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mm-io"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bd8a848a754f79f2e0b24f1f9f78beb45b5bbbde7d289e52425b2577ec3e6101"
+dependencies = [
+ "xxhash-rust",
+]
+
+[[package]]
 name = "mmft"
 version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -367,6 +376,7 @@ dependencies = [
  "libc",
  "md-5",
  "memmap2",
+ "mm-io",
  "mmft",
  "mmst",
  "rayon",
@@ -545,6 +555,12 @@ checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
  "windows-link",
 ]
+
+[[package]]
+name = "xxhash-rust"
+version = "0.8.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
 
 [[package]]
 name = "zlib-rs"

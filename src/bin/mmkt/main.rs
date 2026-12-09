@@ -7,7 +7,7 @@ mod help;
 mod lists;
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -67,6 +67,54 @@ enum Cmd {
     /// Run a FastK command line unchanged: FastK's own arguments, defaults and output
     #[command(subcommand, long_about = help::COMPAT, after_long_help = help::COMPAT_AFTER)]
     Compat(CompatCmd),
+}
+
+/// The provenance line (mm-io's convention), for the commands that write it.
+#[derive(Args, Clone, Copy)]
+#[command(next_help_heading = "Provenance")]
+struct ProvArgs {
+    /// Leave out the provenance line (as MM_NO_PROVENANCE=1 does)
+    ///
+    /// Text written to a file (-o FILE, or stdout redirected to an empty file) starts with one
+    /// line, '#mm {json}': mmkt's version and git commit, the command line, and each input's size
+    /// and a fingerprint of its first and last MiB. Pipes and the terminal never get it. 'count'
+    /// and 'profile' write FastK's binary files, which have no room for it: they print it on
+    /// stderr with -v. 'hist' and 'compat' never write it (GenomeScope stops at a '#' line, and
+    /// compat's output is FastK's).
+    #[arg(long)]
+    no_provenance: bool,
+    /// Fingerprint whole input files for the provenance line, not their first and last MiB
+    #[arg(long)]
+    provenance_full: bool,
+}
+
+impl ProvArgs {
+    /// The record for `inputs`, fingerprinted now: before any output is
+    /// created, so an output that replaces an input records it as read.
+    fn record<P: AsRef<Path>>(self, inputs: impl IntoIterator<Item = P>) -> mmio::Provenance {
+        mmio::provenance!().args(std::env::args_os().skip(1)).off(self.no_provenance).full(self.provenance_full).inputs(inputs)
+    }
+
+    /// Prints the record on stderr (`-v` of the commands that write
+    /// binary files), unless it is turned off.
+    fn report<P: AsRef<Path>>(self, inputs: impl IntoIterator<Item = P>) {
+        let r = self.record(inputs);
+        if r.is_on() {
+            eprint!("{}", r.table_line());
+        }
+    }
+}
+
+/// The file a FastK name gives: `reads` or `reads.ktab` is `reads.ktab`.
+fn fastk_file(p: &Path, ext: &str) -> PathBuf {
+    if p.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)) {
+        p.to_path_buf()
+    } else {
+        let mut s = p.as_os_str().to_os_string();
+        s.push(".");
+        s.push(ext);
+        PathBuf::from(s)
+    }
 }
 
 #[derive(Args)]
@@ -148,13 +196,15 @@ struct CountArgs {
     /// fewer has no k-mers (and an empty profile).
     #[arg(long, value_name = "N", default_value_t = 0, hide_default_value = true)]
     skip: usize,
-    /// Report counts, timings and peak memory on stderr
+    /// Report counts, timings, peak memory and the provenance line on stderr
     #[arg(short, long)]
     verbose: bool,
     /// Sequence files: FASTA, FASTQ, GenBank/EMBL (plain, gzip, BGZF or zstd; '-' is stdin), SAM,
     /// BAM or CRAM
     #[arg(required = true, value_name = "SEQS")]
     inputs: Vec<PathBuf>,
+    #[command(flatten)]
+    prov: ProvArgs,
 }
 
 #[derive(Args)]
@@ -194,13 +244,15 @@ struct ProfileArgs {
     /// sequence of N bases or fewer has an empty profile.
     #[arg(long, value_name = "N", default_value_t = 0, hide_default_value = true)]
     skip: usize,
-    /// Report timings and peak memory on stderr
+    /// Report timings, peak memory and the provenance line on stderr
     #[arg(short, long)]
     verbose: bool,
     /// Sequence files: FASTA, FASTQ, GenBank/EMBL (plain, gzip, BGZF or zstd; '-' is stdin), SAM,
     /// BAM or CRAM
     #[arg(required = true, value_name = "SEQS")]
     inputs: Vec<PathBuf>,
+    #[command(flatten)]
+    prov: ProvArgs,
 }
 
 #[derive(Args)]
@@ -244,6 +296,8 @@ struct TableArgs {
     /// includes both ends (3-10, acg-act, 0-acc).
     #[arg(value_name = "ADDRESS")]
     address: Option<String>,
+    #[command(flatten)]
+    prov: ProvArgs,
 }
 
 #[derive(Args)]
@@ -260,6 +314,8 @@ struct ProfArgs {
     /// Sequences to print, numbered from 1: N, N-M, or N-# (to the last) [default: all]
     #[arg(value_name = "READS")]
     reads: Vec<String>,
+    #[command(flatten)]
+    prov: ProvArgs,
 }
 
 #[derive(Args)]
@@ -351,6 +407,8 @@ struct SharedArgs {
     /// Threads [default: $LSB_DJOB_NUMPROC, else all cores]
     #[arg(short = 'T', long, default_value_t = 0, hide_default_value = true, value_parser = parse_threads)]
     threads: usize,
+    #[command(flatten)]
+    prov: ProvArgs,
 }
 
 #[derive(Args)]
@@ -390,6 +448,8 @@ struct WindowsArgs {
     /// Threads [default: $LSB_DJOB_NUMPROC, else all cores]
     #[arg(short = 'T', long, default_value_t = 0, hide_default_value = true, value_parser = parse_threads)]
     threads: usize,
+    #[command(flatten)]
+    prov: ProvArgs,
 }
 
 #[derive(Subcommand)]
@@ -449,6 +509,8 @@ struct EnrichOpts {
     /// Report each table's normaliser on stderr
     #[arg(short, long)]
     verbose: bool,
+    #[command(flatten)]
+    prov: ProvArgs,
 }
 
 /// FastK's arguments, passed through untouched. main() hands valid
@@ -565,8 +627,9 @@ fn parse_size(s: &str) -> Result<usize, String> {
 }
 
 /// Opens the tables given as arguments and in `--tables`, named (uniquely)
-/// by the TSV or else after their files.
-fn open_tables(args: &[PathBuf], list: &TableList) -> anyhow::Result<Vec<Table>> {
+/// by the TSV or else after their files. Also gives the files read, for the
+/// provenance line: each table's .ktab, then the TSV.
+fn open_tables(args: &[PathBuf], list: &TableList) -> anyhow::Result<(Vec<Table>, Vec<PathBuf>)> {
     let mut listed: Vec<lists::Listed> = args.iter().map(|p| lists::Listed { name: None, path: p.clone(), norm: None }).collect();
     if let Some(l) = &list.tables {
         listed.extend(lists::read_table_list(l)?);
@@ -575,6 +638,8 @@ fn open_tables(args: &[PathBuf], list: &TableList) -> anyhow::Result<Vec<Table>>
         anyhow::bail!("no tables given (as arguments or with --tables)");
     }
     let mut out: Vec<Table> = Vec::with_capacity(listed.len());
+    let mut files: Vec<PathBuf> = listed.iter().map(|l| fastk_file(&l.path, "ktab")).collect();
+    files.extend(list.tables.clone());
     for l in listed {
         let t = open_named(&l)?;
         if out.iter().any(|u| u.name() == t.name()) {
@@ -583,7 +648,7 @@ fn open_tables(args: &[PathBuf], list: &TableList) -> anyhow::Result<Vec<Table>>
         warn_min_count(&t, "absent");
         out.push(t);
     }
-    Ok(out)
+    Ok((out, files))
 }
 
 /// A listed table, opened and named.
@@ -607,11 +672,18 @@ fn warn_min_count(t: &Table, absent: &str) {
     }
 }
 
-fn output(path: &Option<PathBuf>) -> anyhow::Result<Box<dyn Write>> {
-    Ok(match path {
+/// The output file, or stdout, started with the provenance line if it is a
+/// file and the line is wanted.
+fn output(path: &Option<PathBuf>, prov: &mmio::Provenance) -> anyhow::Result<Box<dyn Write>> {
+    let wanted = prov.wanted(path.as_deref());
+    let mut out: Box<dyn Write> = match path {
         Some(p) => Box::new(std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(p).with_context(|| format!("Cannot create {}", p.display()))?)),
         None => Box::new(std::io::BufWriter::with_capacity(1 << 20, std::io::stdout().lock())),
-    })
+    };
+    if wanted {
+        prov.write_table(&mut out)?;
+    }
+    Ok(out)
 }
 
 fn threads_or_default(t: usize) -> usize {
@@ -626,7 +698,8 @@ fn windows(a: WindowsArgs) -> anyhow::Result<()> {
     if a.max_count.is_some_and(|m| m < a.min_count) {
         anyhow::bail!("--max-count must be at least --min-count");
     }
-    let tables = open_tables(&a.table, &a.list)?;
+    let (tables, files) = open_tables(&a.table, &a.list)?;
+    let prov = a.prov.record(std::iter::once(&a.seqs).chain(&files));
     let opts = WindowOptions {
         window: a.window,
         step: a.step.unwrap_or(0),
@@ -637,7 +710,7 @@ fn windows(a: WindowsArgs) -> anyhow::Result<()> {
         batch: a.batch,
         threads: a.threads,
     };
-    let mut out = output(&a.out)?;
+    let mut out = output(&a.out, &prov)?;
     let st = windows_files(&[&a.seqs], &tables, &opts, &mut out)?;
     out.flush()?;
     eprintln!("mmkt: {} sequences, {} k-mer positions, {} windows", st.sequences, st.positions, st.windows);
@@ -649,11 +722,12 @@ fn shared(a: SharedArgs) -> anyhow::Result<()> {
     if a.max_count.is_some_and(|m| m < a.min_count) {
         anyhow::bail!("--max-count must be at least --min-count");
     }
-    let tables = open_tables(&a.table, &a.list)?;
+    let (tables, files) = open_tables(&a.table, &a.list)?;
+    let prov = a.prov.record(&files);
     let opts = SharedOptions { min_count: a.min_count, max_count: a.max_count.unwrap_or(0), threads: a.threads };
     {
         let s = shared(&tables, &opts)?;
-        let mut out = output(&a.out)?;
+        let mut out = output(&a.out, &prov)?;
         match a.matrix {
             None => s.write_pairs(&mut out)?,
             Some(m) => s.write_matrix(
@@ -739,12 +813,18 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     match cli.cmd {
         Cmd::Count(a) => {
             let out = compat::out_prefix(a.out.as_deref(), &a.inputs)?;
+            if a.verbose {
+                a.prov.report(&a.inputs);
+            }
             let mem = a.mem.map(|g| (g * (1u64 << 30) as f64) as usize);
             let io = Io { reference: a.reference.as_deref(), temp: a.tmp.as_deref(), hoco: a.hoco, skip: a.skip };
             count(&a.inputs, a.k, a.table, a.profile, a.threads, Some(a.parts), mem, &out, a.verbose, io)?;
         }
         Cmd::Profile(a) => {
             let out = compat::out_prefix(a.out.as_deref(), &a.inputs)?;
+            if a.verbose {
+                a.prov.report(std::iter::once(fastk_file(&a.table, "ktab")).chain(a.inputs.iter().cloned()));
+            }
             let io = Io { reference: a.reference.as_deref(), hoco: a.hoco, skip: a.skip, ..Default::default() };
             profile_against(&a.inputs, &a.table, None, a.threads, Some(a.parts), &out, a.verbose, io)?;
         }
@@ -782,12 +862,17 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             return compat::run(cmd, &a.args);
         }
         Cmd::Prof(a) => {
+            let prov = a.prov.record([fastk_file(&a.profiles, "prof")]);
             let p = Profiles::open(&a.profiles)?;
             let ranges = compat::parse_read_ranges(&a.reads, p.len())?;
             let style = if a.ascii { ProfStyle::Ascii } else { ProfStyle::Report };
             // Profex's 1-based inclusive ranges as 0-based read indices; none = all
             let reads: Vec<usize> = if ranges.is_empty() { (0..p.len()).collect() } else { ranges.iter().flat_map(|&(a, b)| a - 1..b).collect() };
-            mmkt::print_profiles(&mut std::io::stdout().lock(), &p, reads, style, a.runs)?;
+            let mut out = std::io::stdout().lock();
+            if prov.wanted(None) {
+                prov.write_table(&mut out)?;
+            }
+            mmkt::print_profiles(&mut out, &p, reads, style, a.runs)?;
         }
         Cmd::Hist(a) => {
             let style = if a.genescope {
@@ -809,7 +894,12 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             } else {
                 TableStyle::Report
             };
+            let prov = a.prov.record([fastk_file(&a.table, "ktab")]);
             let t = Table::open(&a.table)?;
+            // the check prints a verdict, not the table: no record
+            if style != TableStyle::Check && prov.wanted(None) {
+                prov.write_table(&mut std::io::stdout().lock())?;
+            }
             // counts stop at 32767, so any larger cutoff keeps nothing
             compat::print_tabex(&t, a.address.as_deref(), a.min_count.min(u16::MAX as u32) as u16, style)?;
         }
@@ -835,13 +925,16 @@ fn peak_memory() -> String {
 fn enrich(cmd: EnrichCmd) -> anyhow::Result<()> {
     use lists::Listed;
     use mmkt::enrich::{enrich_matrix, enrich_pair, EnrichOptions};
-    let (o, listed, pairs, all) = match cmd {
+    let (o, listed, pairs, all, list) = match cmd {
         EnrichCmd::Pair { a, b, o } => {
             let t = vec![Listed { name: None, path: a, norm: None }, Listed { name: None, path: b, norm: None }];
-            (o, t, None, false)
+            (o, t, None, false, None)
         }
-        EnrichCmd::Matrix { tables, pairs, require_all_pairs, o } => (o, lists::read_table_list(&tables)?, Some(pairs), require_all_pairs),
+        EnrichCmd::Matrix { tables, pairs, require_all_pairs, o } => (o, lists::read_table_list(&tables)?, Some(pairs), require_all_pairs, Some(tables)),
     };
+    // the tables, then the TSVs naming them, pairing them and giving their normalisers
+    let files: Vec<PathBuf> = listed.iter().map(|l| fastk_file(&l.path, "ktab")).chain(list).chain(pairs.clone()).chain(o.norm.clone()).collect();
+    let prov = o.prov.record(&files);
     if o.pseudocount.is_nan() || o.pseudocount <= 0.0 {
         anyhow::bail!("--pseudocount must be positive (counts of 0 would give log2(0))");
     }
@@ -881,7 +974,7 @@ fn enrich(cmd: EnrichCmd) -> anyhow::Result<()> {
         norms,
         threads: o.threads,
     };
-    let mut out = output(&o.out)?;
+    let mut out = output(&o.out, &prov)?;
     let st = match &pairs {
         None => enrich_pair(&tables[0], &tables[1], &opts, &mut out)?,
         Some(p) => {

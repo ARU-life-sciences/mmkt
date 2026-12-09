@@ -61,6 +61,18 @@ Logex 'both=A&.B' hap1 hap2      ->  mmkt compat combine 'both=A&.B' hap1 hap2
 
 `mmkt compat <command> --help` lists the FastK program's options and the mmkt option for each.
 
+### The provenance line
+
+Text that `mmkt table`, `prof`, `shared`, `windows` and `enrich` write to a file (`-o FILE`, or stdout redirected to an empty file) starts with one line, as in the other mm* tools ([mm-io](https://crates.io/crates/mm-io)):
+
+```
+#mm {"tool":"mmkt","version":"0.1.0","git":"…","cmd":["table","-A","reads"],"inputs":[{"path":"reads.ktab","size":…,"fp":"xxh3:…"}]}
+```
+
+It holds mmkt's version and git commit, the command line, and each input's size and a fingerprint of its first and last MiB (`--provenance-full`: of the whole file). Pipes and the terminal never get it, so `mmkt table -A x | sort` is unchanged. `--no-provenance` or `MM_NO_PROVENANCE=1` leaves it out. To read such a file in pandas, give `comment="#"` or `skiprows=1`.
+
+`mmkt hist` never writes it, because GenomeScope stops at a `#` line. `mmkt compat` doesn't write it either: its output is FastK's. `count` and `profile` write FastK's binary files, which have no room for it; with `-v` they print it on stderr.
+
 ## K-mers
 
 As in FastK:
