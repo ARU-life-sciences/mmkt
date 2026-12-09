@@ -1,6 +1,7 @@
-//! Counting with profiles through super-mers, as FastK counts with `-p`
-//! (what [`Counter::count_files_profiled_to`](crate::Counter::count_files_profiled_to)
-//! runs at k >= 40, `MMKT_SMER`).
+//! Counting through super-mers, as FastK counts with `-p` (what
+//! [`Counter::count_files_profiled_to`](crate::Counter::count_files_profiled_to)
+//! runs from k 21, and [`Counter::count_files_to`](crate::Counter::count_files_to)
+//! above k 32; `MMKT_SMER=1/0` forces either way).
 //!
 //! Counting k-mer by k-mer costs about what FastK's whole `-p` costs at
 //! k >= 40, and looking every k-mer of the input up again to profile it
@@ -14,7 +15,9 @@
 //!    to a temporary file, bin after bin, with its route: for each read,
 //!    the bin of each super-mer in turn, and the runs of k-mers that touch
 //!    a non-acgt base.
-//! 2. bins, as many at a time as the memory allows: a bin's equal
+//! 2. bins, as many at a time as the memory allows (each group planned
+//!    from its bins' sizes, then held to that by a [`Gate`] as each bin's
+//!    distinct super-mers become known): a bin's equal
 //!    super-mers are found (a hash table) and the k-mers of the distinct
 //!    ones counted, each weighted by its super-mer's occurrences, which
 //!    gives the bin's k-mers their counts in full. Each distinct
@@ -24,12 +27,17 @@
 //! 3. the table is merged from the groups of bins, and the profiles put
 //!    together read by read from the fragments, in the order the routes
 //!    give.
+//!
+//! With `MMKT_TIMING` each step's time is printed, and the temporary files'
+//! sizes; `MMKT_RSS_GROUPS` prints each group's plan against its peak
+//! memory (resetting the process's peak), and `MMKT_BINLOG` every bin's
+//! size, k-mers, records, distinct super-mers and slots, and memory.
 
 use std::fs::File;
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use rayon::prelude::*;
@@ -807,6 +815,38 @@ impl<C: Code> Scratch<C> {
             + b(&self.frag, cap)
     }
 
+    /// The distinct super-mers' k-mers (slots), once deduplicated.
+    fn slots(&self) -> usize {
+        self.uoff.iter().map(|&o| (self.arena[o as usize] & 0x7f) as usize).sum()
+    }
+
+    /// About the bytes these vectors will hold once a deduplicated bin of
+    /// `ns` slots is counted and its fragments made (what they hold already,
+    /// where more).
+    fn projected(&self, ns: usize) -> u64 {
+        fn m<T>(v: &Vec<T>, n: usize) -> usize {
+            v.capacity().max(n) * std::mem::size_of::<T>()
+        }
+        let (nu, occ) = (self.uoff.len(), self.occ.len());
+        let enc = ns + 2 * nu;
+        (m(&self.table, 0)
+            + m(&self.hashes, 0)
+            + m(&self.arena, 0)
+            + m(&self.uoff, 0)
+            + m(&self.weight, 0)
+            + m(&self.orient, 0)
+            + m(&self.occ, 0)
+            + m(&self.occ_ends, 0)
+            + m(&self.first, nu + 1)
+            + m(&self.xs, ns)
+            + m(&self.pairs, ns)
+            + m(&self.prof, ns)
+            + m(&self.enc, enc)
+            + m(&self.encs, nu)
+            + m(&self.rev, 0)
+            + m(&self.frag, occ + enc / nu.max(1) * occ)) as u64
+    }
+
     /// Gives back the memory a bin took (all but the histogram).
     fn shrink(&mut self) {
         let hist = std::mem::take(&mut self.hist);
@@ -1039,6 +1079,75 @@ fn kmers_of<C: Code>(packed: &[u8], nb: usize, k: usize, mut f: impl FnMut(C)) {
     }
 }
 
+/// A group's memory for its threads' work, in `n` shares of `big` bytes.
+/// A scratch holds the shares its memory needs, and keeps its memory
+/// between bins until the shares are wanted: a bin that will need more
+/// than its scratch holds takes free shares, else those of idle scratches
+/// (their memory given back, the biggest first), else waits for running
+/// bins to finish; with no other bin running it goes ahead anyway.
+struct Gate {
+    st: Mutex<GateState>,
+    cv: Condvar,
+    n: usize,
+    big: u64,
+}
+
+struct GateState {
+    used: usize,
+    running: usize,
+}
+
+impl Gate {
+    /// Takes shares until the caller holds `want` (it holds `*held`), and
+    /// gives back idle scratches' memory while more than `n` are held.
+    fn take<C: Code>(&self, held: &mut usize, want: usize, pool: &Mutex<Vec<Scratch<C>>>) {
+        let mut st = self.st.lock().unwrap();
+        loop {
+            if st.used > self.n || (*held < want && st.used == self.n) {
+                // the biggest idle scratch's memory
+                let freed = {
+                    let mut pool = pool.lock().unwrap();
+                    match pool.iter_mut().filter(|sc| sc.bytes(true) > 0).max_by_key(|sc| sc.bytes(true)) {
+                        Some(sc) => {
+                            let s = self.shares(sc.bytes(true) as u64);
+                            sc.shrink();
+                            s
+                        }
+                        None => 0,
+                    }
+                };
+                if freed > 0 {
+                    st.used -= freed;
+                    continue;
+                }
+            }
+            if *held >= want {
+                break;
+            }
+            let free = self.n.saturating_sub(st.used);
+            if free > 0 {
+                let t = free.min(want - *held);
+                st.used += t;
+                *held += t;
+                continue;
+            }
+            if st.running <= 1 {
+                st.used += want - *held;
+                *held = want;
+                break;
+            }
+            st.running -= 1;
+            st = self.cv.wait(st).unwrap();
+            st.running += 1;
+        }
+    }
+
+    /// The shares `bytes` take (none for none).
+    fn shares(&self, bytes: u64) -> usize {
+        bytes.div_ceil(self.big.max(1)) as usize
+    }
+}
+
 /// The bins' counting: bins in groups, as many as the memory allows.
 struct Bins<'a, C> {
     sp: &'a Split,
@@ -1123,6 +1232,16 @@ impl<'a, C: Code> Bins<'a, C> {
         };
         let (mut b0, mut groups) = (0, 0);
         let (start, mut table_s) = (std::time::Instant::now(), 0f64);
+        // MMKT_RSS_GROUPS: each group's plan against its peak (the peak is
+        // reset at each group, so the process's own peak is lost)
+        let rss = std::env::var_os("MMKT_RSS_GROUPS").is_some();
+        let hwm = || -> f64 {
+            let st = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+            st.lines().find(|l| l.starts_with("VmHWM:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok()).unwrap_or(0.0) / 1048576.0
+        };
+        let reset = || {
+            let _ = std::fs::write("/proc/self/clear_refs", "5");
+        };
         while b0 < nb {
             groups += 1;
             let mut b1 = b0 + 1;
@@ -1137,15 +1256,40 @@ impl<'a, C: Code> Bins<'a, C> {
                 (raw, kmers, big) = (r, x, g);
                 b1 += 1;
             }
-            // memory kept from bigger bins than these goes back
-            for sc in self.scratch.get_mut().unwrap().iter_mut() {
-                if sc.bytes(true) as u64 > big + big / 2 {
-                    sc.shrink();
-                }
-            }
+            // the heap's free memory goes back (glibc keeps it resident, and
+            // the bins' biggest vectors, mapped on their own, cannot use it);
+            // the scratches' memory goes back as the group needs it ([`Gate`])
+            crate::util::trim_heap();
             let sum = raw;
             let whole = b0 == 0 && b1 == nb;
-            let sorted = self.group(b0..b1, sm, fr, &mut frags[b0..b1], table.as_ref().map(|t| t.min_count))?;
+            if rss {
+                reset();
+            }
+            let sorted = self.group(b0..b1, big, sm, fr, &mut frags[b0..b1], table.as_ref().map(|t| t.min_count))?;
+            let g = |b: u64| b as f64 / (1u64 << 30) as f64;
+            if rss {
+                let sc = self.scratch.get_mut().unwrap();
+                let (cap, len): (u64, u64) = sc.iter().map(|s| (s.bytes(true) as u64, s.bytes(false) as u64)).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+                let held_now: u64 = sorted.iter().map(|s| (s.keys.capacity() * C::BYTES + s.counts.capacity() * 2 + s.bounds.capacity() * 4) as u64).sum();
+                let n = threads.min((b1 - b0) as u64);
+                eprintln!(
+                    "  @group {groups} bins {b0}..{b1} plan raw {:.3} held {:.3} {n}x{:.3} = {:.3} of {:.3}; hwm {:.3} sorted {:.3} scratch {} cap {:.3} len {:.3} sigma {} rho {:.2} | {}",
+                    g(raw),
+                    g(held(raw, kmers, rho)),
+                    g(big),
+                    g(raw + held(raw, kmers, rho) + n * big),
+                    g(budget),
+                    hwm(),
+                    g(held_now),
+                    sc.len(),
+                    g(cap),
+                    g(len),
+                    self.sigma.load(Relaxed),
+                    rho.unwrap_or(-1.0),
+                    crate::util::mem_parts()
+                );
+                reset();
+            }
             if let Some(t) = table.as_deref_mut() {
                 // (the counts are copied in window order before the bins' go)
                 let held: u64 = sorted.iter().map(|s| s.keys.len() as u64 * per).sum();
@@ -1156,6 +1300,9 @@ impl<'a, C: Code> Bins<'a, C> {
                 let t0 = std::time::Instant::now();
                 t.add_group(sorted, whole, prefix)?;
                 table_s += t0.elapsed().as_secs_f64();
+                if rss {
+                    eprintln!("  @group {groups} add_group hwm {:.3} | {}", hwm(), crate::util::mem_parts());
+                }
             }
             b0 = b1;
         }
@@ -1192,7 +1339,7 @@ impl<'a, C: Code> Bins<'a, C> {
     /// Reads bins `bs`' super-mers and counts them, a bin a thread.
     /// With `sorted` (the table's least count), also returns the bins'
     /// counts in order.
-    fn group(&self, bs: Range<usize>, sm: &Temp, fr: Option<&Temp>, frags: &mut [Frags], sorted: Option<u16>) -> Result<Vec<Sorted<C>>> {
+    fn group(&self, bs: Range<usize>, big: u64, sm: &Temp, fr: Option<&Temp>, frags: &mut [Frags], sorted: Option<u16>) -> Result<Vec<Sorted<C>>> {
         let (b0, b1) = (bs.start, bs.end);
         let nb = b1 - b0;
         let nc = self.chunks.len();
@@ -1225,6 +1372,10 @@ impl<'a, C: Code> Bins<'a, C> {
             jobs.into_par_iter().with_max_len(1).try_for_each(|(off, a)| sm.read(off, a))?;
         }
         self.read_ns.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+        let binlog = std::env::var_os("MMKT_BINLOG").is_some();
+        let n = rayon::current_num_threads().min(nb);
+        let mut gate = Gate { st: Mutex::new(GateState { used: 0, running: 0 }), cv: Condvar::new(), n, big };
+        gate.st.get_mut().unwrap().used = self.scratch.lock().unwrap().iter().map(|sc| gate.shares(sc.bytes(true) as u64)).sum();
         let buf = &buf;
         // the largest bins first, so that no thread is left with one at the end
         let mut order: Vec<usize> = (b0..b1).collect();
@@ -1233,12 +1384,22 @@ impl<'a, C: Code> Bins<'a, C> {
             .into_par_iter()
             .with_max_len(1)
             .map(|b| -> Result<(usize, Frags, Option<Sorted<C>>)> {
-                let mut sc = self.scratch.lock().unwrap().pop().unwrap_or_else(Scratch::new);
+                // the idle scratch holding the most memory
+                let mut sc = {
+                    let mut pool = self.scratch.lock().unwrap();
+                    let i = (0..pool.len()).max_by_key(|&i| pool[i].bytes(true));
+                    i.map(|i| pool.swap_remove(i)).unwrap_or_else(Scratch::new)
+                };
+                let mut held = gate.shares(sc.bytes(true) as u64);
+                gate.st.lock().unwrap().running += 1;
+                gate.take(&mut held, 1, &self.scratch);
                 let segs = (0..nc).map(|c| {
                     let o = base[c] + offs[c * nb + b - b0] as usize;
                     &buf[o..o + self.chunks[c].lens[b] as usize]
                 });
                 sc.dedup(self.sp, segs, self.bytes[b] as usize);
+                let want = gate.shares(sc.projected(sc.slots())).max(1);
+                gate.take(&mut held, want, &self.scratch);
                 let mut s = sorted.map(|_| Sorted::new());
                 let distinct = sc.count(self.sp, s.as_mut().map(|s| (s, sorted.unwrap_or(1).max(1))));
                 if let Some(s) = &mut s {
@@ -1252,9 +1413,20 @@ impl<'a, C: Code> Bins<'a, C> {
                     }
                     None => (0, Vec::new()),
                 };
+                if binlog {
+                    eprintln!("  @bin {b} raw {} kmers {} occ {} uniq {} slots {} used {} cap {}", self.bytes[b], self.kmers[b], sc.occ.len(), sc.uoff.len(), sc.xs.len().max(sc.pairs.len()), sc.bytes(false), sc.bytes(true));
+                }
                 let ratio = (sc.bytes(false) as u64 * 1000) / self.bytes[b].max(1);
                 self.sigma.fetch_max(ratio, Relaxed);
+                // the scratch keeps its memory, and the shares it needs
+                let keep = gate.shares(sc.bytes(true) as u64);
                 self.scratch.lock().unwrap().push(sc);
+                {
+                    let mut st = gate.st.lock().unwrap();
+                    st.used = st.used + keep - held;
+                    st.running -= 1;
+                }
+                gate.cv.notify_all();
                 Ok((b, Frags { off, lens }, s))
             })
             .collect::<Result<_>>()?;
