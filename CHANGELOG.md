@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Speed:** counting through super-mers (`-t -p`) is faster. Writing the temporary runs, the table and the profiles goes on while the next part is worked out; reads of a, c, g and t only are split into super-mers a shorter way; a table's parts are split before it is written, so nothing is copied at the end; big temporary files are closed in the background; and the merge of the table keeps its buffers from batch to batch (fewer page faults). On 26.8 Gb of HiFi reads with 7 threads on one AMD EPYC node, k48 took 211 s against 308 s with 0.1.0, and k31 206 s against 266 s. Every output file is the same, byte for byte.
+- `MMKT_TIMING` also prints user and system time and page faults by phase (`@sys`), and the time of the waits and writes.
+
 ## 0.1.0 (Pyxidanthera)
 
 The first release.
