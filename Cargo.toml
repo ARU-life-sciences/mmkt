@@ -6,6 +6,7 @@ license = "MIT"
 description = "My minimal k-mer toolkit: k-mer counting, tables, histograms and profiles. Based on FastK and compatible with it (same files, same results), faster."
 rust-version = "1.88"
 readme = "README.md"
+repository = "https://github.com/ARU-life-sciences/mmkt"
 keywords = ["kmer", "genomics", "bioinformatics", "fastk", "sequencing"]
 categories = ["science", "command-line-utilities"]
 # the FastK checkout, benchmark data and job logs stay out of the package
@@ -51,6 +52,23 @@ debug = 1
 
 [profile.bench]
 inherits = "release"
+
+# The profile that 'dist' (cargo-dist) builds release binaries with
+[profile.dist]
+inherits = "release"
+
+# Config for 'dist': binaries for GitHub releases, built by the Release
+# workflow when a version tag is pushed
+[workspace.metadata.dist]
+# The preferred dist version to use in CI (Cargo.toml SemVer syntax)
+cargo-dist-version = "0.34.0"
+# CI backends to support
+ci = "github"
+# The installers to generate for each app
+installers = []
+# Target platforms to build apps for (Rust target-triple syntax); not Windows,
+# which mmkt does not build for
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
 
 # fuzz harnesses (examples/fuzz_parsers.rs): release speed, but panics
 # unwind (so they can be caught) and overflow checks/debug asserts are on

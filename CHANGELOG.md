@@ -1,0 +1,17 @@
+# Changelog
+
+## 0.1.0 (Pyxidanthera)
+
+The first release.
+
+mmkt counts k-mers and works with the counts: histograms, tables of k-mers and their counts, and per-position count profiles of sequences. It is based on [FastK](https://github.com/thegenemyers/FASTK), reads and writes FastK's files (`.hist`, `.ktab`, `.prof` and their hidden parts), and gives the same results: the same histogram bytes, the same table k-mers and counts, and profiles with the same counts.
+
+- **Commands:** `count`, `profile`, `hist`, `table`, `prof`, `combine` and `merge` do what FastK, `FastK -p:TABLE`, Histex, Tabex, Profex, Logex and Fastmerge do. `shared` gives the distinct and shared k-mers of every pair of tables in one pass (Jaccard, Mash distance), `windows` the k-mers of sequence windows found in tables, and `enrich pair|matrix` the k-mers enriched in one table over another.
+- **FastK command lines:** `mmkt compat <command>` runs them unchanged, with FastK's arguments, defaults and output.
+- **K-mers:** k is 5 to 64. FastK's `-c` and `-bc` are `--hoco` and `--skip N`.
+- **Inputs:** FASTA, FASTQ, GenBank/EMBL (plain, gzip, BGZF or zstd; `-` is stdin), and SAM, BAM and CRAM, read with the same rules as FastK.
+- **Speed:** counting with a table and profiles (`-t -p`) goes through super-mers, as FastK does with `-p`. This is the default with `-p` from k21, and without `-p` above k32. On 26.8 Gb of HiFi reads with 7 threads on one Intel Xeon node it took 284-353 s from k31 to k64, against FastK's 701-861 s. Counting without `-p` at k31 took 197 s against 497. Counting a 47 Mb chromosome or a 604 Mb genome at k23 was 2.4-3.4x faster than FastK on one thread, and 4.2-4.9x on 16.
+- **Memory:** `--mem` (FastK's `-M`) holds both ways of counting to the memory given. Temporary files go to `--tmp` and are removed as soon as they are made.
+- **The provenance line:** text that `table`, `prof`, `shared`, `windows` and `enrich` write to a file starts with `#mm {json}` (mm-io 0.1): the version, git commit, command line and input fingerprints. Pipes and the terminal never get it. `hist` and `compat` never write it. Turn it off with `--no-provenance` or `MM_NO_PROVENANCE=1`.
+- **Where FastK has a bug,** mmkt gives the correct result (notes/fastk_review.md). Not supported yet: Dazzler (`.db`/`.dam`) inputs, and the 1-code (`-1`) output of Histex, Tabex and Profex.
+- **Library:** `mmkt` is also a Rust library (`Counter`, `Table`, `Histogram`, `Profiles` and the set operations). Use `default-features = false` to leave out the command line's dependencies.
