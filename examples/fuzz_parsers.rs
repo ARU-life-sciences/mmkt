@@ -391,7 +391,7 @@ fn exercise_table(r: &mut Rng, prefix: &Path, dir: &Path) {
     if r.chance(0.3) {
         let tables = [t];
         let exprs = ["o=A", "o=A[2-]", "o=#A", "o=A{50-}", "o=#A[2-]", "o=A[1-3]"];
-        let a = Assignment::parse(r.pick(&exprs), 1).unwrap();
+        let a = Assignment::parse(*r.pick(&exprs), 1).unwrap();
         let opts = CombineOptions { histogram: if r.chance(0.5) { Some(1..=100) } else { None }, table: r.chance(0.5), threads: r.range(1, 5) as usize };
         let a = Assignment { name: dir.join("lx"), expr: a.expr };
         let _ = combine(&[a], &tables, &opts);
@@ -454,7 +454,7 @@ fn garbage_seq(r: &mut Rng, bases: &Bases, log: &mut String) -> (String, Vec<u8>
             let lines = [&b">"[..], b"@", b"+", b"", b">a", b"@a", b"acgt", b"IIII", b"+a", b"\r", b"NNNN", b">\x00", b"a c\tg"];
             let mut d = Vec::new();
             for _ in 0..r.range(0, 40) {
-                d.extend_from_slice(r.pick(&lines));
+                d.extend_from_slice(*r.pick(&lines));
                 if r.chance(0.9) {
                     d.push(b'\n');
                 }
@@ -496,7 +496,7 @@ fn random_expr_string(r: &mut Rng) -> String {
         // grammar-ish
         let n = r.range(1, 30);
         for _ in 0..n {
-            s.push_str(r.pick(&TOK));
+            s.push_str(*r.pick(&TOK));
         }
     } else {
         let n = r.range(0, 40);
