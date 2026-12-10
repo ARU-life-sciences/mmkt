@@ -64,6 +64,12 @@ enum Cmd {
     /// K-mers enriched in one table over another: log2 ratios of normalised counts
     #[command(subcommand, long_about = help::ENRICH, after_long_help = help::ENRICH_AFTER)]
     Enrich(EnrichCmd),
+    /// Counts of a set of k-mers in each of many tables: one row per k-mer, one column per table
+    #[command(long_about = help::MATRIX, after_long_help = help::MATRIX_AFTER)]
+    Matrix(MatrixArgs),
+    /// Make a k-mer table from a list of k-mers: PREFIX.ktab
+    #[command(long_about = help::BUILD, after_long_help = help::BUILD_AFTER)]
+    Build(BuildArgs),
     /// Run a FastK command line unchanged: FastK's own arguments, defaults and output
     #[command(subcommand, long_about = help::COMPAT, after_long_help = help::COMPAT_AFTER)]
     Compat(CompatCmd),
@@ -452,6 +458,60 @@ struct WindowsArgs {
     prov: ProvArgs,
 }
 
+#[derive(Args)]
+#[command(group = clap::ArgGroup::new("set").required(true))]
+struct MatrixArgs {
+    /// The k-mers: a list, one per line, as for 'mmkt build' ('-' is stdin)
+    #[arg(long, value_name = "FILE", group = "set")]
+    kmers: Option<PathBuf>,
+    /// The k-mers: those of a table, PREFIX or PREFIX.ktab
+    #[arg(long, value_name = "TABLE", group = "set")]
+    kmer_table: Option<PathBuf>,
+    /// Tables to count in: PREFIX or PREFIX.ktab, of the k-mers' k; one output column each
+    #[arg(value_name = "TABLE")]
+    table: Vec<PathBuf>,
+    #[command(flatten)]
+    list: TableList,
+    /// Output file [default: stdout]
+    #[arg(short, long, value_name = "FILE")]
+    out: Option<PathBuf>,
+    /// Threads [default: $LSB_DJOB_NUMPROC, else all cores]
+    #[arg(short = 'T', long, default_value_t = 0, hide_default_value = true, value_parser = parse_threads)]
+    threads: usize,
+    #[command(flatten)]
+    prov: ProvArgs,
+}
+
+#[derive(Args)]
+struct BuildArgs {
+    /// List of k-mers, one per line ('-' is stdin); other fields after the k-mer are ignored
+    #[arg(value_name = "LIST")]
+    list: PathBuf,
+    /// The table to write: PREFIX.ktab and its hidden part files
+    #[arg(short, long, value_name = "PREFIX")]
+    out: PathBuf,
+    /// Take each line's second field as its k-mer's count [default: every line counts 1]
+    #[arg(long)]
+    counts: bool,
+    /// K-mer length, 5 to 64 [default: the first k-mer's]; needed for an empty list
+    #[arg(short, value_parser = parse_k)]
+    k: Option<usize>,
+    /// Keep only the k-mers with a count of at least N (FastK -tN)
+    #[arg(long, default_value_t = 1, value_name = "N", value_parser = parse_count)]
+    min_count: u16,
+    /// Hidden part files to write the table in
+    #[arg(long, default_value_t = 1, value_name = "N", value_parser = parse_parts)]
+    parts: usize,
+    /// Threads [default: $LSB_DJOB_NUMPROC, else all cores]
+    #[arg(short = 'T', long, default_value_t = 0, hide_default_value = true, value_parser = parse_threads)]
+    threads: usize,
+    /// Report the provenance line on stderr
+    #[arg(short, long)]
+    verbose: bool,
+    #[command(flatten)]
+    prov: ProvArgs,
+}
+
 #[derive(Subcommand)]
 enum EnrichCmd {
     /// Two tables, A and B: kmer, count_A, count_B, E, saturated
@@ -717,6 +777,52 @@ fn windows(a: WindowsArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn matrix(a: MatrixArgs) -> anyhow::Result<()> {
+    use mmkt::list::{KmerList, ListOptions};
+    use mmkt::matrix::{count_matrix, KmerSet, MatrixOptions};
+    let (tables, mut files) = open_tables(&a.table, &a.list)?;
+    let set_file = match (&a.kmers, &a.kmer_table) {
+        (Some(l), _) => l.clone(),
+        (None, Some(t)) => fastk_file(t, "ktab"),
+        (None, None) => unreachable!("clap requires one"),
+    };
+    files.insert(0, set_file);
+    let prov = a.prov.record(&files);
+    let pool = pool(threads_or_default(a.threads))?;
+    let (list, set_table);
+    let set = match (&a.kmers, &a.kmer_table) {
+        (Some(l), _) => {
+            list = pool.install(|| KmerList::read(l, &ListOptions { k: Some(tables[0].k()), counts: false }))?;
+            KmerSet::List(&list)
+        }
+        (None, Some(t)) => {
+            set_table = Table::open(t).map_err(|e| anyhow::anyhow!("Cannot open table {} ({e})", t.display()))?;
+            KmerSet::Table(&set_table)
+        }
+        (None, None) => unreachable!("clap requires one"),
+    };
+    let mut out = output(&a.out, &prov)?;
+    let st = count_matrix(set, &tables, &MatrixOptions { threads: a.threads }, &mut out)?;
+    out.flush()?;
+    let found: Vec<String> = tables.iter().zip(&st.found).map(|(t, f)| format!("{} {f}", t.name())).collect();
+    eprintln!("mmkt: {} k-mers, {} tables; found in each: {}", st.kmers, tables.len(), found.join(", "));
+    Ok(())
+}
+
+fn build(a: BuildArgs) -> anyhow::Result<()> {
+    use mmkt::list::{KmerList, ListOptions};
+    if a.verbose {
+        a.prov.report([&a.list]);
+    }
+    let pool = pool(threads_or_default(a.threads))?;
+    let list = pool.install(|| KmerList::read(&a.list, &ListOptions { k: a.k, counts: a.counts }))?;
+    let opts = TableOptions { min_count: a.min_count, parts: a.parts, threads: a.threads };
+    let stub = list.write_table(&a.out, &opts)?;
+    let kept = if a.min_count > 1 { list.iter().filter(|&(_, c)| c >= a.min_count).count() } else { list.len() };
+    eprintln!("mmkt: {} k-mers listed, {} distinct (k = {}), {kept} in {}", list.lines(), list.len(), list.k(), stub.display());
+    Ok(())
+}
+
 fn shared(a: SharedArgs) -> anyhow::Result<()> {
     use mmkt::shared::{shared, MatrixStat, SharedOptions};
     if a.max_count.is_some_and(|m| m < a.min_count) {
@@ -848,6 +954,8 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             eprintln!("mmkt: {} distinct {}-mers in {}", m.kmers, m.k, out.display());
         }
         Cmd::Enrich(e) => enrich(e)?,
+        Cmd::Matrix(a) => matrix(a)?,
+        Cmd::Build(a) => build(a)?,
         Cmd::Windows(a) => windows(a)?,
         Cmd::Shared(a) => shared(a)?,
         Cmd::Compat(c) => {

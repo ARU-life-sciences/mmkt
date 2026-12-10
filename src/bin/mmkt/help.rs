@@ -43,6 +43,8 @@ FastK programs and the mmkt commands that do their work:
                    mmkt shared     k-mers shared by every pair of tables (Jaccard, Mash)
                    mmkt windows    k-mers of each sequence window found in tables
                    mmkt enrich     k-mers enriched in one table over another
+                   mmkt matrix     counts of a set of k-mers in each of many tables
+                   mmkt build      a table made from a list of k-mers
 The mmkt commands have their own options: see 'mmkt <command> --help'. To run a FastK command
 line as it is, put 'mmkt compat <command>' in place of the FastK program:
   FastK -k21 -t1 -T8 reads.fq.gz   ->  mmkt compat count -k21 -t1 -T8 reads.fq.gz
@@ -408,6 +410,68 @@ tables where the count is at the cap, comma-separated. See 'mmkt enrich --help'.
 
 --tables:  one table per line: PATH, NAME<TAB>PATH, or NAME<TAB>PATH<TAB>NORMALISER
 --pairs:   one group per line: two or more table NAMEs, tab-separated";
+
+pub const MATRIX: &str = "\
+The count of every k-mer of a set in each TABLE: one row per k-mer and one column per table, in
+one pass. Per table, this is what 'Tabex TABLE KMER ...' prints for each k-mer of the set.
+
+The set is a list of k-mers (--kmers FILE: one per line, as for 'mmkt build'; their counts there
+are not used) or the k-mers of a table (--kmer-table TABLE, whatever their counts). A k-mer and its
+reverse complement are one k-mer; every k-mer of the set gets a row, in table order, with 0 in
+the tables that lack it.
+
+Output (TSV, to --out or stdout), a header and one line per k-mer:
+  kmer  TABLE ...
+  kmer   the k-mer, canonical, in lower case (as 'mmkt table' prints it)
+  TABLE  its count in that table, 0 if absent (counts stop at 32767)
+Columns are named after the tables' files (without .ktab), or as in --tables. On stderr: the
+number of k-mers and how many of them each table holds.";
+
+pub const MATRIX_AFTER: &str = "\
+Inputs in these examples (all tables of one k, made by 'mmkt count -k 21 -t ...'):
+  chr1a, chr1b, chr2a  the k-mers of single chromosomes (one FASTA each)
+  copies.tsv           a list of tables, one per line: NAME<TAB>PATH
+  candidates           a table of candidate k-mers, e.g. from 'mmkt combine'
+  markers.txt          k-mers, one per line (a header line 'kmer...' is skipped)
+
+Examples:
+  mmkt matrix --kmer-table candidates chr1a chr1b chr2a -o counts.tsv
+  mmkt matrix --kmers markers.txt --tables copies.tsv -o counts.tsv
+  mmkt combine 'high=A[20-]|B[20-]' chr1a chr1b    # k-mers seen 20+ times in either
+  mmkt matrix --kmer-table high chr1a chr1b chr2a  # ... counted in all three
+
+Output of 'mmkt matrix --kmers set.txt a b', for set.txt holding CCCCC, TTTTT and GGGGG:
+  kmer	a	b
+  aaaaa	6	0
+  ccccc	0	2";
+
+pub const BUILD: &str = "\
+Write PREFIX.ktab, a k-mer table (FastK's layout) of the k-mers in LIST, to use like any table:
+with 'mmkt windows' to paint windows of sequences by marker k-mers, with 'mmkt profile', 'mmkt
+combine', 'mmkt matrix', or FastK's own tools.
+
+LIST is text with one k-mer per line, optionally followed by other fields (tab- or
+space-separated) that are ignored: 'mmkt table -A' output, the first column of 'mmkt enrich', or
+markers from any other tool. Blank lines and lines starting with '#' are skipped, and so is a
+first line whose first field is 'kmer' (a header). All k-mers have one length, k (5 to 64), and
+only a, c, g and t (either case).
+
+A k-mer and its reverse complement are one k-mer, as in any table. Each line counts as one
+occurrence of its k-mer, as if it were a sequence of k bases counted by 'mmkt count'; with
+--counts, as many occurrences as its second field says (a count of 0 leaves the line out).
+Repeats add up, and counts stop at 32767.";
+
+pub const BUILD_AFTER: &str = "\
+Inputs in these examples:
+  markers_A.txt  marker k-mers of one subgenome, one per line
+  enriched.tsv   output of 'mmkt enrich pair' (k-mer in the first column)
+  asm.fa         an assembly (FASTA)
+
+Examples:
+  mmkt build markers_A.txt -o markers_A              # markers_A.ktab, every count 1
+  mmkt windows asm.fa markers_A markers_B -w 100k    # marker positions per 100 kb window
+  cut -f1,2 enriched.tsv | mmkt build --counts - -o enrichedA   # counts from count_A
+  mmkt table -A markers_A | head                     # kmer<TAB>count";
 
 pub const COMPAT: &str = "\
 Runs a FastK command line with mmkt: the arguments, defaults, output files, printed output and

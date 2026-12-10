@@ -48,6 +48,8 @@ Every command is a subcommand of `mmkt`. There are no FastK program names. This 
 | | `mmkt shared` | distinct and shared k-mers of every pair of tables, in one pass (Jaccard, Mash distance) |
 | | `mmkt windows` | for each window of sequences, the k-mers found in each of several tables, without profile files |
 | | `mmkt enrich pair`, `mmkt enrich matrix` | k-mers enriched in one table over another (log2 ratios of normalised counts) |
+| | `mmkt matrix` | the counts of a set of k-mers (a list or a table) in each of many tables, one row per k-mer |
+| | `mmkt build` | a table made from a list of k-mers (FastK's table of the same k-mers, byte for byte) |
 
 `mmkt <command> --help` explains each command: its inputs, outputs and their columns, its FastK equivalent, and examples with their inputs described. `mmkt --help` gives the overview and the mapping.
 
@@ -63,7 +65,7 @@ Logex 'both=A&.B' hap1 hap2      ->  mmkt compat combine 'both=A&.B' hap1 hap2
 
 ### The provenance line
 
-Text that `mmkt table`, `prof`, `shared`, `windows` and `enrich` write to a file (`-o FILE`, or stdout redirected to an empty file) starts with one line, as in the other mm* tools ([mm-io](https://crates.io/crates/mm-io)):
+Text that `mmkt table`, `prof`, `shared`, `windows`, `enrich` and `matrix` write to a file (`-o FILE`, or stdout redirected to an empty file) starts with one line, as in the other mm* tools ([mm-io](https://crates.io/crates/mm-io)):
 
 ```
 #mm {"tool":"mmkt","version":"0.1.0","git":"…","cmd":["table","-A","reads"],"inputs":[{"path":"reads.ktab","size":…,"fp":"xxh3:…"}]}

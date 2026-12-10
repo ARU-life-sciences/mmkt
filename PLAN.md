@@ -144,6 +144,16 @@ the crate docs, and every help says what the command's example inputs are.
   distinct k-mers per table and shared by every pair, one streaming k-way
   merge. Replaces a Logex `A &. B` + Histex sum per pair (ploidyspec
   common.py run_logex_batch, whole_matrix.py).
+- `mmkt matrix --kmers LIST|--kmer-table TABLE TABLE...`: the counts of a
+  set of k-mers in each table, one row per k-mer (src/matrix.rs; per chunk
+  of 64K k-mers a table is decoded over the chunk's range when that holds
+  at most 16 entries a k-mer, else searched). For ploidyspec te-subgenomes'
+  pass 2 (job_lookup: candidates' counts in every copy).
+- `mmkt build LIST -o PREFIX` (--counts, --min-count, --parts): a table from
+  a k-mer list (src/list.rs), FastK's table of the same k-mers as FASTA
+  records byte for byte (k21, k40 against FastK -t1 -T1; tests/list_matrix.rs
+  against mmkt's counter at k 5-64). For painting windows by cluster
+  markers (te-subgenomes job_paint) with `mmkt windows`.
 - `mmkt compat count|hist|table|prof|combine|merge ARGS`: a FastK command
   line unchanged (FastK's argument syntax, defaults, outputs and message
   texts, prefixed `mmkt:`); `mmkt compat CMD --help` maps each FastK option

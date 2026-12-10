@@ -524,6 +524,8 @@ mod fastk;
 mod hist;
 mod kmer;
 pub mod combine;
+pub mod list;
+pub mod matrix;
 pub mod merge;
 mod profile;
 // not part of the API: public for the benchmark in examples/sortbench.rs
