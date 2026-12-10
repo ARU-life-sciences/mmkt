@@ -64,7 +64,7 @@ enum Cmd {
     /// K-mers enriched in one table over another: log2 ratios of normalised counts
     #[command(subcommand, long_about = help::ENRICH, after_long_help = help::ENRICH_AFTER)]
     Enrich(EnrichCmd),
-    /// Counts of a set of k-mers in each of many tables: one row per k-mer, one column per table
+    /// Counts of a set of k-mers in tables or reads: one row per k-mer, one column per table or read set
     #[command(long_about = help::MATRIX, after_long_help = help::MATRIX_AFTER)]
     Matrix(MatrixArgs),
     /// Make a k-mer table from a list of k-mers: PREFIX.ktab
@@ -472,6 +472,22 @@ struct MatrixArgs {
     table: Vec<PathBuf>,
     #[command(flatten)]
     list: TableList,
+    /// Reads to count the k-mers in, without a table: [NAME=]FILE[,FILE...]; one column each
+    ///
+    /// Sequence files as for 'mmkt count' (FASTA, FASTQ, GenBank/EMBL, plain or compressed; '-' is
+    /// stdin; SAM, BAM or CRAM), read once, counted as 'mmkt count' counts them. The column is
+    /// NAME, else the first file's name without its extensions. Repeat for more read sets.
+    #[arg(long, value_name = "[NAME=]FILES")]
+    reads: Vec<String>,
+    /// With --reads: reference FASTA for CRAM input, as for 'mmkt count'
+    #[arg(long, value_name = "FASTA", requires = "reads")]
+    reference: Option<PathBuf>,
+    /// With --reads: homopolymer-compress every sequence first, as 'mmkt count --hoco'
+    #[arg(long, requires = "reads")]
+    hoco: bool,
+    /// With --reads: ignore the first N bases of every sequence, as 'mmkt count --skip'
+    #[arg(long, value_name = "N", default_value_t = 0, hide_default_value = true, requires = "reads")]
+    skip: usize,
     /// Output file [default: stdout]
     #[arg(short, long, value_name = "FILE")]
     out: Option<PathBuf>,
@@ -779,20 +795,32 @@ fn windows(a: WindowsArgs) -> anyhow::Result<()> {
 
 fn matrix(a: MatrixArgs) -> anyhow::Result<()> {
     use mmkt::list::{KmerList, ListOptions};
-    use mmkt::matrix::{count_matrix, KmerSet, MatrixOptions};
-    let (tables, mut files) = open_tables(&a.table, &a.list)?;
+    use mmkt::matrix::{count_matrix_columns, Column, KmerSet, MatrixOptions};
+    let (tables, mut files) = match (a.table.is_empty() && a.list.tables.is_none(), a.reads.is_empty()) {
+        (true, false) => (Vec::new(), Vec::new()),
+        _ => open_tables(&a.table, &a.list)?,
+    };
+    let reads = a.reads.iter().map(|r| read_set(r)).collect::<anyhow::Result<Vec<_>>>()?;
+    for (name, _) in &reads {
+        if tables.iter().any(|t| t.name() == name) || reads.iter().filter(|(n, _)| n == name).count() > 1 {
+            anyhow::bail!("Two columns are named {name}: names must be unique (name a read set as NAME=FILES)");
+        }
+    }
     let set_file = match (&a.kmers, &a.kmer_table) {
         (Some(l), _) => l.clone(),
         (None, Some(t)) => fastk_file(t, "ktab"),
         (None, None) => unreachable!("clap requires one"),
     };
     files.insert(0, set_file);
+    files.extend(reads.iter().flat_map(|(_, f)| f.iter().cloned()));
     let prov = a.prov.record(&files);
-    let pool = pool(threads_or_default(a.threads))?;
+    let threads = threads_or_default(a.threads);
+    let pool = pool(threads)?;
     let (list, set_table);
     let set = match (&a.kmers, &a.kmer_table) {
         (Some(l), _) => {
-            list = pool.install(|| KmerList::read(l, &ListOptions { k: Some(tables[0].k()), counts: false }))?;
+            // (k from the tables, else from the list)
+            list = pool.install(|| KmerList::read(l, &ListOptions { k: tables.first().map(|t| t.k()), counts: false }))?;
             KmerSet::List(&list)
         }
         (None, Some(t)) => {
@@ -801,12 +829,46 @@ fn matrix(a: MatrixArgs) -> anyhow::Result<()> {
         }
         (None, None) => unreachable!("clap requires one"),
     };
+    // each read set counted first, then a column like a table's
+    let mut counted = Vec::with_capacity(reads.len());
+    if !reads.is_empty() {
+        let mut counter = mmkt::Counter::new(set.k())?.threads(threads).hoco(a.hoco).skip(a.skip);
+        if let Some(r) = &a.reference {
+            counter = counter.reference(r);
+        }
+        for (_, f) in &reads {
+            counted.push(counter.count_set(set, f)?);
+        }
+    }
+    let mut cols: Vec<Column> = tables.iter().map(Column::Table).collect();
+    cols.extend(reads.iter().zip(&counted).map(|((name, _), c)| Column::Counts { name, counts: c }));
     let mut out = output(&a.out, &prov)?;
-    let st = count_matrix(set, &tables, &MatrixOptions { threads: a.threads }, &mut out)?;
+    let st = count_matrix_columns(set, &cols, &MatrixOptions { threads: a.threads }, &mut out)?;
     out.flush()?;
-    let found: Vec<String> = tables.iter().zip(&st.found).map(|(t, f)| format!("{} {f}", t.name())).collect();
-    eprintln!("mmkt: {} k-mers, {} tables; found in each: {}", st.kmers, tables.len(), found.join(", "));
+    let found: Vec<String> = cols.iter().zip(&st.found).map(|(c, f)| format!("{} {f}", c.name())).collect();
+    eprintln!("mmkt: {} k-mers, {} tables, {} read sets; found in each: {}", st.kmers, tables.len(), reads.len(), found.join(", "));
     Ok(())
+}
+
+/// A read set of `mmkt matrix --reads`: `[NAME=]FILE[,FILE...]`, named
+/// NAME or after its first file, without its directory and extensions.
+fn read_set(arg: &str) -> anyhow::Result<(String, Vec<PathBuf>)> {
+    let (name, files) = match arg.split_once('=') {
+        Some((n, f)) if !n.is_empty() && !n.contains('/') => (Some(n.to_string()), f),
+        _ => (None, arg),
+    };
+    let files: Vec<PathBuf> = files.split(',').filter(|f| !f.is_empty()).map(PathBuf::from).collect();
+    let Some(first) = files.first() else { anyhow::bail!("--reads {arg}: no files") };
+    let name = name.unwrap_or_else(|| {
+        let mut n = first.file_name().map_or_else(|| first.to_string_lossy().into_owned(), |f| f.to_string_lossy().into_owned());
+        for ext in [[".gz", ".bgz", ".zst", ".zstd"].as_slice(), &[".fa", ".fasta", ".fna", ".fas", ".fq", ".fastq", ".sam", ".bam", ".cram", ".gb", ".gbk", ".embl"]] {
+            if let Some(e) = ext.iter().find(|e| n.len() > e.len() && n.to_ascii_lowercase().ends_with(*e)) {
+                n.truncate(n.len() - e.len());
+            }
+        }
+        n
+    });
+    Ok((name, files))
 }
 
 fn build(a: BuildArgs) -> anyhow::Result<()> {

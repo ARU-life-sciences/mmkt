@@ -137,3 +137,145 @@ fn matrix_matches_lookups() {
         assert!(count_matrix(KmerSet::List(&other), &tables, &MatrixOptions::default(), &mut Vec::new()).is_err());
     }
 }
+
+/// Reads with Ns, other letters, lower case, records shorter than k, a
+/// run of 40,000 As (past the 32,767 cap) and repeats, in a FASTA and a
+/// FASTQ file read as one set.
+fn reads(d: &Path) -> Vec<PathBuf> {
+    let mut rng = Rng(0x5eed_1234_9876);
+    let (mut fa, mut fq) = (String::new(), String::new());
+    for i in 0..400 {
+        let n = 1 + (rng.next() % 500) as usize;
+        let mut s: Vec<u8> = rng.dna(n).into_bytes();
+        for b in s.iter_mut() {
+            match rng.next() % 60 {
+                0 => *b = b'N',
+                1 => *b = b'R',
+                2 => *b = b.to_ascii_lowercase(),
+                _ => {}
+            }
+        }
+        if i % 7 == 0 {
+            s = s.repeat(1 + i % 5);
+        }
+        if i == 100 {
+            s = vec![b'A'; 40_000];
+        }
+        let s = String::from_utf8(s).unwrap();
+        if i % 2 == 0 {
+            fa.push_str(&format!(">r{i}\n{s}\n"));
+        } else {
+            fq.push_str(&format!("@r{i}\n{s}\n+\n{}\n", "I".repeat(s.len())));
+        }
+    }
+    let files = vec![d.join("r.fa"), d.join("r.fq")];
+    std::fs::write(&files[0], fa).unwrap();
+    std::fs::write(&files[1], fq).unwrap();
+    files
+}
+
+/// A set of k-mers from the reads' files (their a/c/g/t stretches), some
+/// twice or reverse complemented, and as many random ones, mostly absent.
+fn set_of(files: &[PathBuf], k: usize, rng: &mut Rng) -> KmerList {
+    let mut xs = Vec::new();
+    for f in files {
+        let text = std::fs::read_to_string(f).unwrap();
+        for line in text.lines().filter(|l| !l.starts_with(['>', '@', '+']) && l.len() >= k) {
+            for _ in 0..3 {
+                let at = (rng.next() as usize) % (line.len() - k + 1);
+                if let Ok(x) = Kmer::from_bytes(&line.as_bytes()[at..at + k]) {
+                    xs.push(if rng.next().is_multiple_of(3) { x.reverse_complement() } else { x });
+                }
+            }
+        }
+    }
+    let n = xs.len();
+    for _ in 0..n {
+        xs.push(Kmer::from_bytes(rng.dna(k).as_bytes()).unwrap());
+    }
+    xs.push(Kmer::from_bytes("A".repeat(k).as_bytes()).unwrap());
+    KmerList::from_kmers(k, xs.into_iter().map(|x| (x, 1))).unwrap()
+}
+
+/// The set's counts from the reads straight (`Counter::count_set`) are
+/// those of counting the reads to a table and looking the set up in it,
+/// for lists and tables as the set, k on both sides of 32, and with
+/// --hoco and --skip; the all-A k-mer stops at the cap.
+#[test]
+fn reads_counted_as_count_then_matrix() {
+    let d = dir("reads");
+    let files = reads(&d);
+    let mut rng = Rng(77);
+    for (k, hoco, skip) in [(5, false, 0), (17, false, 0), (21, true, 3), (31, false, 0), (32, false, 5), (33, false, 0), (48, true, 0), (64, false, 0)] {
+        let counter = Counter::new(k).unwrap().threads(3).hoco(hoco).skip(skip);
+        let prefix = d.join(format!("t{k}"));
+        counter.count_files_to(&files, &prefix, Some(&TableOptions::default())).unwrap();
+        let table = Table::open(&prefix).unwrap();
+        let list = set_of(&files, k, &mut rng);
+        for set in [KmerSet::List(&list), KmerSet::Table(&table)] {
+            let got = counter.count_set(set, &files).unwrap();
+            let mut want = Vec::new();
+            count_matrix_each(set, std::slice::from_ref(&table), &MatrixOptions::default(), |_, c| want.push(c[0])).unwrap();
+            assert_eq!(got.len(), want.len(), "k {k}");
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(g, w, "k {k} hoco {hoco} skip {skip}, k-mer {i} of the set");
+            }
+            // some found, and of a list some not (at k 5 every k-mer is in the
+            // reads; with --hoco few of a list from the reads as they are)
+            match set {
+                KmerSet::Table(_) => assert!(got.iter().all(|&c| c > 0), "k {k}"),
+                KmerSet::List(_) if !hoco && k >= 17 => assert!(got.iter().any(|&c| c > 0) && got.contains(&0), "k {k}"),
+                KmerSet::List(_) => {}
+            }
+        }
+        if !hoco {
+            let a = list.iter().position(|(x, _)| x.to_string() == "a".repeat(k)).unwrap();
+            assert_eq!(counter.count_set(KmerSet::List(&list), &files).unwrap()[a], mmkt::MAX_COUNT, "k {k}");
+        }
+        // a different k is refused
+        let other = if k < 64 { k + 1 } else { k - 1 };
+        assert!(Counter::new(other).unwrap().count_set(KmerSet::List(&list), &files).is_err());
+    }
+}
+
+/// `mmkt matrix --reads` gives the column of the table counted from the
+/// same reads, named as given or after the first file.
+#[test]
+fn matrix_reads_cli() {
+    let d = dir("reads_cli");
+    let files = reads(&d);
+    let k = 21;
+    Counter::new(k).unwrap().threads(2).count_files_to(&files, d.join("t"), Some(&TableOptions::default())).unwrap();
+    let list = set_of(&files, k, &mut Rng(5));
+    let text: String = list.iter().map(|(x, _)| format!("{x}\n")).collect();
+    std::fs::write(d.join("set.txt"), text).unwrap();
+    let both = format!("{},{}", files[0].display(), files[1].display());
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_mmkt"))
+        .args(["matrix", "-T", "2", "--no-provenance", "--kmers"])
+        .arg(d.join("set.txt"))
+        .arg(d.join("t"))
+        .args(["--reads", &format!("both={both}"), "--reads"])
+        .arg(&files[0])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let out = String::from_utf8(o.stdout).unwrap();
+    let mut lines = out.lines();
+    assert_eq!(lines.next(), Some("kmer\tt\tboth\tr"));
+    let mut n = 0;
+    for l in lines {
+        let f: Vec<&str> = l.split('\t').collect();
+        assert_eq!(f[1], f[2], "{l}");
+        n += 1;
+    }
+    assert_eq!(n, list.len());
+    // two columns of one name are refused
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_mmkt"))
+        .args(["matrix", "--no-provenance", "--kmers"])
+        .arg(d.join("set.txt"))
+        .args(["--reads", "t=x.fa"])
+        .arg(d.join("t"))
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+}

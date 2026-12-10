@@ -288,6 +288,40 @@ impl Counter {
         Ok(self.streamed(paths, &opts, &pool, Ending::Counts)?.0.counts())
     }
 
+    /// The counts in sequence files of the k-mers of `set` only, one per
+    /// k-mer in the set's order: what counting the files to a table (with
+    /// [`TableOptions::min_count`] 1) and looking the set up in it, as
+    /// [`count_matrix`](crate::matrix::count_matrix) does, would give
+    /// (canonical k-mers, those touching a byte other than a/c/g/t
+    /// skipped, [`hoco`](Counter::hoco) and [`skip`](Counter::skip) as
+    /// counting, counts stopping at [`MAX_COUNT`](crate::MAX_COUNT)), with
+    /// no table made. The files are read once, in batches, on the counter's
+    /// threads; the memory taken is about the set's (some 30 bytes a k-mer)
+    /// and a batch's, whatever the input. The set's k must be the
+    /// counter's.
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let dir = std::env::temp_dir().join(format!("mmkt-doc-{}-cset", std::process::id()));
+    /// # std::fs::create_dir_all(&dir)?;
+    /// use mmkt::list::{KmerList, ListOptions};
+    /// use mmkt::matrix::KmerSet;
+    /// std::fs::write(dir.join("r.fq"), "@r\nACGTACGTAC\n+\nIIIIIIIIII\n")?;
+    /// let set = KmerList::parse("CGTAC\nGTACG\nAAAAA\n".as_bytes(), "set", &ListOptions::default())?;
+    /// // in the set's order: aaaaa, cgtac (= gtacg, its reverse complement, listed twice)
+    /// let counts = mmkt::Counter::new(5)?.threads(2).count_set(KmerSet::List(&set), &[dir.join("r.fq")])?;
+    /// assert_eq!(counts, [0, 3]);
+    /// # std::fs::remove_dir_all(&dir)?;
+    /// # Ok(()) }
+    /// ```
+    pub fn count_set<P: AsRef<Path>>(&self, set: crate::matrix::KmerSet, paths: &[P]) -> Result<Vec<u16>> {
+        if set.k() != self.k {
+            return Err(Error::Invalid(format!("The k-mers have k = {}, but the counter's k is {}", set.k(), self.k)));
+        }
+        let pool = self.pool()?;
+        crate::matrix::count_in_files(set, paths, &self.read_options(), &pool)
+    }
+
     /// Counts the k-mers of sequence files, as
     /// [`count_files`](Counter::count_files), and writes their histogram
     /// as `<prefix>.hist` and, given `table`, their table as

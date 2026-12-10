@@ -43,7 +43,7 @@ FastK programs and the mmkt commands that do their work:
                    mmkt shared     k-mers shared by every pair of tables (Jaccard, Mash)
                    mmkt windows    k-mers of each sequence window found in tables
                    mmkt enrich     k-mers enriched in one table over another
-                   mmkt matrix     counts of a set of k-mers in each of many tables
+                   mmkt matrix     counts of a set of k-mers in many tables or read sets
                    mmkt build      a table made from a list of k-mers
 The mmkt commands have their own options: see 'mmkt <command> --help'. To run a FastK command
 line as it is, put 'mmkt compat <command>' in place of the FastK program:
@@ -412,20 +412,29 @@ tables where the count is at the cap, comma-separated. See 'mmkt enrich --help'.
 --pairs:   one group per line: two or more table NAMEs, tab-separated";
 
 pub const MATRIX: &str = "\
-The count of every k-mer of a set in each TABLE: one row per k-mer and one column per table, in
-one pass. Per table, this is what 'Tabex TABLE KMER ...' prints for each k-mer of the set.
+The count of every k-mer of a set in each TABLE, and in each read set given with --reads: one row
+per k-mer and one column per table or read set, in one pass. Per table, this is what 'Tabex TABLE
+KMER ...' prints for each k-mer of the set.
 
 The set is a list of k-mers (--kmers FILE: one per line, as for 'mmkt build'; their counts there
 are not used) or the k-mers of a table (--kmer-table TABLE, whatever their counts). A k-mer and its
 reverse complement are one k-mer; every k-mer of the set gets a row, in table order, with 0 in
 the tables that lack it.
 
+--reads counts the set in sequence files without making a table: each read set is read once,
+on all threads, in memory about the set's (some 30 bytes a k-mer) whatever the reads' size. Its
+counts are those of 'mmkt count -k K' on the same files (with the same --hoco, --skip and
+--reference) looked up here: canonical k-mers, any byte but a/c/g/t breaking them, counts
+stopping at 32767. Only the set's k-mers are counted, so a table is still faster for many sets.
+
 Output (TSV, to --out or stdout), a header and one line per k-mer:
-  kmer  TABLE ...
+  kmer  TABLE ... READS ...
   kmer   the k-mer, canonical, in lower case (as 'mmkt table' prints it)
   TABLE  its count in that table, 0 if absent (counts stop at 32767)
-Columns are named after the tables' files (without .ktab), or as in --tables. On stderr: the
-number of k-mers and how many of them each table holds.";
+  READS  its count in that read set
+Columns are named after the tables' files (without .ktab), or as in --tables, and the read sets
+as given (NAME=FILES) or after their first file. On stderr: the number of k-mers and how many of
+them each column holds.";
 
 pub const MATRIX_AFTER: &str = "\
 Inputs in these examples (all tables of one k, made by 'mmkt count -k 21 -t ...'):
@@ -433,10 +442,12 @@ Inputs in these examples (all tables of one k, made by 'mmkt count -k 21 -t ...'
   copies.tsv           a list of tables, one per line: NAME<TAB>PATH
   candidates           a table of candidate k-mers, e.g. from 'mmkt combine'
   markers.txt          k-mers, one per line (a header line 'kmer...' is skipped)
+  hifi.fq.gz           reads; r1.fq.gz and r2.fq.gz, the pairs of an Illumina run
 
 Examples:
   mmkt matrix --kmer-table candidates chr1a chr1b chr2a -o counts.tsv
   mmkt matrix --kmers markers.txt --tables copies.tsv -o counts.tsv
+  mmkt matrix --kmers markers.txt --reads hifi.fq.gz --reads ill=r1.fq.gz,r2.fq.gz -o counts.tsv
   mmkt combine 'high=A[20-]|B[20-]' chr1a chr1b    # k-mers seen 20+ times in either
   mmkt matrix --kmer-table high chr1a chr1b chr2a  # ... counted in all three
 

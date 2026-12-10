@@ -149,6 +149,11 @@ the crate docs, and every help says what the command's example inputs are.
   of 64K k-mers a table is decoded over the chunk's range when that holds
   at most 16 entries a k-mer, else searched). For ploidyspec te-subgenomes'
   pass 2 (job_lookup: candidates' counts in every copy).
+  `--reads [NAME=]FILES` (and `Counter::count_set`): the set counted
+  straight from reads, no table (mmom's junction checks, 2026-12-10): one
+  pass, the set in a hash index behind a 16-bit-a-k-mer filter, counts in
+  atomics; read and rolled as count does, so count -t1 + matrix is the
+  oracle (tests/list_matrix.rs).
 - `mmkt build LIST -o PREFIX` (--counts, --min-count, --parts): a table from
   a k-mer list (src/list.rs), FastK's table of the same k-mers as FASTA
   records byte for byte (k21, k40 against FastK -t1 -T1; tests/list_matrix.rs

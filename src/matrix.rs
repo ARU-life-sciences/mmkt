@@ -1,13 +1,18 @@
 //! A count matrix: the counts of a given set of k-mers in each of many
-//! tables, one row per k-mer and one column per table (`mmkt matrix`).
-//! There is no FastK program for this; per table it is what `Tabex TABLE
-//! KMER ...` prints for each k-mer of the set.
+//! tables, or of read sets, one row per k-mer and one column per table or
+//! read set (`mmkt matrix`). There is no FastK program for this; per table
+//! it is what `Tabex TABLE KMER ...` prints for each k-mer of the set.
 //!
 //! The set is a [`KmerList`] or the k-mers of a [`Table`]; every k-mer of
 //! it gets a row, in table order, with a count of 0 in the tables that
 //! lack it. The set is split into chunks done in parallel; per chunk, each
 //! table is decoded over the chunk's range of k-mers when that range holds
 //! few more entries than the chunk, and searched k-mer by k-mer otherwise.
+//!
+//! Reads are counted straight from their files, without a table, by
+//! [`Counter::count_set`](crate::Counter::count_set): one pass, in memory
+//! about the set's, with the counts `mmkt count` would give them. Such
+//! counts go in a matrix as a [`Column::Counts`].
 //!
 //! ```
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -33,13 +38,16 @@
 //! ```
 
 use std::io::Write;
+use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use rayon::prelude::*;
 
 use crate::fastk::FastkTable;
-use crate::kmer::{push_bases, with_code, Code};
+use crate::kmer::{for_each_canonical, push_bases, with_code, Code};
 use crate::list::KmerList;
-use crate::{Error, Kmer, Result, Table};
+use crate::seqs::Batcher;
+use crate::{Error, Kmer, Result, Sequences, Table, MAX_COUNT};
 
 /// The k-mers of a count matrix's rows.
 #[derive(Clone, Copy, Debug)]
@@ -51,18 +59,25 @@ pub enum KmerSet<'a> {
 }
 
 impl KmerSet<'_> {
-    fn k(&self) -> usize {
+    /// The k-mers' length.
+    pub fn k(&self) -> usize {
         match self {
             KmerSet::List(l) => l.k(),
             KmerSet::Table(t) => t.k(),
         }
     }
 
-    fn len(&self) -> usize {
+    /// The number of k-mers.
+    pub fn len(&self) -> usize {
         match self {
             KmerSet::List(l) => l.len(),
             KmerSet::Table(t) => t.len(),
         }
+    }
+
+    /// Whether it has no k-mers.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     /// The k-mers `from..to` of the set as `C` codes, into `xs`.
@@ -74,6 +89,33 @@ impl KmerSet<'_> {
                 cs.clear();
                 t.as_fastk().decode_into(from as u64, to as u64, xs, cs);
             }
+        }
+    }
+}
+
+/// A column of a count matrix.
+#[derive(Clone, Copy, Debug)]
+pub enum Column<'a> {
+    /// A table's counts of the set's k-mers (0 for those it lacks), headed
+    /// by its [`Table::name`].
+    Table(&'a Table),
+    /// Counts made already, one per k-mer of the set in its order (as
+    /// [`Counter::count_set`](crate::Counter::count_set) gives them),
+    /// headed by `name`.
+    Counts {
+        /// The column's heading.
+        name: &'a str,
+        /// The counts.
+        counts: &'a [u16],
+    },
+}
+
+impl Column<'_> {
+    /// The column's heading.
+    pub fn name(&self) -> &str {
+        match self {
+            Column::Table(t) => t.name(),
+            Column::Counts { name, .. } => name,
         }
     }
 }
@@ -102,17 +144,49 @@ const CHUNK: usize = 1 << 16;
 /// count in each table (0 if absent), tab-separated. See the [module
 /// docs](self) for an example.
 pub fn count_matrix(set: KmerSet, tables: &[Table], opts: &MatrixOptions, out: &mut impl Write) -> Result<MatrixStats> {
+    let cols: Vec<Column> = tables.iter().map(Column::Table).collect();
+    count_matrix_columns(set, &cols, opts, out)
+}
+
+/// Writes the count matrix of `columns` as text, as
+/// [`count_matrix`] does that of tables: a column can also be counts made
+/// already, such as a read set's from
+/// [`Counter::count_set`](crate::Counter::count_set).
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// # let dir = std::env::temp_dir().join(format!("mmkt-doc-{}-matrixcols", std::process::id()));
+/// # std::fs::create_dir_all(&dir)?;
+/// use mmkt::list::{KmerList, ListOptions};
+/// use mmkt::matrix::{count_matrix_columns, Column, KmerSet, MatrixOptions};
+/// use mmkt::{Counter, Table, TableOptions};
+///
+/// std::fs::write(dir.join("r.fa"), ">r1\nAAAAAAAAAA\n>r2\nACGTACGTAC\n")?;
+/// let counter = Counter::new(5)?.threads(2);
+/// counter.count_file(dir.join("r.fa"))?.write_table(dir.join("t"), &TableOptions::default())?;
+/// let table = Table::open(dir.join("t"))?;
+/// let set = KmerList::parse("AAAAA\nCCCCC\nACGTA\n".as_bytes(), "set", &ListOptions::default())?;
+/// // the same reads, counted without a table
+/// let reads = counter.count_set(KmerSet::List(&set), &[dir.join("r.fa")])?;
+/// let cols = [Column::Table(&table), Column::Counts { name: "reads", counts: &reads }];
+/// let mut out = Vec::new();
+/// count_matrix_columns(KmerSet::List(&set), &cols, &MatrixOptions::default(), &mut out)?;
+/// assert_eq!(String::from_utf8(out)?, "kmer\tt\treads\naaaaa\t6\t6\nacgta\t3\t3\nccccc\t0\t0\n");
+/// # std::fs::remove_dir_all(&dir)?;
+/// # Ok(()) }
+/// ```
+pub fn count_matrix_columns(set: KmerSet, columns: &[Column], opts: &MatrixOptions, out: &mut impl Write) -> Result<MatrixStats> {
     let k = set.k();
     let mut head = b"kmer".to_vec();
-    for t in tables {
+    for c in columns {
         head.push(b'\t');
-        head.extend_from_slice(t.name().as_bytes());
+        head.extend_from_slice(c.name().as_bytes());
     }
     head.push(b'\n');
     out.write_all(&head).map_err(|e| Error::io("output", e))?;
     let mut err = None;
-    let st = with_code!(k, C => scan::<C, _, _>(set, tables, opts, |xs: &[C], rows: &[u16]| {
-        let n = tables.len();
+    let st = with_code!(k, C => scan::<C, _, _>(set, columns, opts, |xs: &[C], rows: &[u16]| {
+        let n = columns.len();
         let mut buf = Vec::with_capacity(xs.len() * (k + 1 + 6 * n));
         for (i, &x) in xs.iter().enumerate() {
             push_bases(&mut buf, x, k);
@@ -174,7 +248,8 @@ fn push_count(buf: &mut Vec<u8>, c: u16) {
 pub fn count_matrix_each(set: KmerSet, tables: &[Table], opts: &MatrixOptions, mut f: impl FnMut(Kmer, &[u16])) -> Result<MatrixStats> {
     let k = set.k();
     let n = tables.len();
-    with_code!(k, C => scan::<C, _, _>(set, tables, opts, |xs: &[C], rows: &[u16]| (xs.to_vec(), rows.to_vec()), |(xs, rows): (Vec<C>, Vec<u16>)| {
+    let cols: Vec<Column> = tables.iter().map(Column::Table).collect();
+    with_code!(k, C => scan::<C, _, _>(set, &cols, opts, |xs: &[C], rows: &[u16]| (xs.to_vec(), rows.to_vec()), |(xs, rows): (Vec<C>, Vec<u16>)| {
         for (i, &x) in xs.iter().enumerate() {
             f(Kmer::of_code(x, k), &rows[i * n..(i + 1) * n]);
         }
@@ -182,21 +257,35 @@ pub fn count_matrix_each(set: KmerSet, tables: &[Table], opts: &MatrixOptions, m
 }
 
 /// Splits the set into chunks of [`CHUNK`] k-mers, looks them up in every
-/// table in parallel, `per(kmers, rows)` making something of each chunk
-/// (rows: the counts, row-major, one per table), then hands those to
+/// column in parallel, `per(kmers, rows)` making something of each chunk
+/// (rows: the counts, row-major, one per column), then hands those to
 /// `sink` in order.
-fn scan<C: Code, T: Send, P>(set: KmerSet, tables: &[Table], opts: &MatrixOptions, per: P, mut sink: impl FnMut(T)) -> Result<MatrixStats>
+fn scan<C: Code, T: Send, P>(set: KmerSet, cols: &[Column], opts: &MatrixOptions, per: P, mut sink: impl FnMut(T)) -> Result<MatrixStats>
 where
     P: Fn(&[C], &[u16]) -> T + Sync,
 {
     let k = set.k();
-    if let Some(t) = tables.iter().find(|t| t.k() != k) {
-        return Err(Error::Invalid(format!("The k-mers have k = {k}, but table {} has k = {}", t.name(), t.k())));
+    let total = set.len();
+    for c in cols {
+        match c {
+            Column::Table(t) if t.k() != k => {
+                return Err(Error::Invalid(format!("The k-mers have k = {k}, but table {} has k = {}", t.name(), t.k())));
+            }
+            Column::Counts { name, counts } if counts.len() != total => {
+                return Err(Error::Invalid(format!("Column {name} has {} counts for {total} k-mers", counts.len())));
+            }
+            _ => {}
+        }
     }
     let pool = crate::util::pool(opts.threads)?;
-    let fx: Vec<&FastkTable> = tables.iter().map(|t| t.as_fastk()).collect();
+    let fx: Vec<Option<&FastkTable>> = cols
+        .iter()
+        .map(|c| match c {
+            Column::Table(t) => Some(t.as_fastk()),
+            Column::Counts { .. } => None,
+        })
+        .collect();
     let n = fx.len();
-    let total = set.len();
     let chunks: Vec<(usize, usize)> = (0..total.div_ceil(CHUNK)).map(|i| (i * CHUNK, ((i + 1) * CHUNK).min(total))).collect();
     let mut st = MatrixStats { kmers: total as u64, found: vec![0; n] };
     // a few chunks per thread at a time, so the output keeps up
@@ -211,8 +300,17 @@ where
                     let mut rows = vec![0u16; xs.len() * n];
                     let mut found = vec![0u64; n];
                     let (mut ks, mut kc) = (Vec::new(), Vec::new());
-                    for (j, t) in fx.iter().enumerate() {
-                        found[j] = lookup(t, k, &xs, j, n, &mut rows, &mut ks, &mut kc);
+                    for (j, (t, c)) in fx.iter().zip(cols).enumerate() {
+                        found[j] = match (t, c) {
+                            (Some(t), _) => lookup(t, k, &xs, j, n, &mut rows, &mut ks, &mut kc),
+                            (None, Column::Counts { counts, .. }) => {
+                                for (i, &c) in counts[from..to].iter().enumerate() {
+                                    rows[i * n + j] = c;
+                                }
+                                counts[from..to].iter().filter(|&&c| c > 0).count() as u64
+                            }
+                            (None, Column::Table(_)) => unreachable!("tables have their FastK view"),
+                        };
                     }
                     (per(&xs, &rows), found)
                 })
@@ -260,4 +358,205 @@ fn lookup<C: Code>(t: &FastkTable, k: usize, xs: &[C], col: usize, n: usize, row
         }
     }
     found
+}
+
+/// Bases a batch of reads: the batch and the set are all the memory taken.
+const READ_BATCH: usize = 1 << 27;
+
+/// The counts of `set`'s k-mers in sequence files, in the set's order:
+/// [`Counter::count_set`](crate::Counter::count_set).
+pub(crate) fn count_in_files<P: AsRef<Path>>(set: KmerSet, paths: &[P], opts: &crate::ReadOptions, pool: &rayon::ThreadPool) -> Result<Vec<u16>> {
+    with_code!(set.k(), C => count_in::<C, P>(set, paths, opts, pool, READ_BATCH))
+}
+
+/// [`count_in_files`], `C` holding the set's k-mers, the files read in
+/// batches of about `batch` bases.
+fn count_in<C: Code, P: AsRef<Path>>(set: KmerSet, paths: &[P], opts: &crate::ReadOptions, pool: &rayon::ThreadPool, batch: usize) -> Result<Vec<u16>> {
+    let k = set.k();
+    let (mut codes, mut cs) = (Vec::new(), Vec::new());
+    set.codes::<C>(0, set.len(), &mut codes, &mut cs);
+    drop(cs);
+    let index = SetIndex::new(&codes)?;
+    let counts: Vec<AtomicU32> = (0..codes.len()).map(|_| AtomicU32::new(0)).collect();
+    let cap = MAX_COUNT as u32;
+    // every k-mer of the batch's sequences, as counting reads them, looked
+    // up in the set (a count stops a little past the cap: a few threads
+    // may pass the check at once)
+    let work = |s: &Sequences| {
+        (0..s.len()).into_par_iter().with_min_len(16).for_each(|i| {
+            for_each_canonical::<C>(s.get(i), k, |_, x| {
+                if let Some(j) = index.find(x) {
+                    let c = &counts[j];
+                    if c.load(Relaxed) < cap {
+                        c.fetch_add(1, Relaxed);
+                    }
+                }
+            });
+        });
+    };
+    // a record cut at a batch's end goes on in the next with its last k - 1
+    // bases again: every k-mer is in one batch
+    let mut sink = |s: Sequences, _cut: bool| -> anyhow::Result<Sequences> {
+        pool.install(|| work(&s));
+        Ok(s)
+    };
+    let mut b = Batcher { target: batch, then: batch, overlap: k - 1, sink: &mut sink, handed: 0 };
+    let last = Sequences::read_files_batched(paths, opts, &mut b)?;
+    pool.install(|| work(&last));
+    Ok(counts.into_iter().map(|c| c.into_inner().min(cap) as u16).collect())
+}
+
+/// murmur3's 64-bit finaliser.
+#[inline(always)]
+fn fmix64(mut x: u64) -> u64 {
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    x ^ (x >> 33)
+}
+
+/// A code's hash (for a 64-bit code, its high half is 0, and so is its
+/// term).
+#[inline(always)]
+fn hash<C: Code>(x: C) -> u64 {
+    let v = x.to_u128();
+    fmix64(v as u64 ^ fmix64((v >> 64) as u64))
+}
+
+/// Where each k-mer of a set is, for looking up every k-mer of reads, most
+/// of which are not in it: a filter of 16 bits a k-mer (with one bit set
+/// per k-mer, it turns away about 94% of absent k-mers in one look), then
+/// a table at most half full, open addressing, each slot the top half of
+/// the hash and the k-mer's place + 1 (0: empty).
+struct SetIndex<'a, C> {
+    codes: &'a [C],
+    filter: Vec<u64>,
+    fmask: u64,
+    slots: Vec<u64>,
+    smask: u64,
+}
+
+impl<'a, C: Code> SetIndex<'a, C> {
+    fn new(codes: &'a [C]) -> Result<SetIndex<'a, C>> {
+        let n = codes.len();
+        if n >= u32::MAX as usize {
+            return Err(Error::Invalid(format!("{n} k-mers in the set: at most {} can be counted in reads", u32::MAX - 1)));
+        }
+        let nf = (16 * n).next_power_of_two().max(64);
+        let ns = (2 * n).next_power_of_two().max(16);
+        let mut ix = SetIndex { codes, filter: vec![0; nf / 64], fmask: nf as u64 - 1, slots: vec![0; ns], smask: ns as u64 - 1 };
+        for (j, &x) in codes.iter().enumerate() {
+            let h = hash(x);
+            let b = (h >> 16) & ix.fmask;
+            ix.filter[(b >> 6) as usize] |= 1 << (b & 63);
+            let mut i = h & ix.smask;
+            while ix.slots[i as usize] != 0 {
+                i = (i + 1) & ix.smask;
+            }
+            ix.slots[i as usize] = (h >> 32) << 32 | (j as u64 + 1);
+        }
+        Ok(ix)
+    }
+
+    /// The place of `x` in the set, if there.
+    #[inline(always)]
+    fn find(&self, x: C) -> Option<usize> {
+        let h = hash(x);
+        let b = (h >> 16) & self.fmask;
+        if self.filter[(b >> 6) as usize] >> (b & 63) & 1 == 0 {
+            return None;
+        }
+        let mut i = h & self.smask;
+        loop {
+            let s = self.slots[i as usize];
+            if s == 0 {
+                return None;
+            }
+            if s >> 32 == h >> 32 {
+                let j = (s as u32 - 1) as usize;
+                if self.codes[j] == x {
+                    return Some(j);
+                }
+            }
+            i = (i + 1) & self.smask;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Counter;
+
+    /// Counting the set from reads in batches small enough that records
+    /// are cut between them gives the counts of counting them whole.
+    #[test]
+    fn reads_in_small_batches() {
+        let d = std::env::temp_dir().join(format!("mmkt-matrix-batches-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let mut seed = 3u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed >> 33
+        };
+        let mut fa = String::new();
+        let mut set = Vec::new();
+        for i in 0..200 {
+            let n = 1 + next() as usize % 900;
+            // an N in 40
+            let s: String = (0..n).map(|_| b"NACGTACGTACGTACGTACGTACGTACGTACGTACGTACG"[next() as usize % 40] as char).collect();
+            // (a third of them twice, for counts above 1)
+            let s = if i % 3 == 0 { format!("{s}{s}") } else { s };
+            fa.push_str(&format!(">r{i}\n{s}\n"));
+            set.push(s);
+        }
+        let path = d.join("r.fa");
+        std::fs::write(&path, fa).unwrap();
+        let pool = crate::util::pool(3).unwrap();
+        for k in [21, 64] {
+            let mut xs = Vec::new();
+            for s in &set {
+                for w in s.as_bytes().windows(k).step_by(7) {
+                    if let Ok(x) = Kmer::from_bytes(w) {
+                        xs.push((x, 1));
+                    }
+                }
+            }
+            let list = KmerList::from_kmers(k, xs).unwrap();
+            let opts = crate::ReadOptions { threads: 3, ..Default::default() };
+            let counts = Counter::new(k).unwrap().threads(3).count_file(&path).unwrap();
+            let want: Vec<u16> = list.iter().map(|(x, _)| counts.get(x).unwrap_or(0)).collect();
+            assert!(want.iter().filter(|&&c| c > 1).count() > 10, "k {k}");
+            for batch in [READ_BATCH, 5000, 150] {
+                let got = with_code!(k, C => count_in::<C, _>(KmerSet::List(&list), &[&path], &opts, &pool, batch)).unwrap();
+                assert_eq!(got, want, "k {k}, batches of {batch}");
+            }
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// The index finds every k-mer of the set and nothing else.
+    #[test]
+    fn set_index_finds_its_own() {
+        let mut seed = 11u64;
+        for n in [0usize, 1, 2, 100, 5000] {
+            let mut codes: Vec<u128> = (0..2 * n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    (seed as u128) << 40 ^ seed as u128
+                })
+                .collect();
+            codes.sort_unstable();
+            codes.dedup();
+            let (inside, outside) = codes.split_at(codes.len() / 2);
+            let ix = SetIndex::new(inside).unwrap();
+            for (j, &x) in inside.iter().enumerate() {
+                assert_eq!(ix.find(x), Some(j));
+            }
+            for &x in outside {
+                assert_eq!(ix.find(x), None);
+            }
+        }
+    }
 }
