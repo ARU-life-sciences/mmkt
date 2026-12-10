@@ -398,31 +398,17 @@ impl Split {
         let (k, m) = (self.k, self.m);
         let len = pk.codes.len();
         let (w, nk, nm) = (k - m + 1, len - k + 1, len - m + 1);
-        let mmask = (1u64 << (2 * m)) - 1;
-        let rsh = 2 * (m as u32 - 1);
         let (keys, pre, suf) = (&mut pk.keys, &mut pk.pre, &mut pk.suf);
         keys.resize(nm, 0);
         pre.resize(nm, 0);
         suf.resize(nm, 0);
-        let codes = &pk.codes;
-        let (mut fwd, mut rev) = (0u64, 0u64);
-        for &c in &codes[..m - 1] {
-            let c = c as u64;
-            fwd = ((fwd << 2) | c) & mmask;
-            rev = (rev >> 2) | ((3 ^ c) << rsh);
-        }
-        // every m-mer's key, and the least from its block's start to it,
-        // a block of w at a time
-        for ((cb, kb), pb) in codes[m - 1..].chunks(w).zip(keys.chunks_mut(w)).zip(pre.chunks_mut(w)) {
+        // every m-mer's key, from the packed bases
+        mmer_keys(&pk.fwd, &pk.rc, len, m, keys);
+        // the least from each m-mer's block's start to it, a block of w at a time
+        for (kb, pb) in keys.chunks(w).zip(pre.chunks_mut(w)) {
             let mut least = u64::MAX;
-            for ((&c, kx), px) in cb.iter().zip(kb.iter_mut()).zip(pb.iter_mut()) {
-                let c = c as u64;
-                fwd = ((fwd << 2) | c) & mmask;
-                rev = (rev >> 2) | ((3 ^ c) << rsh);
-                let rc = rev < fwd;
-                let key = Split::key(if rc { rev } else { fwd }, rc);
+            for (&key, px) in kb.iter().zip(pb.iter_mut()) {
                 least = least.min(key);
-                *kx = key;
                 *px = least;
             }
         }
@@ -623,6 +609,116 @@ impl Split {
         };
         Ok(Chunk { sm_off, lens: sizes.iter().map(|&x| x as u32).collect(), route_off, route_len: route.len() as u64, kmers })
     }
+}
+
+/// The 8 bytes at `at`, big-endian: 32 bases packed four to a byte.
+#[inline(always)]
+fn be64(p: &[u8], at: usize) -> u64 {
+    u64::from_be_bytes(p[at..at + 8].try_into().unwrap())
+}
+
+/// Every m-mer's key ([`Split::key`]): `keys[t]` for the m-mer at `t` of a
+/// sequence of `n` bases, all a/c/g/t, read from its packed bases `fwd` and
+/// their reverse complement `rc` ([`Packed`]), 8 at a time with AVX2.
+fn mmer_keys(fwd: &[u8], rc: &[u8], n: usize, m: usize, keys: &mut [u64]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the CPU has AVX2
+        let done = unsafe { mmer_keys_avx2(fwd, rc, n, m, keys) };
+        return mmer_keys_from(fwd, rc, n, m, keys, done);
+    }
+    mmer_keys_from(fwd, rc, n, m, keys, 0)
+}
+
+/// [`mmer_keys`] from m-mer `from` on, one at a time.
+fn mmer_keys_from(fwd: &[u8], rc: &[u8], n: usize, m: usize, keys: &mut [u64], from: usize) {
+    let sh = 64 - 2 * m as u32;
+    for (t, key) in keys.iter_mut().enumerate().skip(from) {
+        let f = (be64(fwd, t >> 2) << (2 * (t & 3))) >> sh;
+        // its reverse complement starts n - m - t bases into rc
+        let a = n - m - t;
+        let r = (be64(rc, a >> 2) << (2 * (a & 3))) >> sh;
+        let rcf = r < f;
+        *key = Split::key(if rcf { r } else { f }, rcf);
+    }
+}
+
+/// [`mmer_keys`] 8 m-mers at a time, while 8 are left; returns how many
+/// it did (a multiple of 8). Each lane holds an m-mer in 64 bits, where
+/// AVX2's 32x32-bit multiply is cheap.
+///
+/// # Safety
+/// The CPU has AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn mmer_keys_avx2(fwd: &[u8], rc: &[u8], n: usize, m: usize, keys: &mut [u64]) -> usize {
+    use std::arch::x86_64::*;
+    let groups = keys.len() / 8;
+    // SAFETY: AVX2 is there; the stores are to keys[8g..8g + 8], g < groups
+    unsafe {
+        let sh = _mm_cvtsi32_si128(64 - 2 * m as i32);
+        let (lo, hi) = (_mm256_setr_epi64x(0, 2, 4, 6), _mm256_setr_epi64x(8, 10, 12, 14));
+        let low32 = _mm256_set1_epi64x(0xffff_ffff);
+        let one = _mm256_set1_epi64x(1);
+        let seed = _mm256_set1_epi64x(0x9e37_79b9);
+        let (c1, c2) = (_mm256_set1_epi64x(0x85eb_ca6b), _mm256_set1_epi64x(0xc2b2_ae35));
+        // mmer_hash in each lane's low 32 bits, then the key
+        let key = |f: __m256i, r: __m256i| {
+            let rcf = _mm256_cmpgt_epi64(f, r);
+            let mut x = _mm256_xor_si256(_mm256_blendv_epi8(f, r, rcf), seed);
+            x = _mm256_xor_si256(x, _mm256_srli_epi64::<16>(x));
+            x = _mm256_and_si256(_mm256_mul_epu32(x, c1), low32);
+            x = _mm256_xor_si256(x, _mm256_srli_epi64::<13>(x));
+            x = _mm256_and_si256(_mm256_mul_epu32(x, c2), low32);
+            x = _mm256_xor_si256(x, _mm256_srli_epi64::<16>(x));
+            _mm256_or_si256(_mm256_slli_epi64::<1>(x), _mm256_and_si256(rcf, one))
+        };
+        let out = keys.as_mut_ptr() as *mut __m256i;
+        for g in 0..groups {
+            let t0 = 8 * g;
+            // m-mers t0..t0 + 8 start in the 8 bytes at t0 / 4
+            let x = _mm256_set1_epi64x(be64(fwd, t0 >> 2) as i64);
+            let fa = _mm256_srl_epi64(_mm256_sllv_epi64(x, lo), sh);
+            let fb = _mm256_srl_epi64(_mm256_sllv_epi64(x, hi), sh);
+            // their reverse complements start at a - j in rc (j = 0..8),
+            // all in the 8 bytes from (a - 7) / 4
+            let a = n - m - t0;
+            let at = (a - 7) >> 2;
+            let y = _mm256_set1_epi64x(be64(rc, at) as i64);
+            let d = _mm256_set1_epi64x(2 * (a - 4 * at) as i64);
+            let ra = _mm256_srl_epi64(_mm256_sllv_epi64(y, _mm256_sub_epi64(d, lo)), sh);
+            let rb = _mm256_srl_epi64(_mm256_sllv_epi64(y, _mm256_sub_epi64(d, hi)), sh);
+            _mm256_storeu_si256(out.add(2 * g), key(fa, ra));
+            _mm256_storeu_si256(out.add(2 * g + 1), key(fb, rb));
+        }
+    }
+    8 * groups
+}
+
+/// An empty buffer for `n` bytes of runs: of the spares with room, the
+/// one with least, unless it has twice as much; else a new one.
+fn spare_run(spare: &Mutex<Vec<Vec<u8>>>, n: usize) -> Vec<u8> {
+    let mut sp = spare.lock().unwrap();
+    let i = (0..sp.len()).filter(|&i| (n..=2 * n).contains(&sp[i].capacity())).min_by_key(|&i| sp[i].capacity());
+    match i {
+        Some(i) => {
+            let mut v = sp.swap_remove(i);
+            v.clear();
+            v
+        }
+        None => {
+            drop(sp);
+            Vec::with_capacity(n)
+        }
+    }
+}
+
+/// A spare bin's counts' vectors: the one with most room (a group's bins
+/// are counted biggest first), else new.
+fn spare_sorted<C: Code>(spare: &Mutex<Vec<Sorted<C>>>) -> Sorted<C> {
+    let mut pool = spare.lock().unwrap();
+    let i = (0..pool.len()).max_by_key(|&i| pool[i].keys.capacity());
+    i.map(|i| pool.swap_remove(i)).unwrap_or_else(Sorted::new)
 }
 
 /// A thread's buffers for [`Split::chunk`], kept from chunk to chunk.
@@ -1093,6 +1189,9 @@ impl<C: Code> Scratch<C> {
         }
         self.first.push(slots);
         let ns = slots as usize;
+        if let Some((s, _)) = &mut out {
+            s.reset();
+        }
         // every slot's k-mer
         self.xs.clear();
         self.xs.reserve(ns);
@@ -1330,6 +1429,18 @@ impl<C: Code> Sorted<C> {
         Sorted { keys: Vec::new(), counts: Vec::new(), bounds: Vec::new(), distinct: 0, dropped: vec![0; 256] }
     }
 
+    /// Emptied, keeping its memory for the next bin (every group's vectors
+    /// fresh and grown a step at a time were about a third of the bins'
+    /// page faults). Not sized for the bin's slots: those are k-mers with
+    /// their repeats, and the heap grew from the room left over.
+    fn reset(&mut self) {
+        self.keys.clear();
+        self.counts.clear();
+        self.bounds.clear();
+        self.distinct = 0;
+        self.dropped.iter_mut().for_each(|d| *d = 0);
+    }
+
     /// Notes where the windows of `tb` bits start, the counts all in.
     fn index(&mut self, k: usize, tb: u32) {
         let sh = 2 * k as u32 - tb;
@@ -1391,9 +1502,14 @@ impl<'a, C: Code> Bins<'a, C> {
         let reset = || {
             let _ = std::fs::write("/proc/self/clear_refs", "5");
         };
+        // bins' counts' vectors the table has written, for the next bins
+        let spare = table.as_ref().map(|t| t.spare_sorted.clone()).unwrap_or_default();
+        // the groups' super-mers, read into the same pages each time (the
+        // plan has a group's super-mers until its counts are in runs)
+        let mut gbuf = crate::util::Buf::<u8>::zeroed(0);
         while b0 < nb {
             groups += 1;
-            // (less the last group's runs, while they are written)
+            // (less the last group's runs' buffers)
             let budget = budget.saturating_sub(table.as_ref().map_or(0, |t| t.pending()));
             let mut b1 = b0 + 1;
             let (mut raw, mut kmers) = (self.bytes[b0], self.kmers[b0]);
@@ -1418,7 +1534,17 @@ impl<'a, C: Code> Bins<'a, C> {
             if rss {
                 reset();
             }
-            let sorted = self.group(b0..b1, big, sm, fr, &mut frags[b0..b1], table.as_ref().map(|t| t.min_count))?;
+            // (as many spares as bins, the biggest: each bin takes one)
+            {
+                let mut sp = spare.lock().unwrap();
+                if sp.len() > b1 - b0 {
+                    sp.sort_unstable_by_key(|s| std::cmp::Reverse(s.keys.capacity()));
+                    sp.truncate(b1 - b0);
+                }
+            }
+            let sorted = self.group(b0..b1, big, sm, fr, &mut frags[b0..b1], table.as_ref().map(|t| t.min_count), &spare, &mut gbuf)?;
+            // (those this group's bins did not take)
+            spare.lock().unwrap().clear();
             let g = |b: u64| b as f64 / (1u64 << 30) as f64;
             if rss {
                 let sc = self.scratch.get_mut().unwrap();
@@ -1492,7 +1618,8 @@ impl<'a, C: Code> Bins<'a, C> {
     /// Reads bins `bs`' super-mers and counts them, a bin a thread.
     /// With `sorted` (the table's least count), also returns the bins'
     /// counts in order.
-    fn group(&self, bs: Range<usize>, big: u64, sm: &Temp, fr: Option<&Temp>, frags: &mut [Frags], sorted: Option<u16>) -> Result<Vec<Sorted<C>>> {
+    #[allow(clippy::too_many_arguments)]
+    fn group(&self, bs: Range<usize>, big: u64, sm: &Temp, fr: Option<&Temp>, frags: &mut [Frags], sorted: Option<u16>, spare: &Mutex<Vec<Sorted<C>>>, gbuf: &mut crate::util::Buf<u8>) -> Result<Vec<Sorted<C>>> {
         let (b0, b1) = (bs.start, bs.end);
         let nb = b1 - b0;
         let nc = self.chunks.len();
@@ -1513,7 +1640,18 @@ impl<'a, C: Code> Bins<'a, C> {
             total += acc as usize;
         }
         let t0 = std::time::Instant::now();
-        let mut buf = vec![0u8; total];
+        // the last group's buffer if it is big enough, its pages past this
+        // group's given back (fresh pages for every group were a tenth of
+        // the bins' page faults)
+        if gbuf.len() < total {
+            // (the old one unmapped first)
+            *gbuf = crate::util::Buf::zeroed(0);
+            *gbuf = crate::util::Buf::zeroed(total);
+        } else {
+            let n = gbuf.len();
+            gbuf.release(std::slice::from_ref(&(total..n)));
+        }
+        let buf = &mut gbuf[..total];
         {
             let mut rest = &mut buf[..];
             let mut jobs = Vec::with_capacity(nc);
@@ -1529,7 +1667,7 @@ impl<'a, C: Code> Bins<'a, C> {
         let n = rayon::current_num_threads().min(nb);
         let mut gate = Gate { st: Mutex::new(GateState { used: 0, running: 0 }), cv: Condvar::new(), n, big };
         gate.st.get_mut().unwrap().used = self.scratch.lock().unwrap().iter().map(|sc| gate.shares(sc.bytes(true) as u64)).sum();
-        let buf = &buf;
+        let buf = &*buf;
         // the largest bins first, so that no thread is left with one at the end
         let mut order: Vec<usize> = (b0..b1).collect();
         order.sort_by_key(|&b| std::cmp::Reverse(self.bytes[b]));
@@ -1560,7 +1698,7 @@ impl<'a, C: Code> Bins<'a, C> {
                 let want = gate.shares(sc.projected(sc.slots())).max(1);
                 gate.take(&mut held, want, &self.scratch);
                 gated += tg.elapsed();
-                let mut s = sorted.map(|_| Sorted::new());
+                let mut s = sorted.map(|_| spare_sorted(spare));
                 let distinct = sc.count(self.sp, s.as_mut().map(|s| (s, sorted.unwrap_or(1).max(1))));
                 if let Some(s) = &mut s {
                     s.distinct = distinct;
@@ -1626,10 +1764,14 @@ struct TableOut<C> {
     dropped: [u64; 256],
     direct: bool,
     /// the thread writing the runs, which takes a group's while the next
-    /// is counted, and the bytes it has yet to write
+    /// is counted
     writer: Option<RunWriter>,
-    pending: std::sync::Arc<AtomicU64>,
-    _c: std::marker::PhantomData<C>,
+    /// bytes of runs' buffers held by the writer, or written and not yet
+    /// taken back
+    pending: u64,
+    /// the last group's bins' counts' vectors, once in runs, for the next
+    /// group's bins
+    spare_sorted: std::sync::Arc<Mutex<Vec<Sorted<C>>>>,
 }
 
 /// A group's runs, where they go and their pieces in order.
@@ -1647,6 +1789,28 @@ fn room<T>(v: &mut Vec<T>, n: usize) -> bool {
         v.reserve_exact(n);
     }
     less
+}
+
+/// Appends the run entries of k-mers `ks` with counts `cs`: the k-mer's
+/// low `kb` bytes, big-endian, then the count, little-endian.
+fn put_entries<C: Code>(ks: &[C], cs: &[u16], kb: usize, out: &mut Vec<u8>) {
+    let eb = kb + 2;
+    out.reserve(ks.len() * eb + C::BYTES);
+    // the k-mer's low kb bytes to the top of a code
+    let sh = 8 * (C::BYTES - kb) as u32;
+    // SAFETY: ks.len() entries of eb bytes are written after the length,
+    // each by a store of a whole code that may run up to C::BYTES bytes
+    // past it: within the reserved ks.len() * eb + C::BYTES.
+    unsafe {
+        let p0 = out.as_mut_ptr().add(out.len());
+        let mut p = p0;
+        for (&x, &c) in ks.iter().zip(cs) {
+            (x << sh).store_be(p);
+            (p.add(kb) as *mut [u8; 2]).write_unaligned(c.to_le_bytes());
+            p = p.add(eb);
+        }
+        out.set_len(out.len() + ks.len() * eb);
+    }
 }
 
 /// A thread's buffers for merging the runs of a range of windows, each
@@ -1671,28 +1835,34 @@ impl<C: Code> FinBufs<C> {
 
 struct RunWriter {
     tx: std::sync::mpsc::SyncSender<RunBatch>,
+    back: Mutex<std::sync::mpsc::Receiver<Vec<Vec<u8>>>>,
     thread: std::thread::JoinHandle<Result<()>>,
 }
 
 impl RunWriter {
     /// Starts a thread writing batches to `file` (a handle on `path`), one
-    /// at a time, freeing each piece (and taking it off `pending`) once
-    /// written.
-    fn start(file: File, path: PathBuf, pending: std::sync::Arc<AtomicU64>) -> RunWriter {
+    /// at a time, handing each batch's buffers back once written.
+    fn start(file: File, path: PathBuf) -> RunWriter {
         let (tx, rx) = std::sync::mpsc::sync_channel::<RunBatch>(0);
+        let (btx, back) = std::sync::mpsc::channel();
         let thread = std::thread::spawn(move || -> Result<()> {
             for (mut at, pieces) in rx {
                 let t0 = std::time::Instant::now();
-                for b in pieces {
-                    file.write_all_at(&b, at).at(&path)?;
+                for b in &pieces {
+                    file.write_all_at(b, at).at(&path)?;
                     at += b.len() as u64;
-                    pending.fetch_sub(b.len() as u64, Relaxed);
                 }
+                let _ = btx.send(pieces);
                 tick(Ck::AddWrite, t0);
             }
             Ok(())
         });
-        RunWriter { tx, thread }
+        RunWriter { tx, back: Mutex::new(back), thread }
+    }
+
+    /// The buffers of the batches written since last asked.
+    fn written(&self) -> Vec<Vec<u8>> {
+        self.back.lock().unwrap().try_iter().flatten().collect()
     }
 
     /// Hands a batch over once the one before is written; an error if the
@@ -1700,7 +1870,7 @@ impl RunWriter {
     fn send(&mut self, batch: RunBatch) -> Result<()> {
         if self.tx.send(batch).is_err() {
             // (the thread's error)
-            let RunWriter { tx, thread } = std::mem::replace(self, RunWriter::done());
+            let RunWriter { tx, thread, .. } = std::mem::replace(self, RunWriter::done());
             drop(tx);
             thread.join().unwrap_or_else(|e| std::panic::resume_unwind(e))?;
         }
@@ -1716,7 +1886,8 @@ impl RunWriter {
     /// A writer that has stopped.
     fn done() -> RunWriter {
         let (tx, _) = std::sync::mpsc::sync_channel(0);
-        RunWriter { tx, thread: std::thread::spawn(|| Ok(())) }
+        let (_, back) = std::sync::mpsc::channel();
+        RunWriter { tx, back: Mutex::new(back), thread: std::thread::spawn(|| Ok(())) }
     }
 }
 
@@ -1736,8 +1907,8 @@ impl<C: Code> TableOut<C> {
             dropped: [0; 256],
             direct: false,
             writer: None,
-            pending: Default::default(),
-            _c: Default::default(),
+            pending: 0,
+            spare_sorted: Default::default(),
         }
     }
 
@@ -1756,9 +1927,10 @@ impl<C: Code> TableOut<C> {
         Some(f)
     }
 
-    /// Bytes of runs handed to the writer and not yet written.
+    /// Bytes of runs' buffers with the writer, or written and not yet
+    /// taken back.
     fn pending(&self) -> u64 {
-        self.pending.load(Relaxed)
+        self.pending
     }
 
     /// Bytes of a k-mer in a run (its bits, big-endian).
@@ -1840,9 +2012,14 @@ impl<C: Code> TableOut<C> {
         if self.runs.is_none() {
             let runs = Temp::create(&self.temp, "runs")?;
             let (file, path) = runs.handle()?;
-            self.writer = Some(RunWriter::start(file, path, self.pending.clone()));
+            self.writer = Some(RunWriter::start(file, path));
             self.runs = Some(runs);
         }
+        // the last group's buffers if written (fresh pages for each group's
+        // runs were a fifth of the bins' page faults), else new ones
+        let spare = self.writer.as_ref().unwrap().written();
+        self.pending -= spare.iter().map(|b| b.capacity() as u64).sum::<u64>();
+        let spare = Mutex::new(spare);
         // each range of windows' run straight from the bins' counts: a
         // window's from each bin in turn (runs are sorted when merged)
         let kb = self.kb();
@@ -1850,31 +2027,32 @@ impl<C: Code> TableOut<C> {
             .par_iter()
             .map(|r| {
                 let (a, b) = (start[r.start], start[r.end]);
-                let mut v = Vec::with_capacity((b - a) * (kb + 2));
-                let mut t = [0u8; 16];
+                // (room for put_entries' last store)
+                let mut v = spare_run(&spare, (b - a) * (kb + 2) + C::BYTES);
                 for w in r.clone() {
                     for s in &sorted {
                         let (lo, hi) = (s.bounds[w] as usize, s.bounds[w + 1] as usize);
-                        for (&x, &c) in s.keys[lo..hi].iter().zip(&s.counts[lo..hi]) {
-                            // SAFETY: t holds 16 bytes, at least C::BYTES
-                            unsafe { x.store_be(t.as_mut_ptr()) };
-                            v.extend_from_slice(&t[C::BYTES - kb..C::BYTES]);
-                            v.extend_from_slice(&c.to_le_bytes());
-                        }
+                        put_entries(&s.keys[lo..hi], &s.counts[lo..hi], kb, &mut v);
                     }
                 }
                 v
             })
             .collect();
-        drop(sorted);
+        drop(spare);
+        // the bins' counts' vectors, for the next group's bins
+        self.spare_sorted.lock().unwrap().extend(sorted);
         let t0 = tick(Ck::AddEncode, t0);
         // the windows in order, one after another, written while the next
         // group is counted
         let len: u64 = bytes.iter().map(|b| b.len() as u64).sum();
         let off = self.runs.as_ref().unwrap().reserve(len);
         self.groups.push(start.iter().map(|&x| off + (x * (kb + 2)) as u64).collect());
-        self.pending.fetch_add(len, Relaxed);
-        self.writer.as_mut().unwrap().send((off, bytes))?;
+        self.pending += bytes.iter().map(|b| b.capacity() as u64).sum::<u64>();
+        let w = self.writer.as_mut().unwrap();
+        w.send((off, bytes))?;
+        // (the last group's buffers, if written only now)
+        let late = w.written();
+        self.pending -= late.iter().map(|b| b.capacity() as u64).sum::<u64>();
         tick(Ck::AddWait, t0);
         Ok(())
     }
@@ -1957,6 +2135,7 @@ impl<C: Code> TableOut<C> {
         if let Some(w) = self.writer.take() {
             w.finish()?;
         }
+        *self.spare_sorted.lock().unwrap() = Vec::new();
         let t0 = tick(Ck::AddWait, t0);
         // (the last runs, freed once written, go back: the merge's buffers
         // are mapped on their own and would not use their room)
@@ -2611,6 +2790,36 @@ mod tests {
                 route.len() / 2
             );
             drop(c);
+        }
+    }
+
+    /// The m-mer keys 8 at a time (AVX2) are those one at a time, and
+    /// those of rolling the m-mer along.
+    #[test]
+    fn mmer_keys_three_ways() {
+        let mut seed = 9u64;
+        for round in 0..3000 {
+            let m = 1 + round % 16;
+            let n = m + lcg(&mut seed) as usize % 200;
+            let s: Vec<u8> = (0..n).map(|_| b"ACGT"[lcg(&mut seed) as usize % 4]).collect();
+            let mut pk = Packed::default();
+            pk.load(&s);
+            let nm = n - m + 1;
+            let (mut a, mut b) = (vec![0u64; nm], vec![0u64; nm]);
+            mmer_keys(&pk.fwd, &pk.rc, n, m, &mut a);
+            mmer_keys_from(&pk.fwd, &pk.rc, n, m, &mut b, 0);
+            assert_eq!(a, b, "round {round}, m {m}, n {n}");
+            let mmask = (1u64 << (2 * m)) - 1;
+            let (mut fwd, mut rev) = (0u64, 0u64);
+            for (i, &c) in pk.codes.iter().enumerate() {
+                let c = c as u64;
+                fwd = ((fwd << 2) | c) & mmask;
+                rev = (rev >> 2) | ((3 ^ c) << (2 * (m as u32 - 1)));
+                if i + 1 >= m {
+                    let rc = rev < fwd;
+                    assert_eq!(a[i + 1 - m], Split::key(if rc { rev } else { fwd }, rc), "round {round}, m {m}, at {}", i + 1 - m);
+                }
+            }
         }
     }
 

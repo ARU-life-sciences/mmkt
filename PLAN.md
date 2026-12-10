@@ -799,6 +799,35 @@ See bottom of this file and `~/hub/projects/mmkt.md`.
     8.1-8.5 GiB against 9.0-9.6.
   - The same runs take longer on the EPYC nodes than on Xeons (k64 --mem
     4: 350 s against 307 on a 6226R; system time 400+ s against 250).
+- 2026-12-10: AVX2 split keys and the bins step's page faults.
+  - Faults by site (perf -e page-faults with frame pointers, k48 --mem 2,
+    3.1 Gb, 3 threads): 6.9M, 5.0M of them in the bins step. memmove 34%
+    (14% the runs' encoding, the rest bins' vectors regrowing), the bins'
+    pushes 24%, pread into the group's buffer 10%, add_group 6%: memory
+    freed every group (and trimmed back to the OS) faulted in again.
+  - AVX2: the m-mer keys of piece_acgt from the packed bases, 8 a loop
+    (sllv/srl to pick each m-mer, cmpgt + blendv for the canonical one,
+    mul_epu32 for the hash), behind is_x86_feature_detected; scalar
+    otherwise. One thread, k64, 3.1 Gb: split 8.4-9.2 ns a base against
+    10.0-10.4.
+  - Reuse, tried four ways (5 old/new runs on 3.1 Gb, k31/k21 --mem 12,
+    k48 --mem 2, k64 --mem 3; byte-identical each time). Spare run
+    buffers kept in a pool took the peak from 5.3 to 7.7 GB at --mem 12:
+    the writer's written buffers sat resident outside the gate's plan.
+    The writer encoding the runs itself (no run copies) was slowest with
+    few groups (k31 +14%): one thread. Kept: add_group encodes in parallel
+    into the last group's buffers if written (else fresh, never waiting),
+    and the gate counts the writer's buffers as pending until taken back;
+    the bins take the last group's sorted vectors (largest first; reserving
+    a bin's slots grew the heap, and the merge then peaked at 3.06 GiB at
+    --mem 3); the group's super-mers are read into the same mapping (the
+    plan has them until the runs are made). Bins faults on 3.1 Gb: -37%
+    at k48, -27% at k64, about the same at k31/k21 (3 groups of unequal
+    size reuse little); CPU time -4 to -15%.
+  - Full set, 7 threads, --mem 12, EPYC 7713, two runs each: k48 166/162
+    -> 150/148 s (sys 245/239 -> 204/201), k31 161/153 -> 155/150 s (sys
+    242/227 -> 220/205); peaks 6.5-6.7 -> 7.2-7.3 GB (k48), 6.4 -> 8.2 GB
+    (k31), the plan's raw + held + scratch now filled. Hist md5 equal.
 
 ## Deliberate differences from FastK
 
