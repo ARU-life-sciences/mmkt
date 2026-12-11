@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (Colletia)
 
 - `mmkt hist --peaks` (and `Histogram::peaks`, `Histogram::copy_depth`, module `mmkt::peaks`): a histogram's peaks past the error valley, and the depth of one copy of a k-mer: the peak that puts the others on its whole multiples (2x, 3x ... 8x), whatever the ploidy. In a heterozygous diploid it is the heterozygous peak, and the k-mers on both haplotypes are at twice it. `CopyDepth::highest_multiple` gives the multiple of the highest peak that is the genome's own rather than a duplication's. On 6,242 ToL HiFi read sets (k = 31) with a GenomeScope 2 fit of 90% or better, 95% had a peak, and the depth was within 10% of GenomeScope's k-mer coverage (or of the genome's copies, with one peak) for 92% of them; about 2% under it, a peak's top being a little under its mean.
 - `Counter::count_set_seqs`: the counts of a set of k-mers in sequences held in memory (an assembly's, say), as `count_set` gives for files. Long sequences, in memory or in files, are now looked up in pieces, so a few chromosomes keep every thread busy: `mmkt matrix --reads` on a 604 Mb assembly with 1.5M k-mers and 7 threads took 11.8 s at k31 (31.7 s before) and 9.5 s at k48 (39.8 s), with the same output.

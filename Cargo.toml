@@ -1,6 +1,6 @@
 [package]
 name = "mmkt"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 description = "My minimal k-mer toolkit: k-mer counting, tables, histograms and profiles. Based on FastK and compatible with it (same files, same results), faster."
