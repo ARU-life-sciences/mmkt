@@ -70,6 +70,17 @@ impl Table {
 /// by FastK itself. Memory-mapped, so opening is instant and only the pages
 /// used are read. Cloning is cheap: clones share the mapped file.
 ///
+/// The pages read stay mapped until the table is dropped (or the kernel
+/// wants the memory back), and reports of a process's resident memory
+/// (RSS: `ps`, `/usr/bin/time`'s maximum resident set size) count them. So
+/// k-mers looked up all over a big table with [`get`](Table::get) make the
+/// RSS grow towards the table's size, though the pages are the file's, in
+/// the kernel's page cache, not memory the process allocated; a scheduler
+/// may charge them otherwise (one job's lookups showed 6.3 GB in
+/// `/usr/bin/time` where LSF charged 0.5-2 GB). To look up many k-mers,
+/// [`count_matrix`](crate::matrix::count_matrix) reads the table once, in
+/// order, and gives each part's pages back as it goes.
+///
 /// Indices are `usize`, 0-based, in table order; counts are `u16`.
 ///
 /// ```
@@ -170,7 +181,9 @@ impl Table {
         self.inner.is_empty()
     }
 
-    /// Count of a k-mer (either orientation), if present.
+    /// Count of a k-mer (either orientation), if present. The pages read
+    /// count in the process's resident memory until the table is dropped:
+    /// see [`Table`] on lookups all over a big table.
     ///
     /// # Panics
     ///

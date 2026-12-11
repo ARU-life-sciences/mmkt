@@ -59,6 +59,9 @@
 //! | | `mmkt shared` | [`shared`](mod@shared) |
 //! | | `mmkt windows` | [`windows`] |
 //! | | `mmkt enrich pair`, `mmkt enrich matrix` | [`enrich`] |
+//! | | `mmkt matrix` | [`matrix`](mod@matrix), [`Counter::count_set`] |
+//! | | `mmkt build` | [`list`](mod@list) |
+//! | | `mmkt hist --peaks` | [`Histogram::peaks`], [`Histogram::copy_depth`] ([`peaks`](mod@peaks)) |
 //!
 //! `mmkt compat count|hist|table|prof|combine|merge ARGS` runs a FastK
 //! command line unchanged: it takes the FastK program's own arguments
@@ -261,6 +264,8 @@
 //! times, or (in instance mode) the number of their instances. The end
 //! entries are open: the lowest holds everything at or below it, the
 //! highest everything at or above it.
+//! [`Histogram::peaks`] finds its peaks, and [`Histogram::copy_depth`] the
+//! depth of one copy of a k-mer they point to, whatever the ploidy.
 //!
 //! ```
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -526,6 +531,7 @@ mod kmer;
 pub mod combine;
 pub mod list;
 pub mod matrix;
+pub mod peaks;
 pub mod merge;
 mod profile;
 // not part of the API: public for the benchmark in examples/sortbench.rs

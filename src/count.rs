@@ -322,6 +322,39 @@ impl Counter {
         crate::matrix::count_in_files(set, paths, &self.read_options(), &pool)
     }
 
+    /// The counts of the k-mers of `set` in sequences held in memory (an
+    /// assembly's, say), one per k-mer in the set's order, as
+    /// [`count_set`](Counter::count_set) gives for files. The sequences are
+    /// taken as they are, as [`count_seqs`](Counter::count_seqs) does:
+    /// [`hoco`](Counter::hoco) and [`skip`](Counter::skip) are for files.
+    /// Long sequences are looked up in pieces, so a few chromosomes keep
+    /// all the counter's threads busy. The set's k must be the counter's.
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use mmkt::list::{KmerList, ListOptions};
+    /// use mmkt::matrix::KmerSet;
+    /// let set = KmerList::parse("CGTAC\nGTACG\nAAAAA\n".as_bytes(), "set", &ListOptions::default())?;
+    /// let genome = ["ACGTACGTAC", "AAAAAAANAAAAA"];
+    /// // in the set's order: aaaaa (3 + 1 times: the N breaks the run), cgtac
+    /// // (= gtacg, listed twice)
+    /// let counts = mmkt::Counter::new(5)?.threads(2).count_set_seqs(KmerSet::List(&set), genome)?;
+    /// assert_eq!(counts, [4, 3]);
+    /// # Ok(()) }
+    /// ```
+    pub fn count_set_seqs<I, S>(&self, set: crate::matrix::KmerSet, seqs: I) -> Result<Vec<u16>>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<[u8]>,
+    {
+        if set.k() != self.k {
+            return Err(Error::Invalid(format!("The k-mers have k = {}, but the counter's k is {}", set.k(), self.k)));
+        }
+        let seqs: Vec<S> = seqs.into_iter().collect();
+        let pool = self.pool()?;
+        crate::matrix::count_in_seqs(set, &seqs, &pool)
+    }
+
     /// Counts the k-mers of sequence files, as
     /// [`count_files`](Counter::count_files), and writes their histogram
     /// as `<prefix>.hist` and, given `table`, their table as

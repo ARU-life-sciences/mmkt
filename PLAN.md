@@ -833,6 +833,33 @@ See bottom of this file and `~/hub/projects/mmkt.md`.
     -> 150/148 s (sys 245/239 -> 204/201), k31 161/153 -> 155/150 s (sys
     242/227 -> 220/205); peaks 6.5-6.7 -> 7.2-7.3 GB (k48), 6.4 -> 8.2 GB
     (k31), the plan's raw + held + scratch now filled. Hist md5 equal.
+- 2026-12-11: for mmom (hub note): peaks and depth, count_set over
+  sequences in memory, table memory docs.
+  - `Histogram::peaks`/`copy_depth`, `mmkt hist --peaks` (src/peaks.rs).
+    The user chose a spacing fit over mmom's rule as it was, a GenomeScope-
+    like model fit, or peaks only. Peaks: mmom's (smoothed over 5, local
+    maxima over 9, >= 5% of the highest point past the valley, merged
+    within 5) plus a 10% rise over the lowest point since the last peak.
+    Depth: each peak taken as one copy, the higher ones put on multiples
+    within d/5, d refitted; score = heights on multiples - heights on none
+    - 1/4 a missing multiple.
+  - Against GenomeScope 2 on 7,870 ToL k31 histograms (darwin, erga-bge,
+    asg; packed by a local script), 6,242 with a full-model fit >= 90%:
+    mmom's peaks gave a right depth (on one of GenomeScope's multiples of
+    kcov, within 10%) for 87.3%, wrong for 793, none for 6; the 10% rise
+    turns most wrong ones (a blip in the error tail, or a low-coverage
+    bump swamping the genome's peak) into none: right 91.9% of the 95% with
+    a peak, wrong 482, none 311 (a 5% rise 521/264, 20% 437/384, losing
+    right ones). Tolerance 0.15-0.25: the same. Median ratio 0.980 (mode
+    under GenomeScope's mean). Right by heterozygosity <=0.5/1/2/5/>5%:
+    96/95/94/82/70%; GenomeScope ploidy 3-6: 86%. All copies (depth x
+    highest multiple >= 1/4, mmom's rule) 73.6%, >= 1/10 75.5%: above ~2%
+    heterozygosity the hom peak is under 1/4 or not seen.
+  - count_set: sequences looked up in pieces of 64 kb + k - 1 (were whole
+    records, so an assembly ran a chromosome a thread); Counter::
+    count_set_seqs for sequences in memory. 604 Mb ddMalSylv1 assembly,
+    1.5M k-mers, 7 threads (EPYC): k31 31.7 -> 11.8 s, k48 39.8 -> 9.5 s,
+    0.38 GB; identical to count -t + matrix.
 
 ## Deliberate differences from FastK
 

@@ -40,7 +40,7 @@ Every command is a subcommand of `mmkt`. There are no FastK program names. This 
 |---|---|---|
 | `FastK` | `mmkt count` | count k-mers: `PREFIX.hist`, plus `PREFIX.ktab` (`-t`) and `PREFIX.prof` (`-p`) if asked |
 | `FastK -p:TABLE` | `mmkt profile` | profiles of sequences against a table |
-| `Histex` | `mmkt hist` | print a histogram |
+| `Histex` | `mmkt hist` | print a histogram; with `--peaks`, its peaks and the depth of one copy, whatever the ploidy |
 | `Tabex` | `mmkt table` | print a table |
 | `Profex` | `mmkt prof` | print profiles |
 | `Logex` | `mmkt combine` | set operations on tables: intersections, unions, differences, count and GC filters |
@@ -121,6 +121,7 @@ The inputs are a sample's sequencing reads, `reads.fq.gz` (gzipped FASTQ), and a
 mmkt count -k 21 -t -T 8 reads.fq.gz      # the reads' k-mers: reads.hist, reads.ktab
 mmkt hist reads                           # the histogram, as Histex prints it
 mmkt hist -G reads > reads.histo          # input for GeneScope.FK / GenomeScope
+mmkt hist --peaks reads                   # the peaks, and the depth of one copy
 mmkt count -k 21 -t -T 8 asm.fa           # the assembly's k-mers: asm.hist, asm.ktab
 mmkt combine 'missing=A[5-]-B' reads asm  # read k-mers seen 5+ times, not in the assembly
 mmkt table -A missing | head              # kmer<TAB>count

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `mmkt hist --peaks` (and `Histogram::peaks`, `Histogram::copy_depth`, module `mmkt::peaks`): a histogram's peaks past the error valley, and the depth of one copy of a k-mer: the peak that puts the others on its whole multiples (2x, 3x ... 8x), whatever the ploidy. In a heterozygous diploid it is the heterozygous peak, and the k-mers on both haplotypes are at twice it. `CopyDepth::highest_multiple` gives the multiple of the highest peak that is the genome's own rather than a duplication's. On 6,242 ToL HiFi read sets (k = 31) with a GenomeScope 2 fit of 90% or better, 95% had a peak, and the depth was within 10% of GenomeScope's k-mer coverage (or of the genome's copies, with one peak) for 92% of them; about 2% under it, a peak's top being a little under its mean.
+- `Counter::count_set_seqs`: the counts of a set of k-mers in sequences held in memory (an assembly's, say), as `count_set` gives for files. Long sequences, in memory or in files, are now looked up in pieces, so a few chromosomes keep every thread busy: `mmkt matrix --reads` on a 604 Mb assembly with 1.5M k-mers and 7 threads took 11.8 s at k31 (31.7 s before) and 9.5 s at k48 (39.8 s), with the same output.
+- The docs of `Table` say that the pages of a table read by lookups count in a process's resident memory (RSS) until the table is dropped, and that `count_matrix` reads a table in order and gives its pages back as it goes.
+
 ## 0.2.0 (Cleistesiopsis)
 
 - `mmkt matrix` (and `mmkt::matrix`): the counts of a set of k-mers in each of many tables, one row per k-mer and one column per table. The set is a list of k-mers (`--kmers`) or the k-mers of a table (`--kmer-table`).

@@ -277,6 +277,12 @@ struct HistArgs {
     /// Count k-mer instances (count x k-mers) rather than distinct k-mers (Histex -k)
     #[arg(short, long)]
     instances: bool,
+    /// Print the peaks and the depth of one copy instead of the histogram
+    ///
+    /// A 'depth D' line, then a 'peak AT HEIGHT MULTIPLE' line for each peak, lowest first:
+    /// its top, its height over the highest peak's, and the multiple of D it is on (- for none).
+    #[arg(long, conflicts_with_all = ["range", "ascii", "genescope", "instances"])]
+    peaks: bool,
     /// The histogram: PREFIX or PREFIX.hist
     #[arg(value_name = "HIST")]
     hist: PathBuf,
@@ -1054,7 +1060,11 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             };
             let opts = HistOptions { range: a.range.map(|(l, h)| l..=h), instances: a.instances, style };
             let h = Histogram::open(&a.hist)?;
-            mmkt::print_hist(&mut std::io::stdout().lock(), &h, &opts)?;
+            if a.peaks {
+                print_peaks(&mut std::io::stdout().lock(), &h)?;
+            } else {
+                mmkt::print_hist(&mut std::io::stdout().lock(), &h, &opts)?;
+            }
         }
         Cmd::Table(a) => {
             let style = if a.check {
@@ -1075,6 +1085,21 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// `mmkt hist --peaks`: the depth of one copy, then each peak with its
+/// multiple of it ('depth -' and no peaks when there are none).
+fn print_peaks(w: &mut impl Write, h: &Histogram) -> anyhow::Result<()> {
+    let Some(cd) = h.copy_depth() else {
+        writeln!(w, "depth\t-")?;
+        return Ok(());
+    };
+    writeln!(w, "depth\t{:.2}", cd.depth)?;
+    for (p, m) in &cd.peaks {
+        let m = m.map_or("-".to_string(), |m| m.to_string());
+        writeln!(w, "peak\t{:.2}\t{:.3}\t{m}", p.at, p.height)?;
+    }
+    Ok(())
 }
 
 /// This process's peak resident memory (VmHWM), e.g. "1.25 GB", for -v

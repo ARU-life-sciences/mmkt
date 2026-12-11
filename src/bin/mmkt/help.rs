@@ -149,6 +149,11 @@ FastK's Histex does.
   --ascii        'freq<TAB>count' lines, the end rows summed in the same way, zeros left out
   --genescope    the form GeneScope.FK reads; the range becomes [1, max(HIGH, 1000)]
   --instances    count k-mer instances (count x k-mers) instead of distinct k-mers
+  --peaks        the peaks, past the error valley, and the depth of one copy: the peak that
+                 puts the others on its whole multiples (2x, 3x ... 8x), whatever the ploidy.
+                 In a heterozygous diploid it is the heterozygous peak and the k-mers on both
+                 haplotypes are at 2x; with one peak it is that peak. 'depth -' when no peak
+                 stands out of the error tail. (Not a FastK option.)
 
 FastK command line: mmkt compat hist [-AGk] [-h[<int(1)>:]<int(100)>] <source>[.hist]";
 
@@ -162,12 +167,19 @@ Examples:
   mmkt hist -A -r 1:10000 reads        # freq<TAB>count for counts 1-10000
   mmkt hist -G reads > reads.histo     # for GeneScope.FK
   mmkt hist -i -r 5:50 reads           # k-mer instances, counts 5-50
+  mmkt hist --peaks reads              # the peaks and the depth of one copy
 
 Output of 'mmkt hist -A -r 2:4' on a histogram with 9 k-mers seen once, 2 seen twice, 2 seen
 3 times, 5 seen 4 times and 1 seen 8 times (counts below 2 are added to 2, above 4 to 4):
   2	11
   3	2
-  4	6";
+  4	6
+
+Output of 'mmkt hist --peaks' on the 31-mers of a diploid apple's HiFi reads, about 12 deep per
+haplotype (lines 'depth D', then 'peak AT HEIGHT MULTIPLE'; a peak on no multiple has '-'):
+  depth	12.29
+  peak	12.60	1.000	1
+  peak	24.38	0.766	2";
 
 pub const TABLE: &str = "\
 Prints a k-mer table (PREFIX.ktab, made by count --table, combine, merge or FastK) exactly as
