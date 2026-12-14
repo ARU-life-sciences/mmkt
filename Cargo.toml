@@ -4,7 +4,7 @@ version = "0.3.0"
 edition = "2024"
 license = "MIT"
 description = "My minimal k-mer toolkit: k-mer counting, tables, histograms and profiles. Based on FastK and compatible with it (same files, same results), faster."
-rust-version = "1.88"
+rust-version = "1.91"
 readme = "README.md"
 repository = "https://github.com/ARU-life-sciences/mmkt"
 keywords = ["kmer", "genomics", "bioinformatics", "fastk", "sequencing"]
@@ -18,18 +18,21 @@ rayon = "1.10"
 memmap2 = "0.9"
 # SAM, BAM and CRAM input. 0.2.2 reads BAM about twice as fast, and turns
 # on flate2's runtime_detection, which zlib-rs needs for AVX2 inflate (mmft
-# turns it on too since 0.7)
-mmst = "0.2.2"
+# turns it on too since 0.7); 0.2.4 inflates BAM faster still and reads SAM
+# as htslib does (it needs Rust 1.91)
+mmst = "0.2.4"
 thiserror = "2"
 anyhow = "1"
 libc = "0.2"
 clap = { version = "4.5", features = ["derive", "wrap_help"], optional = true }
-# the provenance line (#mm) in the CLI's text outputs; library users don't pull it in
-mm-io = { version = "0.1", optional = true }
+# the provenance line (#mm) in the CLI's text outputs, and the run log on
+# stderr (mmio::log; the library's progress lines go there too); library
+# users without the "cli" feature don't pull it in
+mm-io = { version = "0.2", optional = true, features = ["clap"] }
 
 [build-dependencies]
 # the git commit for the provenance line
-mm-io = { version = "0.1", optional = true }
+mm-io = { version = "0.2", optional = true }
 
 [features]
 default = ["cli"]

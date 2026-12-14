@@ -257,15 +257,28 @@ impl Sequences {
     /// (right for counting, not for profiles). The sequences are changed as
     /// `opts` says before they are cut, so each batch holds pieces of the
     /// changed sequences.
+    ///
+    /// The bases read show on a progress line, "reading", in the run log of
+    /// a program that has one ([`crate::runlog`]).
     pub(crate) fn read_files_batched<P: AsRef<Path>>(paths: &[P], opts: &ReadOptions, b: &mut Batcher) -> Result<Sequences> {
+        let progress = crate::runlog::Progress::new("reading", None, crate::runlog::Unit::Count("bases"));
+        let inner = &mut *b.sink;
+        let mut sink = |s: Sequences, cut: bool| {
+            progress.add(s.bases.len() as u64);
+            inner(s, cut)
+        };
+        let mut c = Batcher { target: b.target, then: b.then, overlap: b.overlap, sink: &mut sink, handed: b.handed };
         let mut s = Sequences::new();
         for p in paths {
-            s.read_file_with(p.as_ref(), opts, Some(b))?;
-            if s.bases.len() >= b.target {
+            s.read_file_with(p.as_ref(), opts, Some(&mut c))?;
+            if s.bases.len() >= c.target {
                 // between files: whole records only
-                s = b.hand_over(s, false).map_err(|e| Error::Input { path: p.as_ref().to_path_buf(), source: e })?;
+                s = c.hand_over(s, false).map_err(|e| Error::Input { path: p.as_ref().to_path_buf(), source: e })?;
             }
         }
+        (b.target, b.handed) = (c.target, c.handed);
+        progress.add(s.bases.len() as u64);
+        progress.finish();
         Ok(s)
     }
 

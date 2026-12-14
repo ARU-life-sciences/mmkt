@@ -29,7 +29,16 @@ lexicographically smaller (canonical) form; counts stop at 32767; k is 5 to 64.
 
 Files are named by a prefix: PREFIX.hist, PREFIX.ktab, PREFIX.prof, each with hidden part files
 (.PREFIX.ktab.1, ...) next to it. Commands that read them take PREFIX or the stub's name.
-Threads (-T): by default $LSB_DJOB_NUMPROC inside an LSF job, else all cores.";
+Threads (-T): by default $LSB_DJOB_NUMPROC inside an LSF job, else all cores.
+
+What mmkt is doing goes to stderr, as in the other mm* tools; stdout stays data. A run prints a
+start line (the command, threads and inputs), each step with the time since the start, progress
+lines for long steps (redrawn on a terminal, one every 30 s in a file such as an LSF log), and
+at the end the time, CPU and peak memory it took: the number to size a job's memory from. -q
+leaves only warnings and errors (and the end line of a run that fails), -v adds details such as
+settings and the provenance line, and -vv debug lines; MM_LOG=quiet, verbose or debug sets the
+level for a pipeline or a job, a flag winning over it. --log FILE also writes everything to FILE,
+with clock times, after the provenance line. 'mmkt compat' keeps FastK's quiet stderr.";
 
 pub const AFTER_LONG: &str = "\
 FastK programs and the mmkt commands that do their work:

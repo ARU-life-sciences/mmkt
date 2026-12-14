@@ -860,6 +860,22 @@ See bottom of this file and `~/hub/projects/mmkt.md`.
     count_set_seqs for sequences in memory. 604 Mb ddMalSylv1 assembly,
     1.5M k-mers, 7 threads (EPYC): k31 31.7 -> 11.8 s, k48 39.8 -> 9.5 s,
     0.38 GB; identical to count -t + matrix.
+- 2026-12-14: the run log of mm-io 0.2 (`mmio::log`, mmkt the first mm*
+  tool to take it), MSRV 1.91 for mmst 0.2.4, and two asks from mmom.
+  The CLI flattens mmio's global `LogArgs` (-v/-vv, -q, --log FILE; the
+  old per-command -v of count/profile/build/enrich now is this one) and
+  calls `init` in main with each command's name, threads and main inputs
+  (`log_info`); errors after it go to `run.fail` with the message alone
+  (`e.to_string()`, as before: anyhow's `{:#}` would repeat `Error::Io`'s
+  cause). `compat` runs without a run log: FastK's quiet stderr, and its
+  -v still prints the old report. The library reports only progress and
+  details, through `src/runlog.rs` (mmio behind the "cli" feature, nothing
+  without it): "reading" (bases, in `read_files_batched`, no total because
+  mmft opens the files itself, so compressed bytes can't be counted) and
+  "counting super-mers" (bytes, added per bin as it finishes, so a run of
+  few groups still moves). `Histogram::from_counts`; `count_set_seqs`
+  takes its iterator in batches of `READ_BATCH` bases (the counts were
+  already shared atomics, so nothing is summed). tests/runlog.rs.
 
 ## Deliberate differences from FastK
 

@@ -93,10 +93,11 @@ fn record_with_output_option() {
     assert!(json.contains(r#""inputs":[{"path":"x.fa","#) && json.contains(r#"{"path":"x.ktab","#), "{json}");
     let piped = cmd(&d, &["windows", "x.fa", "x", "-w", "10"]).output().unwrap();
     assert_eq!(&w[w.find('\n').unwrap() + 1..], String::from_utf8(piped.stdout).unwrap());
-    // count -v prints it on stderr; nothing goes into FastK's files
-    let o = cmd(&d, &["count", "-k", "11", "-v", "-o", "y", "x.fa"]).stdout(Stdio::null()).output().unwrap();
+    // count -v puts it in the run log on stderr; nothing goes into FastK's files
+    let o = cmd(&d, &["count", "-k", "11", "-v", "-o", "y", "x.fa"]).env_remove("MM_LOG").stdout(Stdio::null()).output().unwrap();
     assert!(o.status.success());
-    assert!(String::from_utf8(o.stderr).unwrap().starts_with("#mm {\"tool\":\"mmkt\""));
+    let e = String::from_utf8(o.stderr).unwrap();
+    assert!(e.lines().any(|l| l.starts_with("mmkt [0:00:00] #mm {\"tool\":\"mmkt\"")), "{e}");
 }
 
 #[test]

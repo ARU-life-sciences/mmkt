@@ -328,7 +328,10 @@ impl Counter {
     /// taken as they are, as [`count_seqs`](Counter::count_seqs) does:
     /// [`hoco`](Counter::hoco) and [`skip`](Counter::skip) are for files.
     /// Long sequences are looked up in pieces, so a few chromosomes keep
-    /// all the counter's threads busy. The set's k must be the counter's.
+    /// all the counter's threads busy. `seqs` is taken a batch of about
+    /// 134 Mb at a time, each looked up before the next is taken, so
+    /// sequences made as they are taken (read from a file, say) are never
+    /// all held at once. The set's k must be the counter's.
     ///
     /// ```
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -350,9 +353,8 @@ impl Counter {
         if set.k() != self.k {
             return Err(Error::Invalid(format!("The k-mers have k = {}, but the counter's k is {}", set.k(), self.k)));
         }
-        let seqs: Vec<S> = seqs.into_iter().collect();
         let pool = self.pool()?;
-        crate::matrix::count_in_seqs(set, &seqs, &pool)
+        crate::matrix::count_in_seqs(set, seqs, &pool)
     }
 
     /// Counts the k-mers of sequence files, as

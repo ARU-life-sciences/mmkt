@@ -13,6 +13,7 @@ use std::time::Instant;
 
 use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
+use mmio::log::step;
 use mmkt::{Counter, HistOptions, HistStyle, Histogram, ProfStyle, ProfileOptions, Profiles, Table, TableOptions, TableStyle};
 
 #[derive(Parser)]
@@ -30,6 +31,8 @@ use mmkt::{Counter, HistOptions, HistStyle, Histogram, ProfStyle, ProfileOptions
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
+    #[command(flatten)]
+    log: mmio::log::LogArgs,
 }
 
 #[derive(Subcommand)]
@@ -83,10 +86,10 @@ struct ProvArgs {
     ///
     /// Text written to a file (-o FILE, or stdout redirected to an empty file) starts with one
     /// line, '#mm {json}': mmkt's version and git commit, the command line, and each input's size
-    /// and a fingerprint of its first and last MiB. Pipes and the terminal never get it. 'count'
-    /// and 'profile' write FastK's binary files, which have no room for it: they print it on
-    /// stderr with -v. 'hist' and 'compat' never write it (GenomeScope stops at a '#' line, and
-    /// compat's output is FastK's).
+    /// and a fingerprint of its first and last MiB. Pipes and the terminal never get it. 'count',
+    /// 'profile' and 'build' write FastK's binary files, which have no room for it: they print it
+    /// on stderr with -v. 'hist' and 'compat' never write it (GenomeScope stops at a '#' line, and
+    /// compat's output is FastK's). The run log (--log FILE) starts with it.
     #[arg(long)]
     no_provenance: bool,
     /// Fingerprint whole input files for the provenance line, not their first and last MiB
@@ -101,12 +104,15 @@ impl ProvArgs {
         mmio::provenance!().args(std::env::args_os().skip(1)).off(self.no_provenance).full(self.provenance_full).inputs(inputs)
     }
 
-    /// Prints the record on stderr (`-v` of the commands that write
-    /// binary files), unless it is turned off.
+    /// Puts the record in the run log as a detail (`-v`, and `--log`), for
+    /// the commands that write binary files, unless it is turned off.
     fn report<P: AsRef<Path>>(self, inputs: impl IntoIterator<Item = P>) {
+        if !mmio::log::enabled(mmio::log::Level::Verbose) {
+            return;
+        }
         let r = self.record(inputs);
         if r.is_on() {
-            eprint!("{}", r.table_line());
+            mmio::log::detail!("{}", r.table_line().trim_end());
         }
     }
 }
@@ -202,9 +208,6 @@ struct CountArgs {
     /// fewer has no k-mers (and an empty profile).
     #[arg(long, value_name = "N", default_value_t = 0, hide_default_value = true)]
     skip: usize,
-    /// Report counts, timings, peak memory and the provenance line on stderr
-    #[arg(short, long)]
-    verbose: bool,
     /// Sequence files: FASTA, FASTQ, GenBank/EMBL (plain, gzip, BGZF or zstd; '-' is stdin), SAM,
     /// BAM or CRAM
     #[arg(required = true, value_name = "SEQS")]
@@ -250,9 +253,6 @@ struct ProfileArgs {
     /// sequence of N bases or fewer has an empty profile.
     #[arg(long, value_name = "N", default_value_t = 0, hide_default_value = true)]
     skip: usize,
-    /// Report timings, peak memory and the provenance line on stderr
-    #[arg(short, long)]
-    verbose: bool,
     /// Sequence files: FASTA, FASTQ, GenBank/EMBL (plain, gzip, BGZF or zstd; '-' is stdin), SAM,
     /// BAM or CRAM
     #[arg(required = true, value_name = "SEQS")]
@@ -527,9 +527,6 @@ struct BuildArgs {
     /// Threads [default: $LSB_DJOB_NUMPROC, else all cores]
     #[arg(short = 'T', long, default_value_t = 0, hide_default_value = true, value_parser = parse_threads)]
     threads: usize,
-    /// Report the provenance line on stderr
-    #[arg(short, long)]
-    verbose: bool,
     #[command(flatten)]
     prov: ProvArgs,
 }
@@ -588,9 +585,6 @@ struct EnrichOpts {
     /// Threads [default: $LSB_DJOB_NUMPROC, else all cores]
     #[arg(short = 'T', long, default_value_t = 0, hide_default_value = true, value_parser = parse_threads)]
     threads: usize,
-    /// Report each table's normaliser on stderr
-    #[arg(short, long)]
-    verbose: bool,
     #[command(flatten)]
     prov: ProvArgs,
 }
@@ -745,8 +739,8 @@ fn open_named(l: &lists::Listed) -> anyhow::Result<Table> {
 /// Warns that a table made with a count cutoff lacks the k-mers below it.
 fn warn_min_count(t: &Table, absent: &str) {
     if t.min_count() > 1 {
-        eprintln!(
-            "mmkt: warning: table {} leaves out k-mers with counts below {} (made with --table={}); they count as {absent}",
+        mmio::log::warn!(
+            "table {} leaves out k-mers with counts below {} (made with --table={}); they count as {absent}",
             t.name(),
             t.min_count(),
             t.min_count()
@@ -795,7 +789,7 @@ fn windows(a: WindowsArgs) -> anyhow::Result<()> {
     let mut out = output(&a.out, &prov)?;
     let st = windows_files(&[&a.seqs], &tables, &opts, &mut out)?;
     out.flush()?;
-    eprintln!("mmkt: {} sequences, {} k-mer positions, {} windows", st.sequences, st.positions, st.windows);
+    step!("{} sequences, {} k-mer positions, {} windows", st.sequences, st.positions, st.windows);
     Ok(())
 }
 
@@ -842,7 +836,8 @@ fn matrix(a: MatrixArgs) -> anyhow::Result<()> {
         if let Some(r) = &a.reference {
             counter = counter.reference(r);
         }
-        for (_, f) in &reads {
+        for (name, f) in &reads {
+            step!("counting {} k-mers in {name}", set.len());
             counted.push(counter.count_set(set, f)?);
         }
     }
@@ -852,7 +847,7 @@ fn matrix(a: MatrixArgs) -> anyhow::Result<()> {
     let st = count_matrix_columns(set, &cols, &MatrixOptions { threads: a.threads }, &mut out)?;
     out.flush()?;
     let found: Vec<String> = cols.iter().zip(&st.found).map(|(c, f)| format!("{} {f}", c.name())).collect();
-    eprintln!("mmkt: {} k-mers, {} tables, {} read sets; found in each: {}", st.kmers, tables.len(), reads.len(), found.join(", "));
+    step!("{} k-mers, {} tables, {} read sets; found in each: {}", st.kmers, tables.len(), reads.len(), found.join(", "));
     Ok(())
 }
 
@@ -879,15 +874,13 @@ fn read_set(arg: &str) -> anyhow::Result<(String, Vec<PathBuf>)> {
 
 fn build(a: BuildArgs) -> anyhow::Result<()> {
     use mmkt::list::{KmerList, ListOptions};
-    if a.verbose {
-        a.prov.report([&a.list]);
-    }
+    a.prov.report([&a.list]);
     let pool = pool(threads_or_default(a.threads))?;
     let list = pool.install(|| KmerList::read(&a.list, &ListOptions { k: a.k, counts: a.counts }))?;
     let opts = TableOptions { min_count: a.min_count, parts: a.parts, threads: a.threads };
     let stub = list.write_table(&a.out, &opts)?;
     let kept = if a.min_count > 1 { list.iter().filter(|&(_, c)| c >= a.min_count).count() } else { list.len() };
-    eprintln!("mmkt: {} k-mers listed, {} distinct (k = {}), {kept} in {}", list.lines(), list.len(), list.k(), stub.display());
+    step!("{} k-mers listed, {} distinct (k = {}), {kept} in {}", list.lines(), list.len(), list.k(), stub.display());
     Ok(())
 }
 
@@ -915,7 +908,7 @@ fn shared(a: SharedArgs) -> anyhow::Result<()> {
             )?,
         }
         out.flush()?;
-        eprintln!("mmkt: {} tables, {} distinct k-mers in all", s.len(), s.union());
+        step!("{} tables, {} distinct k-mers in all", s.len(), s.union());
         Ok(())
     }
 }
@@ -965,10 +958,50 @@ fn main() -> ExitCode {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
     let argv: Vec<String> = std::env::args().collect();
-    let res = match compat_call(&argv) {
-        Some((cmd, args)) => compat::run(cmd, args),
-        None => run(Cli::parse_from(fastk_style_table(argv))),
+    // FastK's command lines keep FastK's arguments and its quiet stderr: no
+    // run log
+    if let Some((cmd, args)) = compat_call(&argv) {
+        return plain_exit(compat::run(cmd, args));
+    }
+    let cli = Cli::parse_from(fastk_style_table(argv));
+    let Cli { cmd, log } = cli;
+    if let Cmd::Compat(c) = cmd {
+        return plain_exit(compat_cmd(c));
+    }
+    // the run log on stderr (mm-io's convention): a start line, steps,
+    // progress and a summary with the time and memory taken
+    let info = log_info(&cmd);
+    let config = mmio::log::config!()
+        .command(info.command)
+        .level(log.level())
+        .log_file(log.file())
+        .inputs(&info.inputs)
+        .data_to_stdout(info.stdout)
+        .no_provenance(info.no_provenance);
+    let config = match info.threads {
+        Some(t) => config.threads(t),
+        None => config,
     };
+    let run = match mmio::log::init(config) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("mmkt: error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(e) = run_cmd(cmd) {
+        // (the message alone, as before the run log; some of Logex's start
+        // with a blank line, which the run log's error line leaves out)
+        let msg = e.to_string();
+        run.fail(msg.trim_start_matches('\n'));
+    }
+    drop(run);
+    ExitCode::SUCCESS
+}
+
+/// The exit of a command run without the run log (`mmkt compat`): its
+/// error on stderr as FastK words it, after "mmkt: ".
+fn plain_exit(res: anyhow::Result<ExitCode>) -> ExitCode {
     match res {
         Ok(code) => code,
         Err(e) => {
@@ -983,24 +1016,87 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cli: Cli) -> anyhow::Result<ExitCode> {
-    match cli.cmd {
+/// `mmkt compat CMD` as clap parsed it (main() hands valid calls to
+/// compat.rs before clap sees them).
+fn compat_cmd(c: CompatCmd) -> anyhow::Result<ExitCode> {
+    let (cmd, a) = match c {
+        CompatCmd::Count(a) => ("count", a),
+        CompatCmd::Hist(a) => ("hist", a),
+        CompatCmd::Table(a) => ("table", a),
+        CompatCmd::Prof(a) => ("prof", a),
+        CompatCmd::Combine(a) => ("combine", a),
+        CompatCmd::Merge(a) => ("merge", a),
+    };
+    compat::run(cmd, &a.args)
+}
+
+/// What the run log's start line says of a command.
+struct LogInfo {
+    command: &'static str,
+    /// threads, for commands that take a number of them
+    threads: Option<usize>,
+    /// the main inputs (shown with their sizes; in the --log file's record)
+    inputs: Vec<PathBuf>,
+    /// its data goes to stdout (no progress on stderr when both are one terminal)
+    stdout: bool,
+    no_provenance: bool,
+}
+
+fn log_info(cmd: &Cmd) -> LogInfo {
+    let t = |n: usize| Some(threads_or_default(n));
+    let ktabs = |ps: &[PathBuf]| ps.iter().map(|p| fastk_file(p, "ktab")).collect::<Vec<_>>();
+    let tsv = |l: &TableList| l.tables.iter().cloned().collect::<Vec<_>>();
+    let info = |command, threads, inputs, stdout, no_provenance| LogInfo { command, threads, inputs, stdout, no_provenance };
+    match cmd {
+        Cmd::Count(a) => info("count", t(a.threads), a.inputs.clone(), false, a.prov.no_provenance),
+        Cmd::Profile(a) => {
+            let inputs = std::iter::once(fastk_file(&a.table, "ktab")).chain(a.inputs.iter().cloned()).collect();
+            info("profile", t(a.threads), inputs, false, a.prov.no_provenance)
+        }
+        Cmd::Hist(a) => info("hist", None, vec![fastk_file(&a.hist, "hist")], true, false),
+        Cmd::Table(a) => info("table", None, vec![fastk_file(&a.table, "ktab")], true, a.prov.no_provenance),
+        Cmd::Prof(a) => info("prof", None, vec![fastk_file(&a.profiles, "prof")], true, a.prov.no_provenance),
+        Cmd::Combine(a) => {
+            let tables = a.args.iter().filter(|x| !x.contains('=')).map(|x| fastk_file(Path::new(x), "ktab")).collect();
+            info("combine", Some(a.threads), tables, false, false)
+        }
+        Cmd::Merge(a) => info("merge", Some(a.threads), ktabs(&a.tables), false, false),
+        Cmd::Shared(a) => info("shared", t(a.threads), [ktabs(&a.table), tsv(&a.list)].concat(), a.out.is_none(), a.prov.no_provenance),
+        Cmd::Windows(a) => {
+            let inputs = [vec![a.seqs.clone()], ktabs(&a.table), tsv(&a.list)].concat();
+            info("windows", t(a.threads), inputs, a.out.is_none(), a.prov.no_provenance)
+        }
+        Cmd::Matrix(a) => {
+            let set = a.kmers.clone().or_else(|| a.kmer_table.as_ref().map(|p| fastk_file(p, "ktab")));
+            let reads = a.reads.iter().filter_map(|r| read_set(r).ok()).flat_map(|(_, f)| f);
+            let inputs = set.into_iter().chain(ktabs(&a.table)).chain(tsv(&a.list)).chain(reads).collect();
+            info("matrix", t(a.threads), inputs, a.out.is_none(), a.prov.no_provenance)
+        }
+        Cmd::Build(a) => info("build", t(a.threads), vec![a.list.clone()], false, a.prov.no_provenance),
+        Cmd::Enrich(EnrichCmd::Pair { a, b, o }) => info("enrich pair", t(o.threads), ktabs(&[a.clone(), b.clone()]), o.out.is_none(), o.prov.no_provenance),
+        Cmd::Enrich(EnrichCmd::Matrix { tables, pairs, o, .. }) => {
+            let inputs = [tables.clone(), pairs.clone()].into_iter().chain(o.norm.clone()).collect();
+            info("enrich matrix", t(o.threads), inputs, o.out.is_none(), o.prov.no_provenance)
+        }
+        Cmd::Compat(_) => info("compat", None, Vec::new(), true, true),
+    }
+}
+
+/// Runs a command (all but `compat`, which main() runs without the run log).
+fn run_cmd(cmd: Cmd) -> anyhow::Result<()> {
+    match cmd {
         Cmd::Count(a) => {
             let out = compat::out_prefix(a.out.as_deref(), &a.inputs)?;
-            if a.verbose {
-                a.prov.report(&a.inputs);
-            }
+            a.prov.report(&a.inputs);
             let mem = a.mem.map(|g| (g * (1u64 << 30) as f64) as usize);
             let io = Io { reference: a.reference.as_deref(), temp: a.tmp.as_deref(), hoco: a.hoco, skip: a.skip };
-            count(&a.inputs, a.k, a.table, a.profile, a.threads, Some(a.parts), mem, &out, a.verbose, io)?;
+            count(&a.inputs, a.k, a.table, a.profile, a.threads, Some(a.parts), mem, &out, false, io)?;
         }
         Cmd::Profile(a) => {
             let out = compat::out_prefix(a.out.as_deref(), &a.inputs)?;
-            if a.verbose {
-                a.prov.report(std::iter::once(fastk_file(&a.table, "ktab")).chain(a.inputs.iter().cloned()));
-            }
+            a.prov.report(std::iter::once(fastk_file(&a.table, "ktab")).chain(a.inputs.iter().cloned()));
             let io = Io { reference: a.reference.as_deref(), hoco: a.hoco, skip: a.skip, ..Default::default() };
-            profile_against(&a.inputs, &a.table, None, a.threads, Some(a.parts), &out, a.verbose, io)?;
+            profile_against(&a.inputs, &a.table, None, a.threads, Some(a.parts), &out, false, io)?;
         }
         Cmd::Combine(a) => {
             let range = match (a.hist, a.hist_only) {
@@ -1019,24 +1115,14 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 slice: a.slice.unwrap_or((1, 1)),
             };
             let m = compat::run_merge(&out, &a.tables, &opts)?;
-            eprintln!("mmkt: {} distinct {}-mers in {}", m.kmers, m.k, out.display());
+            step!("{} distinct {}-mers in {}", m.kmers, m.k, out.display());
         }
         Cmd::Enrich(e) => enrich(e)?,
         Cmd::Matrix(a) => matrix(a)?,
         Cmd::Build(a) => build(a)?,
         Cmd::Windows(a) => windows(a)?,
         Cmd::Shared(a) => shared(a)?,
-        Cmd::Compat(c) => {
-            let (cmd, a) = match c {
-                CompatCmd::Count(a) => ("count", a),
-                CompatCmd::Hist(a) => ("hist", a),
-                CompatCmd::Table(a) => ("table", a),
-                CompatCmd::Prof(a) => ("prof", a),
-                CompatCmd::Combine(a) => ("combine", a),
-                CompatCmd::Merge(a) => ("merge", a),
-            };
-            return compat::run(cmd, &a.args);
-        }
+        Cmd::Compat(_) => unreachable!("main() runs compat itself, without the run log"),
         Cmd::Prof(a) => {
             let prov = a.prov.record([fastk_file(&a.profiles, "prof")]);
             let p = Profiles::open(&a.profiles)?;
@@ -1084,7 +1170,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             compat::print_tabex(&t, a.address.as_deref(), a.min_count.min(u16::MAX as u32) as u16, style)?;
         }
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
 /// `mmkt hist --peaks`: the depth of one copy, then each peak with its
@@ -1154,9 +1240,7 @@ fn enrich(cmd: EnrichCmd) -> anyhow::Result<()> {
             (None, None) => pool.install(|| t.instances()) as f64,
         };
         warn_min_count(&t, "0");
-        if o.verbose {
-            eprintln!("mmkt: {}: N = {norm}", t.name());
-        }
+        mmio::log::detail!("{}: N = {norm}", t.name());
         tables.push(t);
         norms.push(norm);
     }
@@ -1182,10 +1266,10 @@ fn enrich(cmd: EnrichCmd) -> anyhow::Result<()> {
         }
     };
     out.flush()?;
-    eprintln!("mmkt: {} k-mers in the union, {} kept", st.union, st.kept);
+    step!("{} k-mers in the union, {} kept", st.union, st.kept);
     if st.saturated > 0 {
-        eprintln!(
-            "mmkt: warning: {} kept k-mers have a count at FastK's cap of {} in some table (flagged in the saturated column): their true counts may be higher, so their ratios are bounds",
+        mmio::log::warn!(
+            "{} kept k-mers have a count at FastK's cap of {} in some table (flagged in the saturated column): their true counts may be higher, so their ratios are bounds",
             st.saturated,
             mmkt::MAX_COUNT
         );
@@ -1217,7 +1301,8 @@ impl Io<'_> {
 }
 
 /// Profiles `inputs` against the table at `table` (FastK -p:TABLE): writes
-/// `<out>.prof`. `k`, if given, must be the table's.
+/// `<out>.prof`. `k`, if given, must be the table's. `fastk_v`: FastK's -v
+/// in `mmkt compat` (no run log), a report on stderr at the end.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn profile_against(
     inputs: &[PathBuf],
@@ -1226,7 +1311,7 @@ pub(crate) fn profile_against(
     threads: usize,
     parts: Option<usize>,
     out: &std::path::Path,
-    verbose: bool,
+    fastk_v: bool,
     io: Io,
 ) -> anyhow::Result<()> {
     let threads = threads_or_default(threads);
@@ -1237,9 +1322,14 @@ pub(crate) fn profile_against(
     {
         anyhow::bail!("-p table k-mer size ({}) != k-mer specified ({k})", t.k());
     }
+    step!("profiling against {} ({} {}-mers)", table.display(), t.len(), t.k());
     // read in batches, never held whole
     let stub = t.write_profiles_files(inputs, &io.options(threads), out, &ProfileOptions { parts: parts.unwrap_or(threads), threads })?;
-    if verbose {
+    if mmio::log::enabled(mmio::log::Level::Normal) {
+        let n = mmkt::Profiles::open(&stub)?.len();
+        step!("profiled {n} sequences: wrote {}", stub.display());
+    }
+    if fastk_v {
         let n = mmkt::Profiles::open(&stub)?.len();
         eprintln!(
             "mmkt: profiled {n} sequences against {} ({} {}-mers): read and profile {:.2}s, peak memory {}",
@@ -1254,7 +1344,8 @@ pub(crate) fn profile_against(
 }
 
 /// Counts `inputs` and writes `<out>.hist`, and the table if `table` is
-/// set and the profiles if `profile` is.
+/// set and the profiles if `profile` is. `fastk_v`: FastK's -v in `mmkt
+/// compat` (no run log), a report on stderr at the end.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn count(
     inputs: &[PathBuf],
@@ -1265,7 +1356,7 @@ pub(crate) fn count(
     parts: Option<usize>,
     memory: Option<usize>,
     out: &std::path::Path,
-    verbose: bool,
+    fastk_v: bool,
     io: Io,
 ) -> anyhow::Result<()> {
     let threads = threads_or_default(threads);
@@ -1281,14 +1372,17 @@ pub(crate) fn count(
     if let (Some(m), Some(room)) = (memory, mmkt::memory_available())
         && m > room
     {
-        eprintln!(
-            "mmkt: warning: --mem {:.1} GB is more than the {:.1} GB left (the free memory, or what the job may use)",
+        mmio::log::warn!(
+            "--mem {:.1} GB is more than the {:.1} GB left (the free memory, or what the job may use)",
             m as f64 / (1u64 << 30) as f64,
             room as f64 / (1u64 << 30) as f64
         );
     }
     let memory = memory.unwrap_or_else(mmkt::default_memory);
     counter = counter.memory(memory);
+    let hoco = if io.hoco { "hoco-" } else { "" };
+    step!("counting {k}-{hoco}mers{}", if profile { " and profiling the sequences" } else { "" });
+    mmio::log::detail!("--mem {:.2} GB, --parts {}", memory as f64 / (1u64 << 30) as f64, parts.unwrap_or(threads));
     // counted as it is read, never held whole; profiles read it again
     let parts = parts.unwrap_or(threads);
     let table = table.map(|min_count| TableOptions { min_count, parts, threads });
@@ -1301,9 +1395,15 @@ pub(crate) fn count(
         counter.count_files_to(inputs, out, table.as_ref())?
     };
     let t3 = Instant::now();
-    if verbose {
+    let mut wrote = vec![fastk_file(out, "hist")];
+    wrote.extend(table.is_some().then(|| fastk_file(out, "ktab")));
+    wrote.extend(profile.then(|| fastk_file(out, "prof")));
+    let wrote: Vec<String> = wrote.iter().map(|p| p.display().to_string()).collect();
+    use mmio::log::fmt;
+    step!("{} distinct {k}-{hoco}mers, {} instances: wrote {}", fmt::count(h.distinct() as u64), fmt::count(h.instances() as u64), wrote.join(", "));
+    mmio::log::detail!("{} distinct {k}-{hoco}mers, {} instances", h.distinct(), h.instances());
+    if fastk_v {
         let mut e = std::io::stderr().lock();
-        let hoco = if io.hoco { "hoco-" } else { "" };
         writeln!(e, "mmkt: {} distinct {k}-{hoco}mers, {} instances", h.distinct(), h.instances())?;
         let done = if profile { "read, count, profile and write" } else { "read, count and write" };
         writeln!(

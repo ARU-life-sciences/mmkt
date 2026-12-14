@@ -94,6 +94,47 @@ impl Histogram {
         Histogram { name: String::new(), k, low: 1, high, unique: true, h }
     }
 
+    /// A histogram of `k`-mers over `[1, 32767]`, as counting makes it,
+    /// from `(count, kmers)` pairs: `kmers` distinct k-mers seen `count`
+    /// times each. Pairs with the same count add up, pairs with a count or
+    /// a number of k-mers of 0 add nothing, and counts above 32767
+    /// ([`MAX_COUNT`]) go in its entry, which keeps their true number of
+    /// instances, as FastK's does. For counts made elsewhere, such as k-mers
+    /// counted in memory, without writing a `.hist` file to read back.
+    ///
+    /// ```
+    /// # fn main() -> mmkt::Result<()> {
+    /// use mmkt::{Histogram, MAX_COUNT};
+    /// let h = Histogram::from_counts(21, [(1, 500), (15, 40), (16, 60), (15, 2), (40_000, 1)])?;
+    /// assert_eq!((h.get(1), h.get(15), h.get(16)), (500, 42, 60));
+    /// assert_eq!(h.get(MAX_COUNT.into()), 1);
+    /// assert_eq!(h.distinct(), 603);
+    /// assert_eq!(h.instances(), 500 + 15 * 42 + 16 * 60 + 40_000);
+    /// // the same as counting gives
+    /// let c = mmkt::Counter::new(5)?.count_seqs(["ACGTACGTAC"])?;
+    /// assert_eq!(&Histogram::from_counts(5, [(3, 2)])?, c.histogram());
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// Errors: `k` outside 5..=64.
+    pub fn from_counts(k: usize, counts: impl IntoIterator<Item = (u64, u64)>) -> Result<Histogram> {
+        crate::kmer::check_k(k)?;
+        let top = MAX_COUNT as u64;
+        let mut unique = vec![0u64; top as usize + 1];
+        let mut clipped = 0u64;
+        for (count, kmers) in counts {
+            if count == 0 || kmers == 0 {
+                continue;
+            }
+            let f = count.min(top) as usize;
+            unique[f] = unique[f].saturating_add(kmers);
+            if count >= top {
+                clipped = clipped.saturating_add(count.saturating_mul(kmers));
+            }
+        }
+        Ok(Histogram::from_unique(k, &unique, clipped))
+    }
+
     /// A histogram over `low..=high` (`body`, unique k-mers per count) with
     /// the instance totals of the two end bins, as Logex makes them.
     pub(crate) fn from_parts(k: usize, low: u32, high: u32, mut body: Vec<i64>, ilow: i64, ihigh: i64) -> Histogram {

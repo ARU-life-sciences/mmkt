@@ -353,6 +353,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "mm-io"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f5548614b2567b826ea2dd3a22c27a34e0b1a98eecfa3520cfa361e9a77503e1"
+dependencies = [
+ "clap",
+ "libc",
+ "xxhash-rust",
+]
+
+[[package]]
 name = "mmft"
 version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -376,7 +387,7 @@ dependencies = [
  "libc",
  "md-5",
  "memmap2",
- "mm-io",
+ "mm-io 0.2.0",
  "mmft",
  "mmst",
  "rayon",
@@ -385,14 +396,16 @@ dependencies = [
 
 [[package]]
 name = "mmst"
-version = "0.2.2"
+version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "052a2b3cdd9ebe5cc7f18455930f2bd32234d1b75ddcde07c40ebb1647cf0c24"
+checksum = "22d39f0392ec4b3b6fabeb339dbc4f496ace5fce562bf8f5e95d127bef00f5d4"
 dependencies = [
  "bzip2",
  "flate2",
  "md-5",
+ "mm-io 0.1.0",
  "rayon",
+ "zflate",
 ]
 
 [[package]]
@@ -469,6 +482,12 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
+name = "simd-adler32"
+version = "0.3.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "strsim"
@@ -561,6 +580,15 @@ name = "xxhash-rust"
 version = "0.8.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
+
+[[package]]
+name = "zflate"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5547a0008b087ecbcac59efdd070cb278d72b4d9eb4bfd26b3a1057532d1896f"
+dependencies = [
+ "simd-adler32",
+]
 
 [[package]]
 name = "zlib-rs"

@@ -375,11 +375,44 @@ pub(crate) fn count_in_files<P: AsRef<Path>>(set: KmerSet, paths: &[P], opts: &c
 
 /// The counts of `set`'s k-mers in sequences held in memory, in the set's
 /// order: [`Counter::count_set_seqs`](crate::Counter::count_set_seqs).
-pub(crate) fn count_in_seqs<S: AsRef<[u8]>>(set: KmerSet, seqs: &[S], pool: &rayon::ThreadPool) -> Result<Vec<u16>> {
-    let seqs: Vec<&[u8]> = seqs.iter().map(|s| s.as_ref()).collect();
-    with_code!(set.k(), C => count_with::<C>(set, PIECE, |work| {
-        pool.install(|| work(&seqs));
-        Ok(())
+/// They are taken from `seqs` in batches of about [`READ_BATCH`] bases,
+/// each looked up before the next is taken, so sequences that `seqs` makes
+/// as it goes (read from a file, say) are held a batch at a time.
+pub(crate) fn count_in_seqs<I, S>(set: KmerSet, seqs: I, pool: &rayon::ThreadPool) -> Result<Vec<u16>>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<[u8]>,
+{
+    count_seqs_batched(set, seqs, pool, READ_BATCH, PIECE)
+}
+
+/// [`count_in_seqs`] in batches of `batch` bases (the last sequence taken
+/// may pass it) and pieces of `piece`.
+fn count_seqs_batched<I, S>(set: KmerSet, seqs: I, pool: &rayon::ThreadPool, batch: usize, piece: usize) -> Result<Vec<u16>>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<[u8]>,
+{
+    let mut seqs = seqs.into_iter();
+    with_code!(set.k(), C => count_with::<C>(set, piece, |work| {
+        let mut held: Vec<S> = Vec::new();
+        loop {
+            let mut bases = 0;
+            for s in seqs.by_ref() {
+                bases += s.as_ref().len();
+                held.push(s);
+                if bases >= batch {
+                    break;
+                }
+            }
+            if held.is_empty() {
+                return Ok(());
+            }
+            let refs: Vec<&[u8]> = held.iter().map(|s| s.as_ref()).collect();
+            pool.install(|| work(&refs));
+            drop(refs);
+            held.clear();
+        }
     }))
 }
 
@@ -579,6 +612,12 @@ mod tests {
             }
             // the same sequences held in memory, whole and in pieces
             assert_eq!(count_in_seqs(KmerSet::List(&list), &set, &pool).unwrap(), want, "k {k}, in memory");
+            // taken in batches from an iterator of owned sequences
+            for batch in [1, 150, 5000] {
+                let owned = set.iter().map(|s| s.as_bytes().to_vec());
+                let got = count_seqs_batched(KmerSet::List(&list), owned, &pool, batch, 100).unwrap();
+                assert_eq!(got, want, "k {k}, in memory, batches of {batch}");
+            }
             let seqs: Vec<&[u8]> = set.iter().map(|s| s.as_bytes()).collect();
             for piece in [1, 13, 500] {
                 let got = with_code!(k, C => count_with::<C>(KmerSet::List(&list), piece, |work| {

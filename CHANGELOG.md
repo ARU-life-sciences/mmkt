@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+- A run log on stderr, as in the other mm* tools (mm-io 0.2's `mmio::log`): a start line with
+  the command, threads and inputs; each step with the time since the start; progress lines for
+  reading the input (bases read) and for counting super-mers (bytes, with the time left); and a
+  last line with the time, CPU and peak memory taken. `-q`, `-v` and `-vv` (and `MM_LOG`) set
+  how much shows, and `--log FILE` writes everything, with clock times, after the provenance
+  line. The flags are global: `-v` works as before on `count`, `profile`, `build` and `enrich`,
+  and now on every command. Messages that `windows`, `matrix`, `build`, `shared`, `merge` and
+  `enrich` printed as `mmkt: …` are now steps (`mmkt [0:00:12] …`); warnings and errors keep
+  their words (an error now follows a `mmkt failed after …` line). `mmkt compat` keeps FastK's
+  quiet stderr and its `-v`.
+- `Histogram::from_counts(k, pairs)`: a histogram from `(count, kmers)` pairs, as counting makes
+  it, for counts made elsewhere (asked for by mmom, which wrote a `.hist` file to read back).
+- `Counter::count_set_seqs` takes its sequences in batches of about 134 Mb, each looked up
+  before the next is taken, so sequences made as they are taken are never all held at once
+  (mmom found a whole human assembly passed in one call peaked at 4.2 GB, against 1.5 GB fed in
+  batches).
+- Rust 1.91 or later (was 1.88), for mmst 0.2.4: BAM inflated faster, CRAM blocks of 0 bytes
+  read (htsjdk writes them), and SAM read as htslib reads it, so SAM that samtools rejects is
+  now an error.
+
 ## 0.3.0 (Colletia)
 
 - `mmkt hist --peaks` (and `Histogram::peaks`, `Histogram::copy_depth`, module `mmkt::peaks`): a histogram's peaks past the error valley, and the depth of one copy of a k-mer: the peak that puts the others on its whole multiples (2x, 3x ... 8x), whatever the ploidy. In a heterozygous diploid it is the heterozygous peak, and the k-mers on both haplotypes are at twice it. `CopyDepth::highest_multiple` gives the multiple of the highest peak that is the genome's own rather than a duplication's. On 6,242 ToL HiFi read sets (k = 31) with a GenomeScope 2 fit of 90% or better, 95% had a peak, and the depth was within 10% of GenomeScope's k-mer coverage (or of the genome's copies, with one peak) for 92% of them; about 2% under it, a peak's top being a little under its mean.

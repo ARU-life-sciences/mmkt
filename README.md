@@ -73,7 +73,22 @@ Text that `mmkt table`, `prof`, `shared`, `windows`, `enrich` and `matrix` write
 
 It holds mmkt's version and git commit, the command line, and each input's size and a fingerprint of its first and last MiB (`--provenance-full`: of the whole file). Pipes and the terminal never get it, so `mmkt table -A x | sort` is unchanged. `--no-provenance` or `MM_NO_PROVENANCE=1` leaves it out. To read such a file in pandas, give `comment="#"` or `skiprows=1`.
 
-`mmkt hist` never writes it, because GenomeScope stops at a `#` line. `mmkt compat` doesn't write it either: its output is FastK's. `count` and `profile` write FastK's binary files, which have no room for it; with `-v` they print it on stderr.
+`mmkt hist` never writes it, because GenomeScope stops at a `#` line. `mmkt compat` doesn't write it either: its output is FastK's. `count`, `profile` and `build` write FastK's binary files, which have no room for it; with `-v` they print it on stderr.
+
+### The run log
+
+What mmkt is doing goes to stderr, in the form all the mm* tools share (mm-io's `mmio::log`); stdout stays data:
+
+```
+mmkt 0.3.1 count · started 2026-12-14 09:12:40 UTC · 8 threads · reads.fq.gz (12.4 GB)
+mmkt [0:00:00] counting 31-mers
+mmkt [0:01:30] reading 4.70 G bases · 52.1 M bases/s
+mmkt [0:04:02] counting super-mers  61% · 9.1 of 15.0 GB · 120 MB/s · about 50s left
+mmkt [0:05:10] 1.21 G distinct 31-mers, 26.8 G instances: wrote reads.hist, reads.ktab
+mmkt done in 5m10s · CPU 38m14s (7.4 cores) · peak memory 11.8 GB
+```
+
+Progress lines are redrawn in place on a terminal and come every 30 seconds in a file or pipe, such as an LSF log. The last line gives the time, CPU and peak memory the run took, which is the number to size a job's memory from. `-q` leaves only warnings and errors (and the last line of a run that fails), `-v` adds details such as the settings and the provenance line, and `-vv` adds debug lines. `MM_LOG=quiet`, `verbose` or `debug` sets the level for a whole pipeline or job; a flag on the command line wins. `--log FILE` also writes everything to FILE at the debug level, with clock times, starting with the provenance line. `mmkt compat` keeps FastK's quiet stderr.
 
 ## K-mers
 

@@ -1410,6 +1410,8 @@ struct Bins<'a, C> {
     sigma: AtomicU64,
     mean: u64,
     scratch: Mutex<Vec<Scratch<C>>>,
+    /// the super-mers' bytes counted, for the run log's progress line
+    progress: Option<crate::runlog::Progress>,
 }
 
 /// A bin's counts, in order, for the table, and where each window of
@@ -1466,7 +1468,7 @@ impl<'a, C: Code> Bins<'a, C> {
             }
         }
         let mean = bytes.iter().sum::<u64>() / bytes.len() as u64;
-        Bins { sp, chunks, bytes, kmers, mean, scratch: Mutex::new(Vec::new()), read_ns: AtomicU64::new(0), sigma: AtomicU64::new(0) }
+        Bins { sp, chunks, bytes, kmers, mean, scratch: Mutex::new(Vec::new()), read_ns: AtomicU64::new(0), sigma: AtomicU64::new(0), progress: None }
     }
 
     /// Counts every bin, writing the fragments to `fr` and the counts to
@@ -1507,6 +1509,7 @@ impl<'a, C: Code> Bins<'a, C> {
         // the groups' super-mers, read into the same pages each time (the
         // plan has a group's super-mers until its counts are in runs)
         let mut gbuf = crate::util::Buf::<u8>::zeroed(0);
+        self.progress = Some(crate::runlog::Progress::new("counting super-mers", Some(self.bytes.iter().sum()), crate::runlog::Unit::Bytes));
         while b0 < nb {
             groups += 1;
             // (less the last group's runs' buffers)
@@ -1585,6 +1588,10 @@ impl<'a, C: Code> Bins<'a, C> {
             }
             b0 = b1;
         }
+        if let Some(p) = self.progress.take() {
+            p.finish();
+        }
+        crate::runlog::detail!("super-mers counted in {groups} groups of {nb} bins, the largest bin {:.1} MB", self.bytes.iter().max().copied().unwrap_or(0) as f64 / 1e6);
         if std::env::var_os("MMKT_TIMING").is_some() {
             let read = self.read_ns.load(Relaxed) as f64 / 1e9;
             let all = start.elapsed().as_secs_f64();
@@ -1716,6 +1723,9 @@ impl<'a, C: Code> Bins<'a, C> {
                 }
                 let ratio = (sc.bytes(false) as u64 * 1000) / self.bytes[b].max(1);
                 self.sigma.fetch_max(ratio, Relaxed);
+                if let Some(p) = &self.progress {
+                    p.add(self.bytes[b]);
+                }
                 // the scratch keeps its memory, and the shares it needs
                 let keep = gate.shares(sc.bytes(true) as u64);
                 self.scratch.lock().unwrap().push(sc);

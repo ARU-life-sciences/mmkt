@@ -534,6 +534,7 @@ pub mod matrix;
 pub mod peaks;
 pub mod merge;
 mod profile;
+mod runlog;
 // not part of the API: public for the benchmark in examples/sortbench.rs
 #[doc(hidden)]
 pub mod radix;
