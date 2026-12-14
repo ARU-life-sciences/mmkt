@@ -354,9 +354,9 @@ dependencies = [
 
 [[package]]
 name = "mm-io"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f5548614b2567b826ea2dd3a22c27a34e0b1a98eecfa3520cfa361e9a77503e1"
+checksum = "bae336933c20c187189c3236e42646b3ba224e36b144144b6045466fcde2cebf"
 dependencies = [
  "clap",
  "libc",
@@ -380,14 +380,14 @@ dependencies = [
 
 [[package]]
 name = "mmkt"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
  "libc",
  "md-5",
  "memmap2",
- "mm-io 0.2.0",
+ "mm-io 0.2.1",
  "mmft",
  "mmst",
  "rayon",

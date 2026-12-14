@@ -80,7 +80,7 @@ It holds mmkt's version and git commit, the command line, and each input's size 
 What mmkt is doing goes to stderr, in the form all the mm* tools share (mm-io's `mmio::log`); stdout stays data:
 
 ```
-mmkt 0.3.1 count · started 2026-12-14 09:12:40 UTC · 8 threads · reads.fq.gz (12.4 GB)
+mmkt 0.4.0 count · started 2026-12-14 09:12:40 UTC · 8 threads · reads.fq.gz (12.4 GB)
 mmkt [0:00:00] counting 31-mers
 mmkt [0:01:30] reading 4.70 G bases · 52.1 M bases/s
 mmkt [0:04:02] counting super-mers  61% · 9.1 of 15.0 GB · 120 MB/s · about 50s left

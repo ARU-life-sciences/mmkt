@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 (Endressia)
 
 - A run log on stderr, as in the other mm* tools (mm-io 0.2's `mmio::log`): a start line with
   the command, threads and inputs; each step with the time since the start; progress lines for
@@ -11,7 +11,8 @@
   and now on every command. Messages that `windows`, `matrix`, `build`, `shared`, `merge` and
   `enrich` printed as `mmkt: …` are now steps (`mmkt [0:00:12] …`); warnings and errors keep
   their words (an error now follows a `mmkt failed after …` line). `mmkt compat` keeps FastK's
-  quiet stderr and its `-v`.
+  quiet stderr and its `-v`. (mm-io 0.2.1: a `--log FILE` that is one of the inputs is refused
+  rather than emptied.)
 - `Histogram::from_counts(k, pairs)`: a histogram from `(count, kmers)` pairs, as counting makes
   it, for counts made elsewhere (asked for by mmom, which wrote a `.hist` file to read back).
 - `Counter::count_set_seqs` takes its sequences in batches of about 134 Mb, each looked up

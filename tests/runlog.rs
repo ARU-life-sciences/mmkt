@@ -105,6 +105,12 @@ fn run_log() {
     let e = text(&o.stderr);
     assert!(o.status.success() && e.contains("\nmmkt: warning: table r2 leaves out k-mers with counts below 2"), "{e}");
 
+    // a --log FILE that is an input is refused, not emptied (mm-io 0.2.1)
+    let before = std::fs::read(d.join("r.fa")).unwrap();
+    let o = mmkt(&d, &["count", "-k", "21", "--log", "r.fa", "-o", "x", "r.fa"], &[]);
+    assert!(!o.status.success() && text(&o.stderr).contains("is also an input"), "{}", text(&o.stderr));
+    assert_eq!(std::fs::read(d.join("r.fa")).unwrap(), before);
+
     // mmkt compat keeps FastK's quiet stderr
     let o = mmkt(&d, &["compat", "hist", "-h1:3", "r.hist"], &[]);
     assert!(o.status.success() && o.stderr.is_empty() && !o.stdout.is_empty(), "{}", text(&o.stderr));
