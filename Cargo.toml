@@ -20,8 +20,9 @@ memmap2 = "0.9"
 # on flate2's runtime_detection, which zlib-rs needs for AVX2 inflate (mmft
 # turns it on too since 0.7); 0.2.4 inflates BAM faster still and reads SAM
 # as htslib does (it needs Rust 1.91); 0.2.5 shares mm-io 0.2 with mmkt
-# (its BGZF compression is libdeflate's, built from C)
-mmst = "0.2.6"
+# (its BGZF compression is libdeflate's, built from C); 0.2.7 reads CRAMs
+# not sorted by position as fast as sorted ones
+mmst = "0.2.7"
 thiserror = "2"
 anyhow = "1"
 libc = "0.2"
