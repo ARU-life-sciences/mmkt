@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 (Calyculogygas)
 
 - `Sequences::for_each_batch(paths, opts, bases, f)`: reads sequence files a batch of whole
   records at a time, for work on whole reads (asked for by mmom, to place reads without holding
