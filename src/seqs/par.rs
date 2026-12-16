@@ -250,7 +250,15 @@ fn flush(pl: &mut Placer, ends: &mut Vec<usize>, open: bool, batch: &mut Option<
     let keep = if cut { (pl.len - last).min(b.overlap) } else { 0 };
     let tail = pl.arena[pl.len - keep..].to_vec();
     let full = Sequences { bases: std::mem::take(pl.arena), ends: std::mem::take(ends) };
-    let back = b.hand_over(full, cut)?;
+    let back = match b.hand_over(full, cut) {
+        Ok(back) => back,
+        Err(e) => {
+            // the arena went with the batch: the placer holds nothing now
+            // (its drop sets the arena's length to `len`)
+            pl.len = 0;
+            return Err(e);
+        }
+    };
     *pl.arena = back.bases;
     *ends = back.ends;
     pl.arena.extend_from_slice(&tail);
@@ -1079,6 +1087,72 @@ mod tests {
                 }
             }
         }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn whole_record_batches() {
+        // Sequences::for_each_batch: batches of whole records, whatever the
+        // batch size (1 base cuts nearly every record, many times), the
+        // threads, -c and -bc: together the records read whole; and a
+        // reading error as reading whole gives it
+        let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp").join(format!("mmkt-seqs-whole-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let s = &mut 29u64;
+        let fa = write_all(&d, "a.fa", &fasta_text(s, 1 << 19));
+        let fq = write_all(&d, "b.fq", &fastq_text(s, 1 << 19));
+        let mut odd = fastq_text(s, 100_000);
+        odd.extend_from_slice(b"@x\nACGT\r\r\n+\nIIIII\n@y\nACGTACGTAC\n+\nIIIIIIIIII\n@z\n\n+\n\n");
+        let odd = write_all(&d, "odd.fq", &odd);
+        let mut bad = fastq_text(s, 100_000);
+        bad.extend_from_slice(b"@x\nACGT\n+\nIII\n");
+        let bad = write_all(&d, "bad.fq", &bad);
+        let small = write_all(&d, "c.fa", b">s\nACGTACGTTTGACCA\n>t\n>u\nGGGGCCCCAAAATTTT\n");
+        let runs = write_all(&d, "h.fa", &runs_text(s, 1 << 19));
+        let mut sets: Vec<(Vec<std::path::PathBuf>, String)> =
+            fa.iter().chain(&fq).chain(&odd).chain(&bad).chain(&small).chain(&runs).map(|f| (vec![f.clone()], f.display().to_string())).collect();
+        sets.push((vec![fa[2].clone(), small[0].clone(), fq[1].clone(), fa[0].clone(), small[1].clone()], "five files".into()));
+        for (paths, what) in &sets {
+            let whole = read(paths, 1);
+            for xf in XFORMS {
+                let threads: &[usize] = if xf.is_identity() { &[1, 3, 8] } else { &[1, 3] };
+                for &threads in threads {
+                    for target in [1usize, 777, 5_000, 70_000, 1 << 30] {
+                        let tag = format!("{what}, {threads} threads, batches of {target}, {xf:?}");
+                        let (mut got, mut sizes) = (Vec::new(), Vec::new());
+                        let res = Sequences::for_each_batch(paths, &options(threads, xf), target, |b| {
+                            assert!(!b.is_empty(), "{tag}: an empty batch");
+                            sizes.push(b.total_bases());
+                            got.extend(b.iter().map(|r| r.to_vec()));
+                            Ok::<_, crate::Error>(true)
+                        });
+                        match (&whole, res) {
+                            (Ok(w), Ok(())) => {
+                                let w = changed(w, xf);
+                                assert!(got.iter().map(|r| r.as_slice()).eq(w.iter()), "{tag}: records differ");
+                                if target == 1 << 30 {
+                                    assert_eq!(sizes.len(), 1, "{tag}: one batch");
+                                }
+                            }
+                            (Err(w), Err(g)) => assert_eq!(g.to_string(), w.to_string(), "{tag}"),
+                            (w, g) => panic!("{tag}: {:?} vs {:?}", w.as_ref().err(), g.err()),
+                        }
+                    }
+                }
+            }
+        }
+        // stopping, and the caller's error returned as it is (each stops
+        // the parallel reader at a hand-over, which once left its arena's
+        // length past its capacity)
+        let mut n = 0;
+        Sequences::for_each_batch(&fa[..1], &options(3, XFORMS[0]), 5_000, |_| {
+            n += 1;
+            Ok::<_, crate::Error>(n < 3)
+        })
+        .unwrap();
+        assert_eq!(n, 3);
+        let e = Sequences::for_each_batch(&fq[..1], &options(3, XFORMS[0]), 5_000, |_| Err::<bool, _>(anyhow::anyhow!("mine"))).unwrap_err();
+        assert_eq!(e.to_string(), "mine");
         std::fs::remove_dir_all(&d).unwrap();
     }
 

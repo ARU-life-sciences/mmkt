@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- `Sequences::for_each_batch(paths, opts, bases, f)`: reads sequence files a batch of whole
+  records at a time, for work on whole reads (asked for by mmom, to place reads without holding
+  them all). It reads every input `read_files_with` does, SAM, BAM and CRAM included, with
+  `hoco` and `skip` applied, and `f` returns `false` to stop early. FASTA and FASTQ are read
+  about `bases` at a time, and a record cut there starts the next batch whole. SAM, BAM and
+  CRAM batches end where mmst's decoding does, after about 4 MiB of SAM text or BAM, or a CRAM
+  container.
+- Fixed: when counting stopped with an error while FASTA or FASTQ was being read in batches,
+  the reader was left saying its buffer held bytes it no longer had. Debug builds aborted on
+  it; release builds dropped the buffer without reading it, so no output was affected.
+
 ## 0.4.0 (Endressia)
 
 - A run log on stderr, as in the other mm* tools (mm-io 0.2's `mmio::log`): a start line with

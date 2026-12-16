@@ -73,6 +73,43 @@ impl Tally {
     }
 }
 
+/// Makes a batch read with no overlap ([`Sequences::for_each_batch`]) one
+/// of whole records: `carry`, the bases so far of a record cut at the last
+/// batch's end, goes before its first record (the rest of that record),
+/// and if this batch is `cut` its last record is taken out into `carry`.
+fn whole_records(s: &mut Sequences, cut: bool, carry: &mut Option<Vec<u8>>) {
+    let n = s.ends.len();
+    if cut && n == 1 {
+        // the batch is one piece of a record that goes on
+        carry.get_or_insert_with(Vec::new).extend_from_slice(&s.bases);
+        s.bases.clear();
+        s.ends.clear();
+        return;
+    }
+    let held = if cut && n > 1 {
+        let start = s.ends[n - 2];
+        let piece = s.bases[start..].to_vec();
+        s.bases.truncate(start);
+        s.ends.pop();
+        Some(piece)
+    } else {
+        None
+    };
+    if let Some(c) = carry.take() {
+        if s.ends.is_empty() {
+            // (no rest came: the record was whole)
+            s.push(&c);
+        } else {
+            let m = c.len();
+            s.bases.splice(0..0, c);
+            for e in &mut s.ends {
+                *e += m;
+            }
+        }
+    }
+    *carry = held;
+}
+
 /// How [`Sequences::read_files_with`] reads.
 ///
 /// `hoco` and `skip` change each sequence as it is read, as FastK's `-c` and
@@ -280,6 +317,100 @@ impl Sequences {
         progress.add(s.bases.len() as u64);
         progress.finish();
         Ok(s)
+    }
+
+    /// Reads sequence files as [`read_files_with`](Sequences::read_files_with)
+    /// does, a batch of whole records at a time: `f` is given each batch in
+    /// turn and returns `Ok(true)` to go on or `Ok(false)` to stop reading.
+    /// A batch holds whole records, in the files' order, never pieces of
+    /// one, so it suits work on whole reads (placing them, say); the
+    /// sequences are changed as `opts` says (`hoco`, `skip`). Every input
+    /// [`read_files_with`](Sequences::read_files_with) reads is read:
+    /// FASTA, FASTQ and GenBank/EMBL, plain or compressed, stdin (`-`), and
+    /// SAM, BAM and CRAM.
+    ///
+    /// A batch has about `bases` bases. FASTA and FASTQ are read `bases` at
+    /// a time and the record cut there starts the next batch, whole, so a
+    /// batch is `bases` give or take a record (a record longer than `bases`
+    /// is held whole). SAM, BAM and CRAM batches end where mmst's decoding does,
+    /// after about 4 MiB of SAM text or of BAM, or a CRAM container, so a
+    /// batch can be bigger by that much and a small file is one batch.
+    ///
+    /// `f` runs on the calling thread. FASTA and FASTQ are read while it
+    /// waits, so one batch is held; SAM, BAM and CRAM go on decoding the
+    /// next batch while `f` runs, so two are. Its error stops the reading
+    /// and is returned as it is; an error reading the files is returned as
+    /// `E::from` it (`anyhow::Error` takes it).
+    ///
+    /// ```
+    /// # fn main() -> anyhow::Result<()> {
+    /// # let dir = std::env::temp_dir().join(format!("mmkt-doc-{}-feb", std::process::id()));
+    /// # std::fs::create_dir_all(&dir)?;
+    /// use mmkt::{ReadOptions, Sequences};
+    /// std::fs::write(dir.join("r.fa"), ">a\nACGTACGTAC\n>b\nGG\n>c\nTTTTTTTTTTTTTTTT\n")?;
+    /// let mut batches = Vec::new();
+    /// Sequences::for_each_batch(&[dir.join("r.fa")], &ReadOptions::default(), 8, |b| {
+    ///     batches.push(b.iter().map(|s| s.to_vec()).collect::<Vec<_>>());
+    ///     Ok::<_, anyhow::Error>(true)
+    /// })?;
+    /// // whole records, however the batches fall
+    /// let all: Vec<Vec<u8>> = batches.concat();
+    /// assert_eq!(all, [b"ACGTACGTAC".to_vec(), b"GG".to_vec(), b"TTTTTTTTTTTTTTTT".to_vec()]);
+    /// // stopping after the first batch
+    /// let mut n = 0;
+    /// Sequences::for_each_batch(&[dir.join("r.fa")], &ReadOptions::default(), 8, |_| {
+    ///     n += 1;
+    ///     Ok::<_, anyhow::Error>(false)
+    /// })?;
+    /// assert_eq!(n, 1);
+    /// # std::fs::remove_dir_all(&dir)?;
+    /// # Ok(()) }
+    /// ```
+    pub fn for_each_batch<P, E, F>(paths: &[P], opts: &ReadOptions, bases: usize, mut f: F) -> std::result::Result<(), E>
+    where
+        P: AsRef<Path>,
+        E: From<Error> + Send,
+        F: FnMut(&Sequences) -> std::result::Result<bool, E> + Send,
+    {
+        // read with no overlap, so that the pieces of a record cut at a
+        // batch's end add up to it; the piece is held back and put before
+        // the rest of its record, which starts the next batch
+        let mut carry: Option<Vec<u8>> = None;
+        let (mut stopped, mut failed) = (false, None);
+        let mut give = |s: &mut Sequences, cut: bool| -> bool {
+            whole_records(s, cut, &mut carry);
+            if s.is_empty() {
+                return true;
+            }
+            match f(s) {
+                Ok(go) => {
+                    stopped = !go;
+                    go
+                }
+                Err(e) => {
+                    failed = Some(e);
+                    false
+                }
+            }
+        };
+        let res = {
+            let mut sink = |mut s: Sequences, cut: bool| -> anyhow::Result<Sequences> {
+                if give(&mut s, cut) { Ok(s) } else { Err(anyhow::anyhow!("stopped")) }
+            };
+            let target = bases.max(1);
+            let mut b = Batcher { target, then: target, overlap: 0, sink: &mut sink, handed: 0 };
+            Sequences::read_files_batched(paths, opts, &mut b)
+        };
+        let res = res.map(|mut last| {
+            give(&mut last, false);
+        });
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        if stopped {
+            return Ok(());
+        }
+        res.map_err(E::from)
     }
 
     fn read_file_with(&mut self, path: &Path, opts: &ReadOptions, batch: Option<&mut Batcher>) -> Result<()> {

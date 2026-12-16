@@ -229,6 +229,56 @@ fn records_kept_and_their_bases() {
 }
 
 #[test]
+fn whole_reads_in_batches() {
+    // Sequences::for_each_batch on SAM, BAM and CRAM: batches of whole
+    // reads, together the reads read whole, for any batch size; and
+    // stopping early. A batch ends where mmst's decoding does (about 4 MiB
+    // of SAM or BAM, a CRAM container), so the files here are one batch
+    // each, but for big.sam: its reads 30 times over, about 3 SAM chunks
+    let f = files("batches");
+    let fa = f.d.join("ref.fa");
+    let (_, recs) = reads();
+    let text = sam(&recs, None);
+    let body: String = text.lines().filter(|l| !l.starts_with('@')).map(|l| format!("{l}\n")).collect();
+    let mut big: String = text.lines().filter(|l| l.starts_with('@')).map(|l| format!("{l}\n")).collect();
+    for _ in 0..30 {
+        big.push_str(&body);
+    }
+    std::fs::write(f.d.join("big.sam"), &big).unwrap();
+    for threads in [1, 4] {
+        for (name, reference) in
+            [("big.sam", None), ("in.sam", None), ("in.sam.gz", None), ("in.bam", None), ("in30.cram", Some(&fa)), ("ur31.cram", None)]
+        {
+            let opts = ReadOptions { threads, reference: reference.cloned(), ..Default::default() };
+            let path = f.d.join(name);
+            let whole = Sequences::read_files_with(std::slice::from_ref(&path), &opts).unwrap();
+            for bases in [1usize, 5_000, 1 << 30] {
+                let (mut got, mut batches) = (Vec::new(), 0);
+                Sequences::for_each_batch(std::slice::from_ref(&path), &opts, bases, |b| {
+                    batches += 1;
+                    got.extend(b.iter().map(|r| r.to_vec()));
+                    Ok::<_, mmkt::Error>(true)
+                })
+                .unwrap();
+                let tag = format!("{name}, {threads} threads, batches of {bases}");
+                assert!(got.iter().map(|r| r.as_slice()).eq(whole.iter()), "{tag}");
+                let want = if name == "big.sam" && bases < 1 << 30 { 2.. } else { 1.. };
+                assert!(want.contains(&batches), "{tag}: {batches} batches");
+            }
+            // stopped after the first batch, or (big.sam) the second
+            let stop = if name == "big.sam" { 2 } else { 1 };
+            let mut n = 0;
+            Sequences::for_each_batch(std::slice::from_ref(&path), &opts, 1, |_| {
+                n += 1;
+                Ok::<_, mmkt::Error>(n < stop)
+            })
+            .unwrap();
+            assert_eq!(n, stop, "{name}: stopped");
+        }
+    }
+}
+
+#[test]
 fn counted_as_the_same_reads_in_fasta() {
     let f = files("count");
     let c = || Counter::new(K).unwrap().threads(3);
