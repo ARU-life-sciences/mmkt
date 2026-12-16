@@ -12,6 +12,8 @@
 - Fixed: when counting stopped with an error while FASTA or FASTQ was being read in batches,
   the reader was left saying its buffer held bytes it no longer had. Debug builds aborted on
   it; release builds dropped the buffer without reading it, so no output was affected.
+- mmft 0.8.0 and mmst 0.2.6, which share mm-io 0.2 with mmkt (one copy built instead of two).
+  mmst's BGZF compression is now libdeflate's, built from C, so building mmkt needs a C compiler.
 
 ## 0.4.0 (Endressia)
 

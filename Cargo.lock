@@ -345,29 +345,21 @@ dependencies = [
 
 [[package]]
 name = "mm-io"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bd8a848a754f79f2e0b24f1f9f78beb45b5bbbde7d289e52425b2577ec3e6101"
-dependencies = [
- "xxhash-rust",
-]
-
-[[package]]
-name = "mm-io"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bae336933c20c187189c3236e42646b3ba224e36b144144b6045466fcde2cebf"
 dependencies = [
  "clap",
  "libc",
+ "libdeflater",
  "xxhash-rust",
 ]
 
 [[package]]
 name = "mmft"
-version = "0.7.1"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e223b194778e91bff0745dcd6aa09a5b85876b845726145c6a0ac7ed9c3f36bb"
+checksum = "9966cee818368311cf8aab5c95954cdada19eed3b78271d1f74e777dd1ed5c4b"
 dependencies = [
  "anyhow",
  "flate2",
@@ -375,6 +367,7 @@ dependencies = [
  "libdeflater",
  "memchr",
  "memmap2",
+ "mm-io",
  "zstd",
 ]
 
@@ -387,7 +380,7 @@ dependencies = [
  "libc",
  "md-5",
  "memmap2",
- "mm-io 0.2.1",
+ "mm-io",
  "mmft",
  "mmst",
  "rayon",
@@ -396,14 +389,14 @@ dependencies = [
 
 [[package]]
 name = "mmst"
-version = "0.2.4"
+version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22d39f0392ec4b3b6fabeb339dbc4f496ace5fce562bf8f5e95d127bef00f5d4"
+checksum = "5b93d478b6779913a7da1dce0edab2394d0ee2588d2c3d77dec8e68916e9756a"
 dependencies = [
  "bzip2",
  "flate2",
  "md-5",
- "mm-io 0.1.0",
+ "mm-io",
  "rayon",
  "zflate",
 ]

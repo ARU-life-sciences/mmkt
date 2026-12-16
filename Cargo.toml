@@ -13,14 +13,15 @@ categories = ["science", "command-line-utilities"]
 exclude = ["ref/", "bench/", "logs/", "target/"]
 
 [dependencies]
-mmft = { version = "0.7.1", default-features = false, features = ["zstd"] }
+mmft = { version = "0.8.0", default-features = false, features = ["zstd"] }
 rayon = "1.10"
 memmap2 = "0.9"
 # SAM, BAM and CRAM input. 0.2.2 reads BAM about twice as fast, and turns
 # on flate2's runtime_detection, which zlib-rs needs for AVX2 inflate (mmft
 # turns it on too since 0.7); 0.2.4 inflates BAM faster still and reads SAM
-# as htslib does (it needs Rust 1.91)
-mmst = "0.2.4"
+# as htslib does (it needs Rust 1.91); 0.2.5 shares mm-io 0.2 with mmkt
+# (its BGZF compression is libdeflate's, built from C)
+mmst = "0.2.6"
 thiserror = "2"
 anyhow = "1"
 libc = "0.2"
