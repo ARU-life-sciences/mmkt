@@ -333,8 +333,9 @@ impl Sequences {
     /// a time and the record cut there starts the next batch, whole, so a
     /// batch is `bases` give or take a record (a record longer than `bases`
     /// is held whole). SAM, BAM and CRAM batches end where mmst's decoding does,
-    /// after about 4 MiB of SAM text or of BAM, or a CRAM container, so a
-    /// batch can be bigger by that much and a small file is one batch.
+    /// after about 4 MiB of SAM text, 128 KB of compressed BAM, or a CRAM
+    /// container, so a batch can be bigger by that much and a small SAM or
+    /// CRAM file is one batch.
     ///
     /// `f` runs on the calling thread. FASTA and FASTQ are read while it
     /// waits, so one batch is held; SAM, BAM and CRAM go on decoding the

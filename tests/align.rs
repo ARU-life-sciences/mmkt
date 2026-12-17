@@ -233,8 +233,9 @@ fn whole_reads_in_batches() {
     // Sequences::for_each_batch on SAM, BAM and CRAM: batches of whole
     // reads, together the reads read whole, for any batch size; and
     // stopping early. A batch ends where mmst's decoding does (about 4 MiB
-    // of SAM or BAM, a CRAM container), so the files here are one batch
-    // each, but for big.sam: its reads 30 times over, about 3 SAM chunks
+    // of SAM, 128 KB of BAM, a CRAM container), so the files here are one
+    // batch or a few, but for big.sam: its reads 30 times over, about 3 SAM
+    // chunks
     let f = files("batches");
     let fa = f.d.join("ref.fa");
     let (_, recs) = reads();

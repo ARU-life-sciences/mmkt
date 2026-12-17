@@ -357,9 +357,9 @@ dependencies = [
 
 [[package]]
 name = "mmft"
-version = "0.8.0"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9966cee818368311cf8aab5c95954cdada19eed3b78271d1f74e777dd1ed5c4b"
+checksum = "7f5a7863c56c0021aa5935e81e9b28225e405b553b33e07b2d58636406db3997"
 dependencies = [
  "anyhow",
  "flate2",
@@ -389,9 +389,9 @@ dependencies = [
 
 [[package]]
 name = "mmst"
-version = "0.2.7"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07e9bf0e0c4b7910f91c1061c4d73068d3066b1e8f34c3348171c2ddfbef3911"
+checksum = "46aec2a7b545c26400a47b1d43d1ed1394590316ec5b17cff65d76dd8be51676"
 dependencies = [
  "bzip2",
  "flate2",

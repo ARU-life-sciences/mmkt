@@ -13,7 +13,7 @@ categories = ["science", "command-line-utilities"]
 exclude = ["ref/", "bench/", "logs/", "target/"]
 
 [dependencies]
-mmft = { version = "0.8.0", default-features = false, features = ["zstd"] }
+mmft = { version = "0.9.0", default-features = false, features = ["zstd"] }
 rayon = "1.10"
 memmap2 = "0.9"
 # SAM, BAM and CRAM input. 0.2.2 reads BAM about twice as fast, and turns
@@ -21,8 +21,9 @@ memmap2 = "0.9"
 # turns it on too since 0.7); 0.2.4 inflates BAM faster still and reads SAM
 # as htslib does (it needs Rust 1.91); 0.2.5 shares mm-io 0.2 with mmkt
 # (its BGZF compression is libdeflate's, built from C); 0.2.7 reads CRAMs
-# not sorted by position as fast as sorted ones
-mmst = "0.2.7"
+# not sorted by position as fast as sorted ones; 0.3.1 reads BAM in 128 KB
+# batches (3 to 10 times less memory)
+mmst = "0.3.1"
 thiserror = "2"
 anyhow = "1"
 libc = "0.2"

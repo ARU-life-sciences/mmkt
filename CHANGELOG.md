@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- mmst 0.3.1: BAM is read in batches of 128 KB (were 4 MB), so reading BAM takes less memory;
+  `Sequences::for_each_batch` hands BAM over in batches that small or bigger. The library API
+  mmkt uses is unchanged. SAM tags are parsed as htslib parses them, so SAM with a tag samtools
+  rejects (such as `B:cc,1`) is now an error. On a 1.4 GB sample of a HiFi BAM, `mmkt count`
+  (k 31, 3 threads) wrote the same histogram in about the same time and memory as with 0.5.0.
+- mmft 0.9.0 (only additions to its API).
+
 ## 0.5.0 (Calyculogygas)
 
 - `Sequences::for_each_batch(paths, opts, bases, f)`: reads sequence files a batch of whole
