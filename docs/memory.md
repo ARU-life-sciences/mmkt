@@ -1,6 +1,16 @@
 # Memory and temporary files
 
-How `mmkt count` keeps within its memory budget, the two ways it counts, and what that costs in time and memory. The [README](../README.md) has the short version.
+How `mmkt count` keeps within its memory budget, the two ways it counts, and what that costs in time and memory. The first section is the short version.
+
+## In short
+
+`mmkt count` never holds its input whole. It keeps within `--mem GB`, which by default is three quarters of the memory left, between 1 and 12 GB; under LSF, "memory left" means what's left of the job's `-M`. What doesn't fit goes to `--tmp DIR` (default `$TMPDIR`). Temporary files are deleted as soon as they are opened, so none is left behind, however a run ends.
+
+mmkt counts in one of two ways, whichever is faster for the job:
+- **Through super-mers, as FastK does.** It uses this with profiles from k 21, and above k 32. Its temporary files take about a byte per base of input, plus room to merge the table and, with profiles, their pieces.
+- **K-mer by k-mer.** It spills sorted runs to disk and merges them at the end.
+
+The one exception to the budget is a single super-mer bin that needs more than the budget: mmkt still counts it, on its own. The sections below explain both ways and give measurements.
 
 ## The budget
 
