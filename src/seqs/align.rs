@@ -31,6 +31,7 @@ use anyhow::Context as _;
 use mmst::Source;
 
 use super::{Batcher, Sequences, Xform};
+use crate::runlog::Progress;
 
 /// An alignment format, told by the file's first bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -292,10 +293,11 @@ pub(super) fn read(
     reference: Option<&Path>,
     xf: Xform,
     batch: Option<&mut Batcher>,
+    progress: &Progress,
 ) -> anyhow::Result<()> {
     // mmst decodes (and inflates BAM) on the pool it is opened in
     let pool = rayon::ThreadPoolBuilder::new().num_threads(threads.max(1)).build()?;
-    let mut r = pool.install(|| open(path, kind))?;
+    let mut r = pool.install(|| open(path, kind, progress))?;
     let header = r.header().clone();
     let ref_path = match reference {
         Some(p) => Some(p.to_path_buf()),
@@ -369,22 +371,63 @@ pub(super) fn read(
 }
 
 /// Opens an alignment file (SAM in any compression mmft reads).
-fn open(path: &Path, kind: Kind) -> anyhow::Result<mmst::AnyReader> {
-    Ok(match kind {
+fn open(path: &Path, kind: Kind, progress: &Progress) -> anyhow::Result<Counted> {
+    let r = match kind {
         Kind::Sam => {
-            let (src, _) = mmft::io::input::open(path, rayon::current_num_threads().clamp(1, 8))?;
+            // mmft counts the bytes as it reads them
+            let (src, _) = progress.opener(rayon::current_num_threads().clamp(1, 8)).open_raw(path)?;
             let src: Box<dyn std::io::BufRead + Send> = Box::new(std::io::BufReader::with_capacity(1 << 20, src));
             mmst::AnyReader::Sam(mmst::sam::Reader::new(src)?)
         }
         _ => mmst::open(path)?,
-    })
+    };
+    Ok(Counted { r, progress: progress.clone(), at: 0 })
+}
+
+/// An alignment file's reader that adds the bytes it has read to a
+/// progress line after each chunk: BAM and CRAM by how far into the file
+/// mmst's reader has got (so the last chunk brings it to the file's size);
+/// SAM's bytes are counted as mmft reads them.
+struct Counted {
+    r: mmst::AnyReader,
+    progress: Progress,
+    /// the position added so far
+    at: u64,
+}
+
+impl mmst::Source for Counted {
+    type Chunk = mmst::source::AnyChunk;
+
+    fn header(&self) -> &mmst::SamHeader {
+        self.r.header()
+    }
+
+    fn next_chunk(&mut self, want: &mmst::Want) -> mmst::Result<Option<Self::Chunk>> {
+        let c = self.r.next_chunk(want)?;
+        let at = match &mut self.r {
+            mmst::AnyReader::Bam(r) => Some(r.position()?),
+            mmst::AnyReader::Cram(r) => Some(r.position()?),
+            mmst::AnyReader::Sam(_) => None,
+        };
+        if let Some(at) = at
+            && at > self.at
+        {
+            self.progress.add(at - self.at);
+            self.at = at;
+        }
+        Ok(c)
+    }
+
+    fn decode(c: &Self::Chunk, want: &mmst::Want, ctx: &mmst::Context, out: &mut mmst::Records) -> mmst::Result<()> {
+        <mmst::AnyReader as mmst::Source>::decode(c, want, ctx, out)
+    }
 }
 
 /// Decodes the records of `r` on `pool`, appending those kept (changed by
 /// `xf`) to `cur` a container (or chunk) at a time, in file order; after
 /// each, `next` may hand `cur` on, or return false to stop.
 fn walk(
-    r: &mut mmst::AnyReader,
+    r: &mut Counted,
     ctx: &mmst::Context,
     sam: bool,
     xf: Xform,
@@ -425,6 +468,55 @@ fn reference_error(e: mmst::Error, given: Option<&Path>, by_md5: bool) -> anyhow
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(feature = "cli")]
+    fn reading_counts_every_byte_once() {
+        // the run log's "reading" line on SAM (plain and BGZF, counted by
+        // mmft as it reads), BAM (several of mmst's chunks) and CRAM
+        // (counted by the reader's position): read through, a file's size
+        let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp").join(format!("mmkt-align-progress-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut sam = String::from("@HD\tVN:1.6\tSO:unsorted\n");
+        for i in 0..2_000 {
+            let seq: String = (0..500)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    b"ACGT"[(seed >> 40) as usize & 3] as char
+                })
+                .collect();
+            sam.push_str(&format!("r{i}\t4\t*\t0\t0\t*\t*\t0\t0\t{seq}\t*\n"));
+        }
+        std::fs::write(d.join("r.sam"), &sam).unwrap();
+        let mut gz = Vec::new();
+        mmst::bgzf::compress(sam.as_bytes(), 6, &mut gz);
+        gz.extend(mmst::bgzf::EOF);
+        std::fs::write(d.join("r.sam.gz"), gz).unwrap();
+        mmst::bam::write::convert(d.join("r.sam"), d.join("r.bam"), None, &Default::default()).unwrap();
+        mmst::write::convert(d.join("r.sam"), d.join("r.cram"), None, &Default::default()).unwrap();
+        for name in ["r.sam", "r.sam.gz", "r.bam", "r.cram"] {
+            let f = d.join(name);
+            let size = std::fs::metadata(&f).unwrap().len();
+            for threads in [1, 4] {
+                for target in [None, Some(5_000usize)] {
+                    let tag = format!("{name}, {threads} threads, batches {target:?}");
+                    let p = Progress::new("reading", None, crate::runlog::Unit::Bytes);
+                    let mut sink = |b: Sequences, _cut: bool| -> anyhow::Result<Sequences> { Ok(b) };
+                    let mut b = target.map(|t| Batcher { target: t, then: t, overlap: 20, sink: &mut sink, handed: 0 });
+                    let opts = crate::ReadOptions { threads, ..Default::default() };
+                    Sequences::new().read_file_with(&f, &opts, b.as_mut(), &p).unwrap();
+                    assert_eq!(p.done(), size, "{tag}");
+                }
+            }
+        }
+        // (the BAM is several of mmst's 128 KB chunks, so it is counted as
+        // it goes)
+        assert!(std::fs::metadata(d.join("r.bam")).unwrap().len() > 256 << 10);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn sam_table_is_fastk_s() {

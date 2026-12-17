@@ -79,7 +79,8 @@ const CHUNK: usize = 4 << 20;
 /// Appends the records of `path` (`stdin`: standard input; `size`: the
 /// file's size) to `seqs` on `threads` (> 1) threads, each changed by `xf`;
 /// with `batch`, hands over each batch as it fills (see
-/// [`Sequences::read_files_batched`]).
+/// [`Sequences::read_files_batched`]). The bytes read are added to
+/// `progress`.
 pub(super) fn read_file(
     seqs: &mut Sequences,
     path: &Path,
@@ -88,13 +89,14 @@ pub(super) fn read_file(
     threads: usize,
     xf: Xform,
     mut batch: Option<&mut Batcher>,
+    progress: &crate::runlog::Progress,
 ) -> Result<()> {
     let comp = if stdin { None } else { Some(mmft::io::input::file_compression(path)?) };
     // BGZF is read again from its start by the workers, so the reader that
     // finds the format needn't inflate ahead on many threads; plain gzip is
     // inflated by the reader's own threads
     let reader_threads = if comp == Some(Compression::Bgzf) { 1 } else { threads };
-    let mut r = mmft::open_with_threads(path, reader_threads)?;
+    let mut r = progress.opener(reader_threads).open(path)?;
     let Some(format) = r.peek_format()? else {
         return Ok(());
     };
@@ -1153,6 +1155,36 @@ mod tests {
         assert_eq!(n, 3);
         let e = Sequences::for_each_batch(&fq[..1], &options(3, XFORMS[0]), 5_000, |_| Err::<bool, _>(anyhow::anyhow!("mine"))).unwrap_err();
         assert_eq!(e.to_string(), "mine");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    #[cfg(feature = "cli")]
+    fn reading_counts_every_byte_once() {
+        // the run log's "reading" line: the bytes read from each file, each
+        // once, whatever reads them (one thread, the parallel reader, BGZF's
+        // workers, batches), so a file read through is its size on disk
+        let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp").join(format!("mmkt-seqs-progress-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let s = &mut 31u64;
+        let mut files = write_all(&d, "a.fa", &fasta_text(s, 1 << 19));
+        files.extend(write_all(&d, "b.fq", &fastq_text(s, 1 << 19)));
+        files.extend(write_all(&d, "c.fa", b">s\nACGTACGTTTGACCA\n"));
+        std::fs::write(d.join("empty.fa"), b"").unwrap();
+        files.push(d.join("empty.fa"));
+        for f in &files {
+            let size = std::fs::metadata(f).unwrap().len();
+            for threads in [1, 4] {
+                for target in [None, Some(5_000usize)] {
+                    let tag = format!("{}, {threads} threads, batches {target:?}", f.display());
+                    let p = crate::runlog::Progress::new("reading", None, crate::runlog::Unit::Bytes);
+                    let mut sink = |b: Sequences, _cut: bool| -> Result<Sequences> { Ok(b) };
+                    let mut b = target.map(|t| Batcher { target: t, then: t, overlap: 20, sink: &mut sink, handed: 0 });
+                    Sequences::new().read_file_with(f, &options(threads, XFORMS[0]), b.as_mut(), &p).unwrap();
+                    assert_eq!(p.done(), size, "{tag}");
+                }
+            }
+        }
         std::fs::remove_dir_all(&d).unwrap();
     }
 

@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::runlog::{Progress, Unit};
 use crate::{Error, Result};
 
 mod align;
@@ -71,6 +72,19 @@ impl Tally {
         self.records += records;
         self.bases += bases;
     }
+}
+
+/// The progress line of reading `paths`, "reading", in the run log of a
+/// program that has one ([`crate::runlog`]): the bytes read from the files
+/// (compressed bytes, for compressed input), so its total is their sizes
+/// on disk, unknown if one is stdin or not a file (a pipe).
+pub(crate) fn reading<P: AsRef<Path>>(paths: &[P]) -> Progress {
+    let size = |p: &Path| match p == Path::new("-") {
+        true => None,
+        false => std::fs::metadata(p).ok().filter(|m| m.is_file()).map(|m| m.len()),
+    };
+    let total = paths.iter().map(|p| size(p.as_ref())).sum::<Option<u64>>();
+    Progress::new("reading", total, Unit::Bytes)
 }
 
 /// Makes a batch read with no overlap ([`Sequences::for_each_batch`]) one
@@ -208,7 +222,8 @@ impl Sequences {
     /// copied into place in parallel.
     /// Inside a FASTA sequence line, every byte but the line break is kept,
     /// as FastK reads it: a space or tab breaks k-mers rather than being
-    /// skipped.
+    /// skipped. In a program with a run log (mm-io's `mmio::log`), the
+    /// files' bytes read show on a progress line, "reading".
     ///
     /// Here `lane1.fq.gz` and `lane2.fq.gz` are one sample's reads from two
     /// sequencing lanes (gzipped FASTQ).
@@ -235,16 +250,21 @@ impl Sequences {
     /// # Ok(()) }
     /// ```
     pub fn read_files_with<P: AsRef<Path>>(paths: &[P], opts: &ReadOptions) -> Result<Sequences> {
+        let progress = reading(paths);
         let mut s = Sequences::new();
         for p in paths {
-            s.read_file_with(p.as_ref(), opts, None)?;
+            s.read_file_with(p.as_ref(), opts, None, &progress)?;
         }
+        progress.finish();
         Ok(s)
     }
 
     /// Appends every record of one file.
     pub fn read_file(&mut self, path: impl AsRef<Path>, threads: usize) -> Result<()> {
-        self.read_file_with(path.as_ref(), &ReadOptions { threads, ..Default::default() }, None)
+        let progress = reading(&[path.as_ref()]);
+        self.read_file_with(path.as_ref(), &ReadOptions { threads, ..Default::default() }, None, &progress)?;
+        progress.finish();
+        Ok(())
     }
 
     /// Homopolymer-compresses every sequence in place, as FastK's `-c` does
@@ -295,26 +315,17 @@ impl Sequences {
     /// `opts` says before they are cut, so each batch holds pieces of the
     /// changed sequences.
     ///
-    /// The bases read show on a progress line, "reading", in the run log of
-    /// a program that has one ([`crate::runlog`]).
+    /// The bytes read show on a progress line, "reading" (see [`reading`]).
     pub(crate) fn read_files_batched<P: AsRef<Path>>(paths: &[P], opts: &ReadOptions, b: &mut Batcher) -> Result<Sequences> {
-        let progress = crate::runlog::Progress::new("reading", None, crate::runlog::Unit::Count("bases"));
-        let inner = &mut *b.sink;
-        let mut sink = |s: Sequences, cut: bool| {
-            progress.add(s.bases.len() as u64);
-            inner(s, cut)
-        };
-        let mut c = Batcher { target: b.target, then: b.then, overlap: b.overlap, sink: &mut sink, handed: b.handed };
+        let progress = reading(paths);
         let mut s = Sequences::new();
         for p in paths {
-            s.read_file_with(p.as_ref(), opts, Some(&mut c))?;
-            if s.bases.len() >= c.target {
+            s.read_file_with(p.as_ref(), opts, Some(&mut *b), &progress)?;
+            if s.bases.len() >= b.target {
                 // between files: whole records only
-                s = c.hand_over(s, false).map_err(|e| Error::Input { path: p.as_ref().to_path_buf(), source: e })?;
+                s = b.hand_over(s, false).map_err(|e| Error::Input { path: p.as_ref().to_path_buf(), source: e })?;
             }
         }
-        (b.target, b.handed) = (c.target, c.handed);
-        progress.add(s.bases.len() as u64);
         progress.finish();
         Ok(s)
     }
@@ -414,7 +425,7 @@ impl Sequences {
         res.map_err(E::from)
     }
 
-    fn read_file_with(&mut self, path: &Path, opts: &ReadOptions, batch: Option<&mut Batcher>) -> Result<()> {
+    fn read_file_with(&mut self, path: &Path, opts: &ReadOptions, batch: Option<&mut Batcher>, progress: &Progress) -> Result<()> {
         let input = |e: anyhow::Error| Error::Input { path: path.to_path_buf(), source: e };
         let stdin = path == Path::new("-");
         let size = match stdin {
@@ -429,17 +440,17 @@ impl Sequences {
         let xf = opts.xform();
         // SAM, BAM and CRAM, told by their first bytes (not from stdin)
         if !stdin && let Some(kind) = align::sniff(path).map_err(input)? {
-            return align::read(self, path, kind, threads, opts.reference.as_deref(), xf, batch).map_err(input);
+            return align::read(self, path, kind, threads, opts.reference.as_deref(), xf, batch, progress).map_err(input);
         }
         // in batches even on one thread, so that memory stays bounded
         let res = if (threads > 1 || batch.is_some()) && size.is_none_or(|n| n >= par::MIN_SIZE) {
-            par::read_file(self, path, stdin, size, threads, xf, batch)
+            par::read_file(self, path, stdin, size, threads, xf, batch, progress)
         } else {
             if let Some(n) = size {
                 // a guess that saves regrowing the arena for plain input
                 self.bases.reserve(n as usize);
             }
-            mmft::open_with_threads(path, threads.clamp(1, 8)).and_then(|mut r| self.append(&mut r, xf))
+            progress.opener(threads.clamp(1, 8)).open(path).and_then(|mut r| self.append(&mut r, xf))
         };
         res.map_err(|e| match stdin {
             // a parse error at the start of stdin may be an alignment file

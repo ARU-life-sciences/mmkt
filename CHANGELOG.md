@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- The run log's "reading" line shows the share of the input read, the rate and the time left:
+  it counts the input files' bytes as they are on disk (compressed bytes for gzip, BGZF, zstd,
+  BAM and CRAM), against their total size, where it counted bases with no total. FASTA, FASTQ
+  and SAM are counted as mmft reads them (mmft 0.9.0's `OpenOptions::progress`), BAM and CRAM by
+  how far into the file mmst's reader has got. Reading stdin or a pipe shows the bytes and rate
+  only. `mmkt windows`, and every command that reads sequences, has the line.
 - mmst 0.3.1: BAM is read in batches of 128 KB (were 4 MB), so reading BAM takes less memory;
   `Sequences::for_each_batch` hands BAM over in batches that small or bigger. The library API
   mmkt uses is unchanged. SAM tags are parsed as htslib parses them, so SAM with a tag samtools

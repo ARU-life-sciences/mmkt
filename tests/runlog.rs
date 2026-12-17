@@ -81,6 +81,8 @@ fn run_log() {
     assert!(lines[0].starts_with("#mm {\"tool\":\"mmkt\""), "{log}");
     assert!(lines[1].contains(" [0:00:00] mmkt ") && lines[1].contains(" count · started "), "{log}");
     assert!(log.contains("] --mem ") && log.contains("] counting 21-mers"), "{log}");
+    // reading: the input's bytes, its size on disk
+    assert!(log.contains("] reading done: "), "{log}");
     assert!(lines.last().unwrap().contains("] mmkt done in "), "{log}");
     // ... and without the record under --no-provenance
     let o = mmkt(&d, &["hist", "--peaks", "--log", "run2.log", "r"], &[]);

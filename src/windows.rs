@@ -158,12 +158,20 @@ pub fn windows_files<P: AsRef<Path>>(
     }
     let mut files = inputs.iter();
     let mut reader: Option<(std::path::PathBuf, mmft::Reader)> = None;
+    // the bytes read, on the run log's "reading" line
+    let mut progress = Some(crate::seqs::reading(inputs));
     let next = move || -> Result<Option<(String, Vec<u8>)>> {
         loop {
             if reader.is_none() {
-                let Some(p) = files.next() else { return Ok(None) };
+                let Some(p) = files.next() else {
+                    if let Some(p) = progress.take() {
+                        p.finish();
+                    }
+                    return Ok(None);
+                };
                 let p = p.as_ref();
-                let r = mmft::open_with_threads(p, 4).map_err(|e| Error::Input { path: p.to_path_buf(), source: e })?;
+                let opener = progress.as_ref().map(|g| g.opener(4)).unwrap_or_default();
+                let r = opener.open(p).map_err(|e| Error::Input { path: p.to_path_buf(), source: e })?;
                 reader = Some((p.to_path_buf(), r));
             }
             let (p, r) = reader.as_mut().unwrap();

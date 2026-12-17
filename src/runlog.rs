@@ -6,16 +6,15 @@
 
 /// What a progress line counts.
 #[derive(Clone, Copy, Debug)]
-#[cfg_attr(not(feature = "cli"), allow(dead_code))]
 pub(crate) enum Unit {
     /// Bytes: `4.7 of 12.4 GB · 52 MB/s`.
     Bytes,
-    /// Things named by the noun: `1.21 G bases · 52 M bases/s`.
-    Count(&'static str),
 }
 
 /// A progress line: the work done so far, added from any thread, once per
 /// chunk of work (a batch of reads, a group of bins), never per record.
+/// Clones add to the same line.
+#[derive(Clone)]
 pub(crate) struct Progress {
     #[cfg(feature = "cli")]
     p: mmio::log::Progress,
@@ -27,7 +26,6 @@ impl Progress {
     pub(crate) fn new(label: &str, total: Option<u64>, unit: Unit) -> Progress {
         let unit = match unit {
             Unit::Bytes => mmio::log::Unit::Bytes,
-            Unit::Count(noun) => mmio::log::Unit::Count(noun),
         };
         Progress { p: mmio::log::progress(label, total, unit) }
     }
@@ -41,6 +39,23 @@ impl Progress {
     pub(crate) fn finish(self) {
         self.p.finish();
     }
+
+    /// mmft's options to open an input on `threads` threads, adding the
+    /// bytes read from the file (compressed bytes, for compressed input) to
+    /// this line, each byte once however mmft reads it.
+    pub(crate) fn opener(&self, threads: usize) -> mmft::OpenOptions {
+        let mut o = mmft::OpenOptions::new();
+        o.threads(threads);
+        let p = self.p.clone();
+        o.progress(move |n| p.add(n));
+        o
+    }
+
+    /// The count so far.
+    #[cfg(test)]
+    pub(crate) fn done(&self) -> u64 {
+        self.p.done()
+    }
 }
 
 #[cfg(not(feature = "cli"))]
@@ -53,6 +68,12 @@ impl Progress {
     pub(crate) fn add(&self, _n: u64) {}
 
     pub(crate) fn finish(self) {}
+
+    pub(crate) fn opener(&self, threads: usize) -> mmft::OpenOptions {
+        let mut o = mmft::OpenOptions::new();
+        o.threads(threads);
+        o
+    }
 }
 
 /// A detail (`-v`): `mmkt [0:01:02] MESSAGE`, with `format!` arguments,

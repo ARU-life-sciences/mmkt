@@ -82,13 +82,13 @@ What mmkt is doing goes to stderr, in the form all the mm* tools share (mm-io's 
 ```
 mmkt 0.4.0 count · started 2026-12-14 09:12:40 UTC · 8 threads · reads.fq.gz (12.4 GB)
 mmkt [0:00:00] counting 31-mers
-mmkt [0:01:30] reading 4.70 G bases · 52.1 M bases/s
+mmkt [0:01:30] reading  37% · 4.6 of 12.4 GB · 51 MB/s · about 2m33s left
 mmkt [0:04:02] counting super-mers  61% · 9.1 of 15.0 GB · 120 MB/s · about 50s left
 mmkt [0:05:10] 1.21 G distinct 31-mers, 26.8 G instances: wrote reads.hist, reads.ktab
 mmkt done in 5m10s · CPU 38m14s (7.4 cores) · peak memory 11.8 GB
 ```
 
-Progress lines are redrawn in place on a terminal and come every 30 seconds in a file or pipe, such as an LSF log. The last line gives the time, CPU and peak memory the run took, which is the number to size a job's memory from. `-q` leaves only warnings and errors (and the last line of a run that fails), `-v` adds details such as the settings and the provenance line, and `-vv` adds debug lines. `MM_LOG=quiet`, `verbose` or `debug` sets the level for a whole pipeline or job; a flag on the command line wins. `--log FILE` also writes everything to FILE at the debug level, with clock times, starting with the provenance line. `mmkt compat` keeps FastK's quiet stderr.
+Progress lines are redrawn in place on a terminal and come every 30 seconds in a file or pipe, such as an LSF log. The reading line counts the input files' bytes as they are on disk (compressed bytes for gzip, BGZF, zstd, BAM and CRAM), so it gives the share read and the time left, except from stdin or a pipe. The last line gives the time, CPU and peak memory the run took, which is the number to size a job's memory from. `-q` leaves only warnings and errors (and the last line of a run that fails), `-v` adds details such as the settings and the provenance line, and `-vv` adds debug lines. `MM_LOG=quiet`, `verbose` or `debug` sets the level for a whole pipeline or job; a flag on the command line wins. `--log FILE` also writes everything to FILE at the debug level, with clock times, starting with the provenance line. `mmkt compat` keeps FastK's quiet stderr.
 
 ## K-mers
 
