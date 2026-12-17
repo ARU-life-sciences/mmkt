@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 (Acanthomintha)
 
 - The run log's "reading" line shows the share of the input read, the rate and the time left:
   it counts the input files' bytes as they are on disk (compressed bytes for gzip, BGZF, zstd,
