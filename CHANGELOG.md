@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+- `Table::lookup(&[Kmer])`: the counts of many k-mers in one table, in their order, 0 for those
+  it lacks (asked for by mmhap, to check alleles against a species' read table). The k-mers are
+  sorted and the table's entries read from its files in order with `pread`, not through the
+  memory map, so resident memory grows by about the queries' own (20 bytes a k-mer, 36 above
+  k 32) and 8 MB a thread, however big the table; looking k-mers up one by one with `get` makes
+  it grow towards the table's size (1M k-mers: 5.4 GB). Queries that lie less than 8 MB of
+  entries apart on average read the table through in sequence; sparser ones read only the parts
+  they fall in. On a 28 GB k31 read table on Lustre (3 threads), out of the page cache: 10M
+  k-mers 34-39 s (peak RSS 0.67 GB, the queries included), 100k 24-35 s, 10k 23-29 s, 1k 18 s;
+  cached: 10M 4 s, 100k 3 s, 1k under 0.1 s. Through the memory map the 10M took 184-476 s.
+- `count_matrix` gives a table's pages back once it has read them, for the tables it counts in
+  and for a table used as the k-mer set.
+- `examples/lookupbench.rs` times `Table::lookup`, `get` and `count_matrix` on a big table,
+  out of the page cache (`EVICT=1`) or cached, with the peak RSS.
+
 ## 0.6.0 (Acanthomintha)
 
 - The run log's "reading" line shows the share of the input read, the rate and the time left:

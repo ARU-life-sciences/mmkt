@@ -88,6 +88,8 @@ impl KmerSet<'_> {
             KmerSet::Table(t) => {
                 cs.clear();
                 t.as_fastk().decode_into(from as u64, to as u64, xs, cs);
+                // each chunk of the set is read once: keep RSS down
+                t.as_fastk().release(from as u64, to as u64);
             }
         }
     }
@@ -329,9 +331,10 @@ where
 /// Writes the counts in `t` of the sorted k-mers `xs` into column `col` of
 /// the row-major `rows` (`n` columns); returns how many it holds. Decodes
 /// the table over the k-mers' range when that holds at most 16 entries per
-/// k-mer, and searches it per k-mer otherwise.
+/// k-mer, and searches it per k-mer otherwise; then gives the range's pages
+/// back, as callers go through a table in order and do not come back.
 #[allow(clippy::too_many_arguments)]
-fn lookup<C: Code>(t: &FastkTable, k: usize, xs: &[C], col: usize, n: usize, rows: &mut [u16], ks: &mut Vec<C>, cs: &mut Vec<u16>) -> u64 {
+pub(crate) fn lookup<C: Code>(t: &FastkTable, k: usize, xs: &[C], col: usize, n: usize, rows: &mut [u16], ks: &mut Vec<C>, cs: &mut Vec<u16>) -> u64 {
     let (Some(&first), Some(&last)) = (xs.first(), xs.last()) else { return 0 };
     let lo = t.lower_bound(first);
     let hi = if last >= C::mask(k) { t.len() } else { t.lower_bound(last + C::from_u64(1)) };
@@ -357,6 +360,7 @@ fn lookup<C: Code>(t: &FastkTable, k: usize, xs: &[C], col: usize, n: usize, row
             found += (c > 0) as u64;
         }
     }
+    t.release(lo, hi);
     found
 }
 

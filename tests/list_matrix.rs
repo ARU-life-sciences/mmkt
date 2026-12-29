@@ -138,6 +138,47 @@ fn matrix_matches_lookups() {
     }
 }
 
+/// `Table::lookup` gives what `Table::get` gives each k-mer, in the
+/// queries' order: k-mers of the table in either orientation, repeated,
+/// absent ones, few (searched) and many (decoded), k on both sides of 32,
+/// and an empty table; a k-mer of another length is an error.
+#[test]
+fn lookup_matches_get() {
+    for (k, seed) in [(17, 21u64), (32, 22), (40, 23)] {
+        let d = dir(&format!("lookup{k}"));
+        let mut r = Rng(seed);
+        let seqs = [r.dna(200_000), r.dna(3_000).repeat(4)];
+        Counter::new(k).unwrap().threads(2).count_seqs(seqs.iter().map(|s| s.as_bytes())).unwrap().write_table(d.join("t"), &TableOptions { parts: 3, ..Default::default() }).unwrap();
+        let t = Table::open(d.join("t")).unwrap();
+        Counter::new(k).unwrap().count_seqs(Vec::<String>::new().iter().map(|s| s.as_bytes())).unwrap().write_table(d.join("e"), &TableOptions::default()).unwrap();
+        let e = Table::open(d.join("e")).unwrap();
+        let pick = |r: &mut Rng| -> Kmer {
+            match r.next() % 4 {
+                0 => Kmer::from_bytes(r.dna(k).as_bytes()).unwrap(),
+                1 => t.entry((r.next() % t.len() as u64) as usize).unwrap().0.reverse_complement(),
+                _ => t.entry((r.next() % t.len() as u64) as usize).unwrap().0,
+            }
+        };
+        let few: Vec<Kmer> = (0..300).map(|_| pick(&mut r)).collect();
+        let mut many: Vec<Kmer> = t.iter().map(|(x, _)| x).chain(few.iter().copied()).collect();
+        many.extend((0..50_000).map(|_| pick(&mut r)));
+        for i in (1..many.len()).rev() {
+            many.swap(i, (r.next() % (i as u64 + 1)) as usize);
+        }
+        for q in [&few, &many] {
+            let want: Vec<u16> = q.iter().map(|&x| t.get(x).unwrap_or(0)).collect();
+            let got = t.lookup(q).unwrap();
+            let bad = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+            assert!(got.len() == want.len() && bad == 0, "k = {k}, {} k-mers: {bad} differ", q.len());
+            assert!(want.iter().any(|&c| c > 0) && want.contains(&0), "k = {k}: the queries should hold present and absent k-mers");
+            assert!(e.lookup(q).unwrap().iter().all(|&c| c == 0));
+        }
+        assert!(t.lookup(&[]).unwrap().is_empty());
+        let other = Kmer::from_bytes(r.dna(k + 1).as_bytes()).unwrap();
+        assert!(t.lookup(&[few[0], other]).is_err());
+    }
+}
+
 /// Reads with Ns, other letters, lower case, records shorter than k, a
 /// run of 40,000 As (past the 32,767 cap) and repeats, in a FASTA and a
 /// FASTQ file read as one set.
