@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.0 (Linanthus)
 
 - `Table::lookup(&[Kmer])`: the counts of many k-mers in one table, in their order, 0 for those
   it lacks (asked for by mmhap, to check alleles against a species' read table). The k-mers are
