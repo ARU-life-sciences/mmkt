@@ -460,6 +460,15 @@ empty.fa, onlyN.fa, short.fa, ml.fq, hi.fa, long.fa (all < 4 KB).
   With 2 or 3, mmkt matches Logex 'A |+ B'. Fastmerge also crashed (segfault) once and
   reported "Could not write to file ..., out of disk space?" on quota-free Lustre in a
   few runs of bench/compare_merge.sh with 3 sources (not investigated).
+- *In ToL's tables* (all 7,094 read tables opened with mmkt 0.8.0, 2026-12-30): 1,063 have
+  misplaced entries (6,438 mended). By the read sets their fastk.fofn lists: 263 of 294 with 2,
+  99 of 104 with 3, 0 of 1,860 with 1, 0 of 115 with 4 or more, and 701 of the 4,713 with no
+  fofn (so a count by fofn, 282 in 0.8.0's notes, misses most). Effect seen: MerquryFK's
+  completeness misses up to 6 solid k-mers (daAchPtar1, lcPonCord1; FastK's Logex on the same
+  inputs gives MerquryFK's number, mmkt's combine mmkt's). Six more tables, all 16 parts from
+  2021-07, are refused: five hold only adjacent duplicates (one k-mer in consecutive entries,
+  its count split; mCerEla1 has 140, poly-A 20 times), fDanRer4 also 9 entries out of order.
+  Two (ilMimTili1, uyRhoBalt1) have a part whose size disagrees with its header: damaged files.
 
 ### FK-35..FK-42 Found by differential fuzzing (2026-12-02)
 Details and run counts in notes/fuzz_report.md; repros in bench/fuzz/repro/fastk_bugs/. In each,

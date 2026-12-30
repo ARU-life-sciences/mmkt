@@ -13,6 +13,12 @@
   synthetic diploid data with errors, gaps, soft-masking, IUPAC bases, short, all-N and empty
   records, at k 21 and 31, with one and two assemblies (bench/validate/comp_golden.sh).
   Library: `mmkt::comp` (`comp_files`, `open_reads`, `solid_threshold`, `assembly_name`, `qv`).
+- Correction to 0.8.0's note on FK-34: the count of affected ToL tables came from the read sets
+  their fastk.fofn lists, and most tables have no fofn. Opening all 7,094 ToL read tables finds
+  1,063 with misplaced entries (6,438 in all), 701 of them with no fofn; none of those listing
+  one read set or four or more. Six others, all from 2021, are still refused: five hold one
+  k-mer in consecutive entries with its count split, which Fastmerge's misplacement does not
+  explain.
 - FastK bug FK-48: FastK 1.2 reads the line after an empty FASTA record's header as sequence,
   even when it is the next header, so the two records become one (fixed in FastK after 1.2, in
   commit 059ec64). mmkt reads an empty record as an empty sequence, as FastK now does. So on an

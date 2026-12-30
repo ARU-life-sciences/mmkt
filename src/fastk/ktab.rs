@@ -301,9 +301,9 @@ impl FastkTable {
     /// of order where it is, before the first one out of order one place
     /// earlier, where X's bits below the prefix fit; at its second entry if
     /// it has one, which is then read as one with it, their counts added
-    /// (capped at 32767). In ToL's 284 tables merged from 2 or 3 read sets
-    /// (2026-12), 1,713 of 2,272 parts start with such an X, its place a few
-    /// entries on, in one part 131 entries and three prefixes on. An X whose
+    /// (capped at 32767). Of ToL's 7,094 read tables (scanned 2026-12-30),
+    /// 1,063 hold such X's, 6,438 in all, usually at a part's start, its place a
+    /// few entries on, in one part 131 entries and three prefixes on. An X whose
     /// place is in a later prefix may show only where a prefix's first two
     /// entries are out of order, or not at all; if not within the first 256
     /// entries, the part is read as it is (and a few k-mers there with the
