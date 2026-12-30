@@ -88,6 +88,19 @@ pub struct FastkTable {
     part_paths: Vec<PathBuf>,
     /// `starts[p]` = ordinal of the first entry of part p; last = total.
     starts: Vec<u64>,
+    /// Entries Fastmerge misplaced (FastK bug FK-34), mended in memory (see
+    /// [`FastkTable::find_misplaced`]); empty for a sound table.
+    mends: Vec<Mend>,
+}
+
+/// Entries that read otherwise than the files hold them: entries `at..`
+/// are `bytes` (whole entries), and `drop`, if any, is the second of two
+/// equal entries among them, which streams skip.
+#[derive(Debug)]
+struct Mend {
+    at: u64,
+    bytes: Vec<u8>,
+    drop: Option<u64>,
 }
 
 /// The stub, mapped: 16 header bytes, then the cumulative index as
@@ -135,9 +148,25 @@ fn non_decreasing(ix: &[u64]) -> bool {
 impl FastkTable {
     /// Opens `<path>.ktab` (the `.ktab` may be left off) and its hidden
     /// parts, checking their sizes and the index.
+    ///
+    /// A table FastK's Fastmerge made from 2 or 3 tables starts each part
+    /// with an entry out of order (FastK bug FK-34): it is moved to its
+    /// place in memory, its count added to an equal entry's, so the table
+    /// reads as it should ([`FastkTable::find_misplaced`]).
     pub fn open(path: impl AsRef<Path>) -> Result<FastkTable> {
+        Self::open_with(path.as_ref(), true)
+    }
+
+    /// Opens a table as its files hold it, without mending entries
+    /// Fastmerge misplaced ([`FastkTable::open`]): for printing it as Tabex
+    /// does.
+    pub fn open_as_stored(path: impl AsRef<Path>) -> Result<FastkTable> {
+        Self::open_with(path.as_ref(), false)
+    }
+
+    fn open_with(path: &Path, mend: bool) -> Result<FastkTable> {
         let mut ph = crate::scatter::Phases::new();
-        let (dir, root) = split_name(path.as_ref(), "ktab");
+        let (dir, root) = split_name(path, "ktab");
         let stub = dir.join(format!("{root}.ktab"));
         let sf = File::open(&stub).at(&stub)?;
         let slen = sf.metadata().at(&stub)?.len();
@@ -222,7 +251,7 @@ impl FastkTable {
             return Err(Error::format(&stub, "index is not monotone"));
         }
         ph.mark("o:check");
-        Ok(FastkTable {
+        let mut t = FastkTable {
             path: stub,
             k,
             min_count: min_count.max(0) as u32,
@@ -235,7 +264,190 @@ impl FastkTable {
             files,
             part_paths,
             starts,
-        })
+            mends: Vec::new(),
+        };
+        if mend {
+            t.mend_misplaced()?;
+        }
+        Ok(t)
+    }
+
+    /// How many entries were out of order in the files, and are read in
+    /// their places ([`FastkTable::open`]).
+    pub fn mended(&self) -> usize {
+        self.mends.len()
+    }
+
+    /// The part holding entry `i`.
+    #[inline]
+    fn part_of(&self, i: u64) -> usize {
+        self.starts.partition_point(|&s| s <= i) - 1
+    }
+
+    /// Finds the entries Fastmerge misplaced, and how they read in their
+    /// places. With 2 or 3 source tables, FastK's Fastmerge (whose heap is
+    /// built only for more, Fastmerge.c:303) starts each thread's output, a
+    /// part of the table, with X, the first k-mer of the first source in the
+    /// thread's range, whatever the others hold before it, and without adding
+    /// it to an equal k-mer of theirs, which follows in its place as a second
+    /// entry. The index counts X in its own prefix, so the entries from X's
+    /// to its place are one place late: X shows out of order if it is not
+    /// below the next entry, and where its place is in a later prefix, so
+    /// may the first entry of each prefix up to it (which holds the last of
+    /// the prefix before).
+    ///
+    /// X's place is where the entries before it read in order one place
+    /// earlier, and those after it where they are: after the last entry out
+    /// of order where it is, before the first one out of order one place
+    /// earlier, where X's bits below the prefix fit; at its second entry if
+    /// it has one, which is then read as one with it, their counts added
+    /// (capped at 32767). In ToL's 284 tables merged from 2 or 3 read sets
+    /// (2026-12), 1,713 of 2,272 parts start with such an X, its place a few
+    /// entries on, in one part 131 entries and three prefixes on. An X whose
+    /// place is in a later prefix may show only where a prefix's first two
+    /// entries are out of order, or not at all; if not within the first 256
+    /// entries, the part is read as it is (and a few k-mers there with the
+    /// wrong prefix, as FastK reads them). Errors where entries are out of
+    /// order otherwise.
+    fn find_misplaced<C: Code>(&self) -> Result<Vec<Mend>> {
+        // entries read at a part's start to look for X, then to place it
+        const PEEK: u64 = 256;
+        const WINDOW: u64 = 1 << 16;
+        let (eb, hb) = (self.ebyte, self.hbyte);
+        // a code's bits below its index prefix
+        let sb = 8 * hb as u32 - self.pad();
+        let low = |x: C| if sb >= C::BITS { x } else { x & !(!C::default() << sb) };
+        let bad = |what: String| {
+            Error::format(&self.path, format!("{what}, not as FastK's Fastmerge misplaces entries (bug FK-34): the table cannot be read reliably"))
+        };
+        let mut mends = Vec::new();
+        let (mut ks, mut cs) = (Vec::new(), Vec::new());
+        for p in 0..self.parts.len() {
+            let (s, e) = (self.starts[p], self.starts[p + 1]);
+            ks.clear();
+            cs.clear();
+            self.decode_into::<C>(s, e.min(s + PEEK), &mut ks, &mut cs);
+            if ks.windows(2).all(|w| w[0] < w[1]) {
+                continue;
+            }
+            ks.clear();
+            cs.clear();
+            self.decode_into::<C>(s, e.min(s + WINDOW), &mut ks, &mut cs);
+            let n = ks.len();
+            let high = |t: usize| ks[t] ^ low(ks[t]);
+            // entry s + t if those from s + 1 on are one place late
+            let late = |t: usize| high(t) | low(ks[t + 1]);
+            // X at s + j
+            let at = |j: usize| high(j) | low(ks[0]);
+            // after the last entry out of order where it is (which, but X,
+            // must be the first of its prefix)
+            let mut first = 0;
+            for t in (0..n - 1).filter(|&t| ks[t] >= ks[t + 1]) {
+                if t > 0 && high(t) == high(t - 1) {
+                    return Err(bad(format!("entries {} and {} are out of order", s + t as u64, s + t as u64 + 1)));
+                }
+                first = t;
+            }
+            // before the first out of order one place earlier
+            let last = (0..n.saturating_sub(2)).find(|&t| late(t) >= late(t + 1)).map_or(n - 1, |t| t + 1);
+            let last = last.min(if s + n as u64 == e { n - 1 } else { n - 2 });
+            let fits = |j: usize| (j == 0 || late(j - 1) < at(j)) && (j + 1 == n || at(j) <= ks[j + 1]);
+            let second = |j: usize| j + 1 < n && ks[j + 1] == at(j);
+            let mut place = None;
+            for j in (first..=last).filter(|&j| fits(j)) {
+                if second(j) {
+                    place = Some(j);
+                    break;
+                }
+                place.get_or_insert(j);
+            }
+            let Some(j) = place else {
+                return Err(bad(format!("entry {s} is out of order, with no place")));
+            };
+            if j == 0 && !second(0) {
+                continue;
+            }
+            // entries s..s+j one place earlier, then X (and its second)
+            let raw = |t: usize| {
+                let off = PART_HEADER + t * eb;
+                &self.parts[p][off..off + eb]
+            };
+            let mut bytes = Vec::with_capacity((j + 2) * eb);
+            for t in 1..=j {
+                bytes.extend_from_slice(raw(t));
+            }
+            let mut x = raw(0).to_vec();
+            let drop = second(j).then(|| {
+                let c = (cs[0] as u32 + cs[j + 1] as u32).min(crate::MAX_COUNT as u32) as u16;
+                x[hb..].copy_from_slice(&c.to_le_bytes());
+                bytes.extend_from_slice(&x);
+                s + j as u64 + 1
+            });
+            bytes.extend_from_slice(&x);
+            mends.push(Mend { at: s, bytes, drop });
+        }
+        Ok(mends)
+    }
+
+    /// Mends the entries Fastmerge misplaced ([`find_misplaced`](Self::find_misplaced)):
+    /// each part holding one is mapped privately (copy on write) with the
+    /// mended bytes written in, so every reader of the mappings sees them,
+    /// and `pread` readers write them over what they read ([`patch`](Self::patch)).
+    fn mend_misplaced(&mut self) -> Result<()> {
+        let mends = with_code!(self.k, C => self.find_misplaced::<C>())?;
+        for p in 0..self.parts.len() {
+            let mine: Vec<&Mend> = mends.iter().filter(|m| self.part_of(m.at) == p).collect();
+            if mine.is_empty() {
+                continue;
+            }
+            let pp = &self.part_paths[p];
+            // SAFETY: a private mapping of the part, as the read-only one;
+            // writes to it stay in this process
+            let mut m = unsafe { memmap2::MmapOptions::new().map_copy(&self.files[p]) }.at(pp)?;
+            for d in mine {
+                let off = PART_HEADER + (d.at - self.starts[p]) as usize * self.ebyte;
+                m[off..off + d.bytes.len()].copy_from_slice(&d.bytes);
+            }
+            let m = m.make_read_only().at(pp)?;
+            #[cfg(unix)]
+            let _ = m.advise(memmap2::Advice::Sequential);
+            self.parts[p] = m;
+        }
+        if !mends.is_empty() {
+            crate::runlog::detail!("{}: {} entries out of order (FastK bug FK-34), read in their places", self.path.display(), mends.len());
+        }
+        self.mends = mends;
+        Ok(())
+    }
+
+    /// Writes the mended bytes over `dst`, the bytes of entries `from..` as
+    /// the files hold them.
+    #[inline]
+    fn patch(&self, from: u64, dst: &mut [u8]) {
+        if self.mends.is_empty() {
+            return;
+        }
+        let eb = self.ebyte as u64;
+        let to = from + dst.len() as u64 / eb;
+        for m in &self.mends {
+            let (ma, mb) = (m.at, m.at + m.bytes.len() as u64 / eb);
+            let (a, b) = (ma.max(from), mb.min(to));
+            if a < b {
+                dst[((a - from) * eb) as usize..((b - from) * eb) as usize]
+                    .copy_from_slice(&m.bytes[((a - ma) * eb) as usize..((b - ma) * eb) as usize]);
+            }
+        }
+    }
+
+    /// The first entry from `i` on that streams skip, or `u64::MAX`.
+    #[inline]
+    fn next_drop(&self, i: u64) -> u64 {
+        self.mends.iter().filter_map(|m| m.drop).find(|&d| d >= i).unwrap_or(u64::MAX)
+    }
+
+    /// How many entries before entry `i` streams skip.
+    pub(crate) fn dropped_before(&self, i: u64) -> u64 {
+        self.mends.iter().filter_map(|m| m.drop).filter(|&d| d < i).count() as u64
     }
 
     /// Stub path.
@@ -363,9 +575,11 @@ impl FastkTable {
         self.index.get().partition_point(|&c| c <= i)
     }
 
-    /// Appends entries `from..to` (k-mer codes, counts) to `ks` and `cs`.
+    /// Appends entries `from..to` (k-mer codes, counts) to `ks` and `cs`,
+    /// but those streams skip (in a mended table, [`find_misplaced`](Self::find_misplaced)).
     pub(crate) fn decode_into<C: Code>(&self, from: u64, to: u64, ks: &mut Vec<C>, cs: &mut Vec<u16>) {
         let to = to.min(self.len());
+        let base = ks.len();
         let mut i = from;
         let mut prefix = self.index.get().partition_point(|&c| c <= i);
         while i < to {
@@ -375,6 +589,12 @@ impl FastkTable {
             // a whole code at a time up to the last entry
             self.decode_entries(&map[a..map.len().min(b + C::BYTES)], (end - i) as usize, i, &mut prefix, ks, cs);
             i = end;
+        }
+        // (from the back, so the positions before stay put)
+        for d in self.mends.iter().rev().filter_map(|m| m.drop).filter(|&d| (from..to).contains(&d)) {
+            let at = base + (d - from) as usize;
+            ks.remove(at);
+            cs.remove(at);
         }
     }
 
@@ -622,12 +842,35 @@ impl FastkTable {
             let a = (p0 + PART_HEADER + (i - base) as usize * self.ebyte).next_multiple_of(PAGE);
             let b = (p0 + PART_HEADER + (end - base) as usize * self.ebyte) & !(PAGE - 1);
             if b > a {
-                // SAFETY: whole pages inside this read-only file mapping;
-                // they are re-read from the file if touched again.
-                unsafe { libc::madvise(a as *mut libc::c_void, b - a, libc::MADV_DONTNEED) };
+                self.drop_pages(part, a, b);
             }
             i = end;
         }
+    }
+
+    /// `madvise(MADV_DONTNEED)` of the pages `a..b` (addresses) of part
+    /// `part`, but those holding mended entries: in the part's private
+    /// mapping, they would go back to the file's bytes.
+    fn drop_pages(&self, part: usize, mut a: usize, b: usize) {
+        const PAGE: usize = 4096;
+        let advise = |a: usize, b: usize| {
+            if b > a {
+                // SAFETY: whole pages inside this read-only file mapping;
+                // they are re-read from the file if touched again (none
+                // written in a private mapping: those are left alone)
+                unsafe { libc::madvise(a as *mut libc::c_void, b - a, libc::MADV_DONTNEED) };
+            }
+        };
+        let p0 = self.parts[part].as_ptr() as usize + PART_HEADER;
+        for m in self.mends.iter().filter(|m| self.part_of(m.at) == part) {
+            let at = p0 + (m.at - self.starts[part]) as usize * self.ebyte;
+            let (ma, mb) = (at & !(PAGE - 1), (at + m.bytes.len()).next_multiple_of(PAGE));
+            if mb > a && ma < b {
+                advise(a, ma);
+                a = mb;
+            }
+        }
+        advise(a, b);
     }
 
     /// Count of a k-mer given as its 2-bit code; 0 if it is not in the table.
@@ -670,16 +913,25 @@ impl FastkTable {
             .starts
             .partition_point(|&s| s <= from)
             .saturating_sub(1);
-        (from..to).map(move |i| {
-            while self.index.get()[prefix as usize] <= i {
-                prefix += 1;
-            }
-            while self.starts[part + 1] <= i {
-                part += 1;
-            }
-            let (s, c) = self.suffix_at::<C>(part, i - self.starts[part]);
-            (self.assemble(prefix, s), c)
-        })
+        let mut drop = self.next_drop(from);
+        (from..to)
+            .filter(move |&i| {
+                if i == drop {
+                    drop = self.next_drop(i + 1);
+                    return false;
+                }
+                true
+            })
+            .map(move |i| {
+                while self.index.get()[prefix as usize] <= i {
+                    prefix += 1;
+                }
+                while self.starts[part + 1] <= i {
+                    part += 1;
+                }
+                let (s, c) = self.suffix_at::<C>(part, i - self.starts[part]);
+                (self.assemble(prefix, s), c)
+            })
     }
 }
 
@@ -733,6 +985,7 @@ impl<'a> EntryReader<'a> {
             if self.files[part].read_exact_at(d, off as u64).is_err() {
                 d.copy_from_slice(&t.parts[part][off..off + len]);
             }
+            t.patch(i, d);
             at += len;
             i = end;
         }
@@ -763,6 +1016,9 @@ pub(crate) struct Stream<'a, C> {
     /// With [`Stream::own_files`], the stream's own descriptors of the
     /// parts, opened when first read (else empty: the table's are read)
     own: Vec<Option<File>>,
+    /// The next entry from `idx` on to skip (a mended table's second copy of
+    /// an entry, [`FastkTable::find_misplaced`]), or `u64::MAX`.
+    drop: u64,
 }
 
 /// Whether streams read the mappings (`MMKT_STREAM=mmap`) instead of
@@ -800,6 +1056,7 @@ impl<'a, C: Code> Stream<'a, C> {
             prefix: 0,
             buf: Vec::new(),
             own: Vec::new(),
+            drop: u64::MAX,
         };
         c.reset(from, to);
         c
@@ -827,6 +1084,8 @@ impl<'a, C: Code> Stream<'a, C> {
             self.buf = vec![0u8; need];
         }
         self.refill();
+        self.drop = t.next_drop(self.idx);
+        self.skip_drop();
     }
 
     fn refill(&mut self) {
@@ -849,6 +1108,7 @@ impl<'a, C: Code> Stream<'a, C> {
                 None => &t.files[part],
             };
             if !self.buf.is_empty() && read_at(file, &mut self.buf[..b - a], a as u64) {
+                t.patch(i, &mut self.buf[..b - a]);
                 // the TAIL bytes after the block's may be stale: the
                 // decoder only shifts them out
                 t.decode_entries(&self.buf[..b - a + TAIL], n, i, &mut self.prefix, &mut self.ks, &mut self.cs);
@@ -875,10 +1135,27 @@ impl<'a, C: Code> Stream<'a, C> {
 
     #[inline]
     pub fn advance(&mut self) {
+        self.step();
+        self.skip_drop();
+    }
+
+    #[inline]
+    fn step(&mut self) {
         self.pos += 1;
         self.idx += 1;
         if self.pos == self.ks.len() && self.idx < self.end {
             self.refill();
+        }
+    }
+
+    /// Steps over the head if it is an entry to skip.
+    #[inline]
+    fn skip_drop(&mut self) {
+        if self.idx == self.drop {
+            if self.idx < self.end {
+                self.step();
+            }
+            self.drop = self.tab.next_drop(self.idx);
         }
     }
 }
@@ -1787,6 +2064,206 @@ mod tests {
         }
         for (k, n) in [(33usize, 3000usize), (39, 300_000), (40, 1), (40, 5000), (48, 0), (63, 2000), (64, 300_000)] {
             check_stream::<u128>(&dir, k, n, &mut r);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Damage to a part as FastK's Fastmerge does it to a table merged from
+    /// 2 or 3 (FK-34): its first entry is one from further on, `Move(m)`
+    /// moving entry m of the part there, `Split(m, a, b)` putting there a
+    /// copy of it with count a and leaving b to the one in place. And
+    /// damage Fastmerge does not do: `Swap(m)` swaps entries m and m + 1.
+    enum Damage {
+        Clean,
+        Move(usize),
+        Split(usize, u16, u16),
+        Swap(usize),
+    }
+
+    /// Writes the table `sound` to `out` with each part damaged as `plan`
+    /// says; gives the counts it should read with, one per entry of `sound`.
+    fn damage(sound: &Path, out: &Path, plan: &[Damage]) -> Vec<u16> {
+        let t = FastkTable::open_as_stored(sound).unwrap();
+        let (parts, eb) = (t.parts.len(), t.ebyte);
+        let files = read_all(sound, parts);
+        let mut index: Vec<u64> = files[0][16..].chunks(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect();
+        let mut want: Vec<u16> = t.range::<u64>(0, t.len()).map(|(_, c)| c).collect();
+        let mut written = Vec::new();
+        for (p, d) in plan.iter().enumerate() {
+            let body = &files[p + 1][PART_HEADER..];
+            let e = |i: usize| &body[i * eb..(i + 1) * eb];
+            let s = t.starts[p] as usize;
+            let mut new = Vec::with_capacity(body.len() + eb);
+            match *d {
+                Damage::Clean => new.extend_from_slice(body),
+                Damage::Swap(m) => {
+                    new.extend_from_slice(&body[..m * eb]);
+                    new.extend_from_slice(e(m + 1));
+                    new.extend_from_slice(e(m));
+                    new.extend_from_slice(&body[(m + 2) * eb..]);
+                }
+                Damage::Move(m) => {
+                    new.extend_from_slice(e(m));
+                    new.extend_from_slice(&body[..m * eb]);
+                    new.extend_from_slice(&body[(m + 1) * eb..]);
+                }
+                Damage::Split(m, a, b) => {
+                    let with = |c: u16| {
+                        let mut x = e(m).to_vec();
+                        x[eb - 2..].copy_from_slice(&c.to_le_bytes());
+                        x
+                    };
+                    new.extend_from_slice(&with(a));
+                    new.extend_from_slice(&body[..m * eb]);
+                    new.extend_from_slice(&with(b));
+                    new.extend_from_slice(&body[(m + 1) * eb..]);
+                    want[s + m] = (a as u32 + b as u32).min(crate::MAX_COUNT as u32) as u16;
+                    // (the index counts the copy in its own prefix)
+                    for x in &mut index[t.prefix_at((s + m) as u64)..] {
+                        *x += 1;
+                    }
+                }
+            }
+            let mut f = files[p + 1][..PART_HEADER].to_vec();
+            f[4..12].copy_from_slice(&((new.len() / eb) as i64).to_le_bytes());
+            f.extend_from_slice(&new);
+            written.push(f);
+        }
+        let mut stub = files[0][..16].to_vec();
+        stub.extend(index.iter().flat_map(|x| x.to_le_bytes()));
+        let (sp, hidden) = ktab_paths(out, parts);
+        std::fs::write(sp, stub).unwrap();
+        for (h, f) in hidden.iter().zip(written) {
+            std::fs::write(h, f).unwrap();
+        }
+        want
+    }
+
+    /// A table whose parts start with an entry out of order, as FastK's
+    /// Fastmerge writes them from 2 or 3 tables (FK-34; as in ToL's tables
+    /// daAchPtar1 and gfRusVeri1, a k-mer split in two at the start of a
+    /// part, 32767 + 32767 or 1038 + 1043; as in xbLimBalt2, one whose
+    /// place is prefixes on), reads as the sound table with the split counts
+    /// added, every way it is read; as stored, as it is.
+    #[test]
+    fn mends_entries_fastmerge_misplaced() {
+        let dir = test_dir("ktab-fk34");
+        let mut r = Lcg(34);
+        let k = 31;
+        let parts = 7;
+        // index prefixes of 1 byte (long runs of a prefix), then of 2
+        for n in [20_000usize, 300_000] {
+            let (ks, cs) = table::<u64>(k, n, &mut r);
+            let all = wide(&ks);
+            let sound = dir.join("sound");
+            write_ktab(&sound, k, &[Piece { base: 0u64, keys: Keys::U128(&all), counts: &cs }], 1, parts).unwrap();
+            let st = FastkTable::open(&sound).unwrap();
+            assert_eq!(st.mended(), 0);
+            // how far on, up to `most`, part p's first prefix runs in it
+            let run = |p: usize, most: usize| {
+                let s = st.starts[p];
+                (1..=most as u64).take_while(|&m| s + m < st.starts[p + 1] && st.prefix_at(s + m) == st.prefix_at(s)).last().map(|m| m as usize)
+            };
+            // bits below the index prefix
+            let suffix = |i: u64| st.entry::<u64>(i).0 & !(u64::MAX << (8 * st.hbyte as u32 - st.pad()));
+            // an entry from two prefixes on from part p's first, in it, that
+            // shows out of order there (else that may not show at all)
+            let later = |p: usize| {
+                let next = |i: u64| st.index.get()[st.prefix_at(i)];
+                let s = st.starts[p];
+                (next(next(s)) + 1..st.starts[p + 1].min(next(next(s)) + 64)).find(|&i| suffix(i) >= suffix(s)).map(|i| (i - s) as usize)
+            };
+            let plan: Vec<Damage> = (0..parts)
+                .map(|p| match p {
+                    0 => Damage::Clean,
+                    1 => run(p, 3).map_or(Damage::Clean, Damage::Move),
+                    2 => Damage::Split(0, 32767, 32767),
+                    3 => run(p, 2).map_or(Damage::Split(0, 5, 9), |m| Damage::Split(m, 5, 9)),
+                    // to the end of its prefix, or of the part: nothing after
+                    // it in its prefix there
+                    4 => run(p, 1000).map_or(Damage::Clean, Damage::Move),
+                    5 => Damage::Split(0, 1038, 1043),
+                    _ => Damage::Split(later(p).expect("an entry prefixes on"), 1, 21),
+                })
+                .collect();
+            let damaged = plan.iter().filter(|d| !matches!(d, Damage::Clean)).count();
+            assert!(damaged >= 5);
+            let dam = dir.join("damaged");
+            let want_cs = damage(&sound, &dam, &plan);
+            let want: Vec<(u64, u16)> = ks.iter().copied().zip(want_cs.iter().copied()).collect();
+            let tag = format!("n={n}");
+
+            let stored = FastkTable::open_as_stored(&dam).unwrap();
+            assert_eq!(stored.mended(), 0, "{tag}");
+            assert!(!stored.range::<u64>(0, stored.len()).eq(want.iter().copied()), "{tag}");
+
+            let t = FastkTable::open(&dam).unwrap();
+            assert_eq!(t.mended(), damaged, "{tag}");
+            // streams, cut at and around every entry skipped and part start
+            let mut cuts: Vec<u64> = t.mends.iter().filter_map(|m| m.drop).flat_map(|d| [d - 1, d, d + 1]).chain(t.starts.iter().copied()).collect();
+            cuts.push(0);
+            cuts.retain(|&c| c <= t.len());
+            cuts.sort_unstable();
+            cuts.dedup();
+            let mut got = Vec::new();
+            for w in cuts.windows(2) {
+                let mut s = Stream::<u64>::new(&t, w[0], w[1]);
+                while s.live() {
+                    got.push(s.head());
+                    s.advance();
+                }
+            }
+            assert!(got == want, "{tag} streams");
+            // through the mappings
+            let (mut dk, mut dc) = (Vec::new(), Vec::new());
+            for w in cuts.windows(2) {
+                t.decode_into::<u64>(w[0], w[1], &mut dk, &mut dc);
+            }
+            assert!(dk.iter().copied().zip(dc.iter().copied()).eq(want.iter().copied()), "{tag} decode_into");
+            assert!(t.range::<u64>(0, t.len()).eq(want.iter().copied()), "{tag} range");
+            // pages given back: the mended ones stay mended
+            t.release(0, t.len());
+            assert!(t.range::<u64>(0, t.len()).eq(want.iter().copied()), "{tag} range after release");
+            // searches, through the mappings and with pread
+            for &(x, c) in &want {
+                assert_eq!(t.count_bits(x), c, "{tag} count_bits");
+            }
+            // (lookup takes either orientation: the canonical k-mers)
+            let (kmers, counts): (Vec<crate::Kmer>, Vec<u16>) = want
+                .iter()
+                .map(|&(x, c)| (crate::Kmer::from_bits(x as u128, k), c))
+                .filter(|(x, _)| x.canonical() == *x)
+                .unzip();
+            assert!(kmers.len() > n / 4);
+            assert!(crate::Table::open(&dam).unwrap().lookup(&kmers).unwrap() == counts, "{tag} lookup");
+            // a table written from it is sound: the one of `want`
+            let (fixed, good) = (dir.join("fixed"), dir.join("good"));
+            write_kept(&t, &fixed, 1, parts, 0).unwrap();
+            write_ktab(&good, k, &[Piece { base: 0u64, keys: Keys::U128(&all), counts: &want_cs }], 1, parts).unwrap();
+            assert!(read_all(&fixed, parts) == read_all(&good, parts), "{tag} write_kept");
+
+            // an entry of the next prefix at a part's start: the entries of
+            // its prefix shift, the first of the next holding the last of
+            // its; placed where that shows, that prefix's first two out of
+            // order
+            let shift = (0..parts).find_map(|p| {
+                let s = st.starts[p];
+                let pe = st.index.get()[st.prefix_at(s)];
+                (pe > s && pe + 1 < st.starts[p + 1] && st.prefix_at(pe) == st.prefix_at(pe + 1) && suffix(pe - 1) >= suffix(pe + 1)).then_some((p, (pe - s) as usize))
+            });
+            let (p, m) = shift.expect("a part to shift");
+            let shifted = dir.join("shifted");
+            damage(&sound, &shifted, &(0..parts).map(|q| if q == p { Damage::Move(m) } else { Damage::Clean }).collect::<Vec<_>>());
+            let t = FastkTable::open(&shifted).unwrap();
+            assert_eq!(t.mended(), 1, "{tag} shifted");
+            assert!(t.range::<u64>(0, t.len()).eq(ks.iter().copied().zip(cs.iter().copied())), "{tag} shifted");
+            // entries out of order otherwise: refused
+            let p = (0..parts).find(|&p| run(p, 2) == Some(2)).expect("a long prefix");
+            let bad = dir.join("swapped");
+            damage(&sound, &bad, &(0..parts).map(|q| if q == p { Damage::Swap(1) } else { Damage::Clean }).collect::<Vec<_>>());
+            let e = FastkTable::open(&bad).err().expect("refused").to_string();
+            assert!(e.contains("not as FastK's Fastmerge misplaces entries"), "{tag}: {e}");
+            assert!(FastkTable::open_as_stored(&bad).is_ok());
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

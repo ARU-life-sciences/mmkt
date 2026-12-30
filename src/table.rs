@@ -18,7 +18,7 @@ use crate::{Error, Result, MAX_COUNT};
 
 /// Bytes of entries [`read_counts`] reads at once at most (more only for
 /// one index prefix that big).
-const READ_WINDOW: usize = 8 << 20;
+pub(crate) const READ_WINDOW: usize = 8 << 20;
 
 /// The least gap, in bytes of entries, between two prefixes queried that
 /// [`read_counts`] reads through rather than skip.
@@ -39,7 +39,7 @@ const STREAM_SPACING: usize = 8 << 20;
 /// times their mean spacing in the entries they span, if that is at most
 /// [`STREAM_SPACING`], so the reads run on through the table with hardly a
 /// skip; else [`READ_GAP`], so they read the prefixes queried alone.
-fn read_gap<C: Code>(t: &FastkTable, g: u32, xs: &[C]) -> usize {
+pub(crate) fn read_gap<C: Code>(t: &FastkTable, g: u32, xs: &[C]) -> usize {
     let (Some(&first), Some(&last)) = (xs.first(), xs.last()) else {
         return READ_GAP;
     };
@@ -60,7 +60,7 @@ fn read_gap<C: Code>(t: &FastkTable, g: u32, xs: &[C]) -> usize {
 /// every 4 KB page costs a page fault, slow on Lustre even from the page
 /// cache, see [`EntryReader`], and stays in the process's resident memory
 /// until given back.)
-fn read_counts<C: Code>(rd: &EntryReader<'_>, g: u32, xs: &[C], out: &mut [u16], raw: &mut Vec<u8>, (gap, window): (usize, usize)) {
+pub(crate) fn read_counts<C: Code>(rd: &EntryReader<'_>, g: u32, xs: &[C], out: &mut [u16], raw: &mut Vec<u8>, (gap, window): (usize, usize)) {
     let t = rd.table();
     let eb = t.entry_bytes();
     let below = crate::radix::low::<C>(g);
@@ -231,9 +231,33 @@ impl std::fmt::Debug for Table {
 impl Table {
     /// Opens a table from its path (with or without `.ktab`). Its
     /// [name](Table::name) is the file name without `.ktab`.
+    ///
+    /// A table FastK's Fastmerge made from 2 or 3 tables holds an entry out
+    /// of order at the start of each part, which may also be a second
+    /// entry for its k-mer (FastK bug FK-34). Such a table is read as it
+    /// should be: each entry in its place, an entry's two parts as one with
+    /// their counts added (capped at 32767). [`mended`](Table::mended)
+    /// says how many entries were out of order. Positions in the table
+    /// ([`len`](Table::len), [`entry`](Table::entry)) still count the
+    /// second entries, which [`iter`](Table::iter) and [`range`](Table::range)
+    /// skip.
     pub fn open(path: impl AsRef<Path>) -> Result<Table> {
         let name = split_name(path.as_ref(), "ktab").1;
         Ok(Table { inner: Arc::new(FastkTable::open(path)?), name })
+    }
+
+    /// Opens a table as its files hold it, without putting in their places
+    /// the entries FastK's Fastmerge left out of order ([`Table::open`]):
+    /// to print it or check its order as FastK's Tabex does.
+    pub fn open_as_stored(path: impl AsRef<Path>) -> Result<Table> {
+        let name = split_name(path.as_ref(), "ktab").1;
+        Ok(Table { inner: Arc::new(FastkTable::open_as_stored(path)?), name })
+    }
+
+    /// How many entries the files hold out of order (FastK bug FK-34, see
+    /// [`Table::open`]), now read in their places; 0 for a sound table.
+    pub fn mended(&self) -> usize {
+        self.inner.mended()
     }
 
     /// The table's name, which labels it in the output of

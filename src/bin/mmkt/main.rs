@@ -730,10 +730,24 @@ fn open_tables(args: &[PathBuf], list: &TableList) -> anyhow::Result<(Vec<Table>
 /// A listed table, opened and named.
 fn open_named(l: &lists::Listed) -> anyhow::Result<Table> {
     let t = Table::open(&l.path).map_err(|e| anyhow::anyhow!("Cannot open table {} ({e})", l.path.display()))?;
+    warn_mended(&t);
     Ok(match &l.name {
         Some(n) => t.with_name(n),
         None => t,
     })
+}
+
+/// Warns that a table's files hold entries out of order (FastK bug FK-34,
+/// in tables Fastmerge made from 2 or 3 tables), which are read in their
+/// places.
+pub(crate) fn warn_mended(t: &Table) {
+    if t.mended() > 0 {
+        mmio::log::warn!(
+            "table {} has {} entries out of order (FastK bug FK-34: Fastmerge of 2 or 3 tables); read in their places, counts of split k-mers added",
+            t.name(),
+            t.mended()
+        );
+    }
 }
 
 /// Warns that a table made with a count cutoff lacks the k-mers below it.
@@ -825,6 +839,7 @@ fn matrix(a: MatrixArgs) -> anyhow::Result<()> {
         }
         (None, Some(t)) => {
             set_table = Table::open(t).map_err(|e| anyhow::anyhow!("Cannot open table {} ({e})", t.display()))?;
+            warn_mended(&set_table);
             KmerSet::Table(&set_table)
         }
         (None, None) => unreachable!("clap requires one"),
@@ -1161,7 +1176,9 @@ fn run_cmd(cmd: Cmd) -> anyhow::Result<()> {
                 TableStyle::Report
             };
             let prov = a.prov.record([fastk_file(&a.table, "ktab")]);
-            let t = Table::open(&a.table)?;
+            // as the files hold it, as Tabex prints it (FK-34 entries out of
+            // order included: -C finds them)
+            let t = Table::open_as_stored(&a.table)?;
             // the check prints a verdict, not the table: no record
             if style != TableStyle::Check && prov.wanted(None) {
                 prov.write_table(&mut std::io::stdout().lock())?;
@@ -1317,6 +1334,7 @@ pub(crate) fn profile_against(
     let threads = threads_or_default(threads);
     let t0 = Instant::now();
     let t = Table::open(table)?;
+    warn_mended(&t);
     if let Some(k) = k
         && k != t.k()
     {

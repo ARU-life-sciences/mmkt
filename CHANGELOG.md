@@ -1,6 +1,27 @@
 # Changelog
 
-## 0.7.0 (Linanthus)
+## Unreleased
+
+- Tables FastK's Fastmerge made from 2 or 3 tables are read as they should be (FastK bug FK-34).
+  Fastmerge starts each part of such a table with the first k-mer of the first source table in
+  the part's range, out of order and, if another source holds it too, without that one's count,
+  so the k-mer is in the table twice with its count split. The index counts the entry in its
+  own prefix, so the entries up to its place are one place late; where its place is in a later
+  prefix, the first entry of each prefix in between holds the last of the one before.
+  `Table::open` finds such entries and reads each in its place, the entries before it where they
+  belong, and a split k-mer as one with its counts added (capped at 32767). Every reader sees
+  this: lookups, streams, merges, `combine`, `windows`, `matrix` and profiles. The program warns
+  for each such table it opens. `mmkt table` and `mmkt compat Tabex` print a table as its files
+  hold it, as Tabex does (`-C` finds the first entry out of order); `Table::open_as_stored` opens
+  it so in the library, and `Table::mended` says how many entries were moved. Of ToL's 7,094
+  read tables, 284 were merged from 2 or 3 read sets: 282 of them have such entries, at the
+  start of 1,713 of their 2,272 parts (none in the 68 merged from more). An entry's place is a
+  few entries on, except in one part of xbLimBalt2, where it is 131 entries and three prefixes
+  on. A table whose entries are out of order in any other way is refused.
+- `mmkt matrix` (and `count_matrix`) reads the tables it counts in with `pread`, as
+  `Table::lookup` does, not through the memory map, in pieces small enough to keep every
+  thread busy: a set of 2,000 k-mers was looked up on one thread, a page fault at a time.
+
 
 - `Table::lookup(&[Kmer])`: the counts of many k-mers in one table, in their order, 0 for those
   it lacks (asked for by mmhap, to check alleles against a species' read table). The k-mers are

@@ -357,7 +357,8 @@ fn tabex(args: &[String]) -> anyhow::Result<ExitCode> {
     } else {
         TableStyle::Report
     };
-    let t = Table::open(&pos[0]).map_err(|e| anyhow::anyhow!("Cannot open {} ({})", pos[0], cause(&e)))?;
+    // as the files hold it, as Tabex reads it
+    let t = Table::open_as_stored(&pos[0]).map_err(|e| anyhow::anyhow!("Cannot open {} ({})", pos[0], cause(&e)))?;
     print_tabex(&t, pos.get(1).map(|s| s.as_str()), cut, style)?;
     Ok(ExitCode::SUCCESS)
 }
@@ -539,6 +540,7 @@ pub fn run_combine(args: &[String], hist: Option<(u32, u32)>, tables: bool, thre
         args[..nass].iter().map(|a| mmkt::combine::Assignment::parse(a, names.len())).collect::<Result<_, _>>()?;
     let tabs: Vec<Table> =
         names.iter().map(|n| Table::open(n).map_err(|e| anyhow::anyhow!("Cannot open table {n} ({})", cause(&e)))).collect::<anyhow::Result<_>>()?;
+    tabs.iter().for_each(crate::warn_mended);
     let opts = mmkt::combine::CombineOptions { histogram: hist.map(|(l, h)| l..=h), table: tables, threads };
     mmkt::combine::combine(&ass, &tabs, &opts)?;
     Ok(())
@@ -584,7 +586,10 @@ pub fn run_merge(target: &Path, sources: &[PathBuf], opts: &mmkt::merge::MergeOp
         let root = s.to_string_lossy();
         let root = root.strip_suffix(".ktab").or_else(|| root.strip_suffix(".hist")).unwrap_or(&root);
         match Table::open(root) {
-            Ok(t) => tables.push(t),
+            Ok(t) => {
+                crate::warn_mended(&t);
+                tables.push(t)
+            }
             Err(e) => bail!("Cannot open table {} ({})", s.display(), cause(&e)),
         }
     }
