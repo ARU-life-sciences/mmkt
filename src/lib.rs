@@ -62,6 +62,7 @@
 //! | | `mmkt matrix` | [`matrix`](mod@matrix), [`Counter::count_set`] |
 //! | | `mmkt build` | [`list`](mod@list) |
 //! | | `mmkt hist --peaks` | [`Histogram::peaks`], [`Histogram::copy_depth`] ([`peaks`](mod@peaks)) |
+//! | `MerquryFK` (QV, completeness, spectra) | `mmkt comp` | [`comp`](mod@comp) |
 //!
 //! `mmkt compat count|hist|table|prof|combine|merge ARGS` runs a FastK
 //! command line unchanged: it takes the FastK program's own arguments
@@ -522,6 +523,7 @@
 //! # Ok(()) }
 //! ```
 
+pub mod comp;
 mod count;
 pub mod enrich;
 mod error;

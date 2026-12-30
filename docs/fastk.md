@@ -32,6 +32,7 @@ Logex 'both=A&.B' hap1 hap2      ->  mmkt compat combine 'both=A&.B' hap1 hap2
 Where FastK has a bug, mmkt gives the correct result. For example:
 - FastK drops the last record of a FASTA file that has no final newline;
 - it crashes on input with no k-mers;
+- 1.2 reads the line after an empty FASTA record's header as sequence, even when that line is the next header, so the two records become one (FK-48, fixed after 1.2; with `mmkt comp`, MerquryFK on 1.2 numbers the later records one lower, and its BED positions in the next record are too high by the header's length);
 - its Fastmerge writes k-mers out of order when given two or three inputs.
 
 [notes/fastk_review.md](../notes/fastk_review.md) lists every case, and [PLAN.md](../PLAN.md) ("Deliberate differences from FastK") says what mmkt does instead.
@@ -40,6 +41,7 @@ Some differences are not FastK bugs:
 - A table in several parts has FastK's k-mers and counts, but its parts can split at other places than FastK's.
 - Profiles have FastK's counts, but FastK writes some runs of equal counts as two bytes where mmkt writes one, so the `.prof` files themselves differ ([memory.md](memory.md)).
 - From CRAM, mmkt skips secondary and supplementary records, as FastK does in SAM and BAM; FastK keeps them in CRAM.
+- `mmkt comp` writes `PREFIX.completeness.stats` afresh; MerquryFK adds its lines to an old one. It writes MerquryFK's files with `-k` (the spectra kept), but no plots.
 
 The results were checked against FastK's files and printed text on real chromosomes, genomes and HiFi reads. The checks covered k from 5 to 64 and several thread counts. Differential fuzzing against FastK was a second check ([bench/](../bench), [notes/fuzz_report.md](../notes/fuzz_report.md)).
 

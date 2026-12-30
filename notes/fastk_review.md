@@ -546,6 +546,34 @@ mmkt agrees with a naive model.
   FASTQ (the same 1,940,579 distinct k-mers).
 - mmkt: compresses each read once, so SAM, BAM, CRAM and FASTA give the same counts.
 
+### FK-48 An empty FASTA record takes the next header line as its sequence (found with mmkt comp's golden MerquryFK runs, 2026-12-30)
+- *Confirmed.* In the FASTA state machine a header's newline leads to `ASEQ` (io.c:690-695), which
+  adds every byte up to the next newline (io.c:728-732); only `AEOL`, at the start of a later line,
+  looks for `>` (io.c:717-725). So the line after a header is always sequence: after an empty
+  record, the next header line and the next record's bases become one record. `>e`, `>b x`,
+  `ACGTTGCAAG`, `>c`, ... gives 2 profiles, the first 10 positions long with 4 empty ones.
+- *Hits* assemblies with empty records (some pipelines write them for removed contigs): one record
+  fewer, the next record's profile positions shifted by its header's length (MerquryFK's
+  `_only.bed` positions for that record are too high by it), and a header with k a/c/g/t letters in
+  a row adds k-mers (`>b acgta` adds 5 at k=5).
+- mmkt: an empty record is an empty sequence. `count` and `profile` keep it (an empty profile);
+  `comp` leaves it out, so its sequence numbers match MerquryFK's and its positions are right.
+- *Upstream:* fixed in 059ec64 (2026-12-15, after 1.2): `HSKP` now goes to `AEOL`. The repro gives
+  the right output at 13b5f7e. FastK 1.2 and the fastk/1.2-c1 container still have it, so
+  MerquryFK runs on them do too. Not filed.
+
+### FK-49 FastK does not build from a fresh clone since 003fa0d (found rerunning FK-48, 2026-12-30)
+- *Confirmed* at 13b5f7e (and every commit since 003fa0d, 2026-12-15, "Latest versions of htslib
+  and ONElib"). The bundled htslib is now 1.25, whose Makefile includes `htscodecs.mk` (made by
+  `configure`, or by its own rule running `hts_probe_cc.sh`) and builds the htscodecs sources; the
+  repository has neither `HTSLIB/hts_probe_cc.sh`, `HTSLIB/htscodecs_bundled.mk` nor
+  `HTSLIB/htscodecs/` (a git submodule in htslib). FastK's Makefile ignores the failed `make
+  libhts.a` (`cd HTSLIB; make libhts.a; cd ..`), so the error shown last is the link's: `cannot
+  find HTSLIB/libhts.a`.
+- *Hits* anyone building FastK from GitHub now, and so the fixes since 1.2 (FK-48 among them).
+  Category: build; severity high (no binary), easy to fix.
+- mmkt: none. To run current FastK here, its sources were built against 0e24fb4's `libhts.a`.
+
 ---
 
 ## mmkt-specific findings (from running mmkt on the same inputs)

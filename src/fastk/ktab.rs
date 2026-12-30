@@ -1903,7 +1903,9 @@ impl TempTable {
 impl Drop for TempTable {
     fn drop(&mut self) {
         let (stub, hidden) = ktab_paths(&self.prefix, 1);
-        for p in hidden.iter().chain([&stub]) {
+        // (and the histogram, when the table was counted there)
+        let hist = super::fastk_path(&self.prefix, "hist");
+        for p in hidden.iter().chain([&stub, &hist]) {
             let _ = std::fs::remove_file(p);
         }
     }

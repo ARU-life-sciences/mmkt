@@ -64,6 +64,9 @@ enum Cmd {
     /// K-mers of each window of sequences found in tables, without profile files
     #[command(long_about = help::WINDOWS, after_long_help = help::WINDOWS_AFTER)]
     Windows(WindowsArgs),
+    /// Assemblies against their reads: QV, completeness and copy-number spectra (MerquryFK)
+    #[command(long_about = help::COMP, after_long_help = help::COMP_AFTER)]
+    Comp(CompArgs),
     /// K-mers enriched in one table over another: log2 ratios of normalised counts
     #[command(subcommand, long_about = help::ENRICH, after_long_help = help::ENRICH_AFTER)]
     Enrich(EnrichCmd),
@@ -416,6 +419,33 @@ struct SharedArgs {
     /// Output file [default: stdout]
     #[arg(short, long, value_name = "FILE")]
     out: Option<PathBuf>,
+    /// Threads [default: $LSB_DJOB_NUMPROC, else all cores]
+    #[arg(short = 'T', long, default_value_t = 0, hide_default_value = true, value_parser = parse_threads)]
+    threads: usize,
+    #[command(flatten)]
+    prov: ProvArgs,
+}
+
+#[derive(Args)]
+struct CompArgs {
+    /// The reads' table: PREFIX or PREFIX.ktab, with its histogram PREFIX.hist next to it
+    #[arg(value_name = "READS")]
+    reads: PathBuf,
+    /// One or two assemblies: FASTA or FASTQ; plain, gzip, BGZF or zstd (files, not stdin)
+    #[arg(value_name = "ASM", required = true, num_args = 1..=2)]
+    asm: Vec<PathBuf>,
+    /// Output prefix: PREFIX.qv, PREFIX.completeness.stats, ... (its directory must exist)
+    #[arg(short, long, value_name = "PREFIX")]
+    out: PathBuf,
+    /// Memory for counting each assembly's k-mers, in GB [default: as 'mmkt count']
+    #[arg(long, value_name = "GB")]
+    mem: Option<f64>,
+    /// Directory for the assemblies' k-mer tables while they are compared [default: $TMPDIR, else /tmp]
+    #[arg(long, value_name = "DIR")]
+    tmp: Option<PathBuf>,
+    /// Bases of an assembly scanned at a time
+    #[arg(long, default_value = "64M", value_parser = parse_size, value_name = "LEN")]
+    batch: usize,
     /// Threads [default: $LSB_DJOB_NUMPROC, else all cores]
     #[arg(short = 'T', long, default_value_t = 0, hide_default_value = true, value_parser = parse_threads)]
     threads: usize,
@@ -780,6 +810,36 @@ fn threads_or_default(t: usize) -> usize {
     if t == 0 { mmkt::default_threads() } else { t }
 }
 
+/// The histogram next to a table: `reads` or `reads.ktab` gives `reads.hist`.
+fn table_hist(p: &Path) -> PathBuf {
+    fastk_file(p, "ktab").with_extension("hist")
+}
+
+fn comp(a: CompArgs) -> anyhow::Result<()> {
+    use mmkt::comp::{assembly_name, comp_files, open_reads, CompOptions};
+    if a.mem.is_some_and(|g| !(g > 0.0 && g.is_finite())) {
+        anyhow::bail!("--mem must be a positive number of GB");
+    }
+    let (reads, hist) = open_reads(&a.reads).map_err(|e| anyhow::anyhow!("Cannot open the reads' table {} ({e})", a.reads.display()))?;
+    warn_mended(&reads);
+    warn_min_count(&reads, "not in the reads");
+    let asms: Vec<(String, &PathBuf)> = a.asm.iter().map(|p| (assembly_name(p), p)).collect();
+    a.prov.report([fastk_file(&a.reads, "ktab"), table_hist(&a.reads)].iter().chain(&a.asm));
+    let opts = CompOptions {
+        threads: a.threads,
+        memory: a.mem.map(|g| (g * (1u64 << 30) as f64) as usize).unwrap_or(0),
+        temp_dir: a.tmp.clone(),
+        batch: a.batch,
+    };
+    let c = comp_files(&reads, &hist, &asms, &a.out, &opts)?;
+    for s in &c.assemblies {
+        let q = s.qv(c.k).map_or("-nan".to_string(), |(_, q)| format!("{q:.1}"));
+        let pct = if c.solid_kmers == 0 { 0.0 } else { 100.0 * s.found as f64 / c.solid_kmers as f64 };
+        step!("{}: QV {q}, {} of {} k-mers not in the reads; {pct:.2}% of the reads' solid k-mers", s.name, s.unsupported, s.kmers);
+    }
+    Ok(())
+}
+
 fn windows(a: WindowsArgs) -> anyhow::Result<()> {
     use mmkt::windows::{windows_files, WindowOptions};
     if a.window == 0 {
@@ -1081,6 +1141,10 @@ fn log_info(cmd: &Cmd) -> LogInfo {
             let inputs = [vec![a.seqs.clone()], ktabs(&a.table), tsv(&a.list)].concat();
             info("windows", t(a.threads), inputs, a.out.is_none(), a.prov.no_provenance)
         }
+        Cmd::Comp(a) => {
+            let inputs = [vec![fastk_file(&a.reads, "ktab"), table_hist(&a.reads)], a.asm.clone()].concat();
+            info("comp", t(a.threads), inputs, false, a.prov.no_provenance)
+        }
         Cmd::Matrix(a) => {
             let set = a.kmers.clone().or_else(|| a.kmer_table.as_ref().map(|p| fastk_file(p, "ktab")));
             let reads = a.reads.iter().filter_map(|r| read_set(r).ok()).flat_map(|(_, f)| f);
@@ -1136,6 +1200,7 @@ fn run_cmd(cmd: Cmd) -> anyhow::Result<()> {
         Cmd::Matrix(a) => matrix(a)?,
         Cmd::Build(a) => build(a)?,
         Cmd::Windows(a) => windows(a)?,
+        Cmd::Comp(a) => comp(a)?,
         Cmd::Shared(a) => shared(a)?,
         Cmd::Compat(_) => unreachable!("main() runs compat itself, without the run log"),
         Cmd::Prof(a) => {

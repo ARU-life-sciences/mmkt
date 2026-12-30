@@ -49,6 +49,7 @@ FastK programs and the mmkt commands that do their work:
   Profex           mmkt prof       print profiles
   Logex            mmkt combine    set operations on tables
   Fastmerge        mmkt merge      merge the tables of separate runs
+  MerquryFK        mmkt comp       assemblies against their reads: QV, completeness, spectra
                    mmkt shared     k-mers shared by every pair of tables (Jaccard, Mash)
                    mmkt windows    k-mers of each sequence window found in tables
                    mmkt enrich     k-mers enriched in one table over another
@@ -382,6 +383,61 @@ a is the table of a.fa and b the table of another sequence (k = 7), first lines:
   r1	0	10	10	10	10
   r1	5	15	10	10	10
   r1	10	20	10	10	8";
+
+pub const COMP: &str = "\
+Compares one or two assemblies with the k-mers of their sample's reads, as MerquryFK does, and
+writes MerquryFK's files, byte for byte as 'MerquryFK -k -T1' writes them (its plots aside).
+READS is the table of every read k-mer, with its histogram (FastK -t1, or 'mmkt count -t');
+each assembly's k-mers are counted on the way, at the reads' k, into a table in --tmp.
+
+An assembly k-mer the reads lack is an error in the assembly (or sequence the reads missed). If
+U of the assembly's T k-mer positions (k-mers of a, c, g, t only) are not in the reads, its error
+rate per base is e = 1 - (1 - U/T)^(1/k), and its QV is -10 log10(e). A read k-mer is solid if
+its count is at least MerquryFK's threshold: the first count at which the reads' histogram stops
+falling (shown with -v). Completeness is the share of solid read k-mers found in the assembly.
+
+Output files, ASM being each assembly's name: its file name without .gz, .fa, .fasta, ...
+  PREFIX.qv                  per assembly: name, No Support (U), Total (T), Error % and QV;
+                             with two assemblies, a 'both' row of the sums
+  PREFIX.ASM.qv              the same per sequence, in input order, without names (the error
+                             as a fraction); a sequence shorter than k, or an empty record,
+                             has 0 0 -nan -nan
+  PREFIX.ASM_only.bed        runs of k-mers not in the reads: the sequence's number (from 0),
+                             start, end
+  PREFIX.completeness.stats  per assembly, and for both together: solid read k-mers found,
+                             all solid read k-mers, % covered
+  PREFIX.ASM.spectra-cn.cni  the copy-number spectrum, 7 FastK histograms: read counts of the
+                             k-mers in the reads only, then in the assembly 1, 2, 3, 4, 5+
+                             times; assembly counts of the k-mers not in the reads
+  PREFIX.spectra-cn.cni      with two assemblies: the same for both together
+  PREFIX.spectra-asm.asmi    the assembly spectrum (k-mers in one, the other, both or neither)
+MerquryFK's CNplot and ASMplot draw the .cni and .asmi files. mmkt writes .completeness.stats
+afresh (MerquryFK adds to an old one). An empty record is a sequence, as in FastK after 1.2:
+FastK 1.2 merges it with the next record, so MerquryFK on 1.2 numbers the later records one
+lower, and its BED positions in the next record are too high by the header's length.
+
+The reads' table is read once, in order, never held in memory. Memory is that of counting an
+assembly (--mem), or --batch bases and 8 bytes per assembly k-mer not in the reads.";
+
+pub const COMP_AFTER: &str = "\
+Inputs in these examples:
+  reads        reads.ktab and reads.hist, the k-mers of a sample's reads, from
+               'mmkt count -k 31 -t -T 8 reads.fq.gz' (or 'FastK -k31 -t1 -T8 reads.fq.gz')
+  hap1.fa.gz   the two haplotype assemblies of that sample
+  hap2.fa.gz
+
+Examples:
+  mmkt comp reads hap1.fa.gz -o qv/hap1                # qv/hap1.qv, qv/hap1.hap1.qv, ...
+  mmkt comp reads hap1.fa.gz hap2.fa.gz -o qv/both -T 8 --tmp /tmp
+  MerquryFK -k -T1 reads hap1.fa.gz hap2.fa.gz qv/both  # the same files, and the plots
+
+Output of 'mmkt comp reads asm1.fa -o out', where asm1.fa is a simulated assembly with errors:
+out.qv and out.completeness.stats
+  Assembly	No Support	Total	Error %	QV
+  asm1	6506	690060	0.0306	35.1
+
+  Assembly	Region	Found	Total	% Covered
+  asm1	reads	633994	710341	89.25";
 
 pub const ENRICH: &str = "\
 For every k-mer in the union of the tables (count 0 where absent), the log2 ratio of its

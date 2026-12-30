@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+- `mmkt comp READS ASM [ASM2] -o PREFIX`: one or two assemblies against the k-mers of their reads,
+  as MerquryFK does, writing MerquryFK's files byte for byte as `MerquryFK -k -T1` writes them:
+  `PREFIX.qv` (per assembly, and both, the k-mer positions not in the reads, the error rate and
+  QV), `PREFIX.ASM.qv` (the same per sequence), `PREFIX.ASM_only.bed` (runs of k-mers not in the
+  reads), `PREFIX.completeness.stats` (solid read k-mers found, with MerquryFK's solid threshold),
+  and the copy-number and assembly spectra (`.spectra-cn.cni`, `.spectra-asm.asmi`) that
+  MerquryFK's CNplot and ASMplot draw. Each assembly's k-mers are counted into a temporary table
+  (`--tmp`, `--mem`); the reads' table is read once, in order. Checked against MerquryFK on
+  synthetic diploid data with errors, gaps, soft-masking, IUPAC bases, short, all-N and empty
+  records, at k 21 and 31, with one and two assemblies (bench/validate/comp_golden.sh).
+  Library: `mmkt::comp` (`comp_files`, `open_reads`, `solid_threshold`, `assembly_name`, `qv`).
+- FastK bug FK-48: FastK 1.2 reads the line after an empty FASTA record's header as sequence,
+  even when it is the next header, so the two records become one (fixed in FastK after 1.2, in
+  commit 059ec64). mmkt reads an empty record as an empty sequence, as FastK now does. So on an
+  assembly with an empty record, MerquryFK run on FastK 1.2 differs from `comp`: it has no line
+  for that record, numbers the later records one lower, and its BED positions in the next record
+  are too high by that record's header length.
+
 ## 0.8.0 (Loricalepis)
 
 - Tables FastK's Fastmerge made from 2 or 3 tables are read as they should be (FastK bug FK-34).

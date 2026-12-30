@@ -31,6 +31,7 @@ mmkt combine 'missing=A[5-]-B' reads asm       # read k-mers seen 5+ times, not 
 mmkt table -A missing | head                   # kmer<TAB>count
 mmkt profile -t reads -o asm_vs_reads asm.fa   # read counts along the assembly
 mmkt prof -z asm_vs_reads 1                    # ... along its sequence 1, as runs
+mmkt comp reads asm.fa -o qc/asm               # QV, completeness and spectra, as MerquryFK
 ```
 
 | FastK | mmkt | What it does |
@@ -42,13 +43,14 @@ mmkt prof -z asm_vs_reads 1                    # ... along its sequence 1, as ru
 | `Profex` | `mmkt prof` | print profiles |
 | `Logex` | `mmkt combine` | set operations on tables: intersections, unions, differences, count and GC filters |
 | `Fastmerge` | `mmkt merge` | merge the tables of separate runs over one data set, summing counts |
+| `MerquryFK` | `mmkt comp` | assemblies against their reads: QV, completeness, copy-number spectra |
 | | `mmkt shared` | distinct and shared k-mers of every pair of tables, in one pass (Jaccard, Mash distance) |
 | | `mmkt windows` | for each window along sequences, the k-mers found in each of several tables |
 | | `mmkt enrich pair`, `enrich matrix` | k-mers enriched in one table over another (log2 ratios of normalised counts) |
 | | `mmkt matrix` | the counts of a set of k-mers in many tables, or straight from reads |
 | | `mmkt build` | a table made from a list of k-mers |
 
-`mmkt <command> --help` explains a command's inputs and outputs, gives its FastK equivalent, and has examples. `mmkt compat` runs a FastK command line as it is: `mmkt compat count -k21 -t1 -T8 reads.fq.gz`.
+`mmkt <command> --help` explains a command, with examples. `mmkt compat` runs a FastK command line as it is: `mmkt compat count -k21 -t1 -T8 reads.fq.gz`.
 
 ### Library
 
@@ -85,8 +87,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `enrich pair` | TSV: `kmer count_A count_B E saturated`; E is the log2 ratio of normalised counts |
 | `enrich matrix` | TSV: `kmer`, the log2 normalised count in each table, `saturated` |
 | `matrix` | TSV: `kmer`, then its count in each table or read set |
+| `comp` | MerquryFK's files, byte for byte: `PREFIX.qv`, `PREFIX.completeness.stats`, per-sequence QV, BED of k-mers not in the reads, spectra |
 
-Written to a file, the text starts with a provenance line, `#mm {...}`. Text sent to a pipe or the terminal never gets it, and `--no-provenance` leaves it out. `mmkt hist` never writes it, because GenomeScope stops at a `#` line. The run log goes to stderr: each step with its time, progress, and the time, CPU and peak memory at the end (`-q`, `-v`, `--log FILE`).
+Text written to a file (not by `hist`, for GenomeScope) starts with a provenance line, `#mm {...}`; `--no-provenance` leaves it out. The run log goes to stderr (`-q`, `-v`, `--log FILE`): each step with its time, then the CPU and peak memory.
 
 ## Performance
 
@@ -110,10 +113,10 @@ The assembly runs were on an AMD EPYC 7713 node. The HiFi runs were on an Intel 
 ## Limitations
 
 - No Dazzler (`.db`/`.dam`) input, and no `-1` (1-code) output of Histex, Tabex and Profex.
-- Only a one-part table is byte-identical to FastK's: tables in several parts can split at other places.
-- Profiles have FastK's counts, not its bytes: FastK writes some runs of equal counts as two bytes, mmkt as one.
+- Tables in several parts can split at other places than FastK's.
+- Profiles have FastK's counts, not always its bytes.
 - From CRAM, secondary and supplementary records are skipped, as in SAM and BAM; FastK keeps them.
-- Where FastK has a bug, mmkt gives the correct result: a FASTA file with no final newline, input with no k-mers, Fastmerge of two or three tables.
+- Where FastK has a bug, mmkt gives the correct result: a FASTA file with no final newline, an empty FASTA record, input with no k-mers, Fastmerge of two or three tables.
 - A single super-mer bin that needs more than `--mem` is still counted, on its own, past the budget.
 - No Windows build.
 
@@ -138,7 +141,7 @@ mmkt windows hap1.fa only1 only2 -w 100k -s 50k > hap1.tsv   # per 100 kb window
 There is no paper: cite the repository and the version used.
 
 - [FastK](https://github.com/thegenemyers/FASTK) (Gene Myers): the k-mer counter mmkt reimplements.
-- [GeneScope.FK](https://github.com/thegenemyers/GENESCOPE.FK) and [MerquryFK](https://github.com/thegenemyers/MERQURY.FK) read mmkt's files. GenomeScope 2.0: Ranallo-Benavidez et al. (2020), *Nat Commun* 11:1432, [doi:10.1038/s41467-020-14998-3](https://doi.org/10.1038/s41467-020-14998-3). Merqury: Rhie et al. (2020), *Genome Biol* 21:245, [doi:10.1186/s13059-020-02134-9](https://doi.org/10.1186/s13059-020-02134-9).
+- [GeneScope.FK](https://github.com/thegenemyers/GENESCOPE.FK) and [MerquryFK](https://github.com/thegenemyers/MERQURY.FK) read mmkt's files; `mmkt comp` writes MerquryFK's. GenomeScope 2.0: Ranallo-Benavidez et al. (2020), *Nat Commun* 11:1432, [doi:10.1038/s41467-020-14998-3](https://doi.org/10.1038/s41467-020-14998-3). Merqury: Rhie et al. (2020), *Genome Biol* 21:245, [doi:10.1186/s13059-020-02134-9](https://doi.org/10.1186/s13059-020-02134-9).
 - Mash distance (`mmkt shared`): Ondov et al. (2016), *Genome Biol* 17:132, [doi:10.1186/s13059-016-0997-x](https://doi.org/10.1186/s13059-016-0997-x).
 - [mmft](https://github.com/ARU-life-sciences/mmft) reads FASTA, FASTQ and GenBank; [mmst](https://github.com/ARU-life-sciences/mmst) reads SAM, BAM and CRAM; [mm-io](https://github.com/ARU-life-sciences/mmio) writes the provenance line and the run log.
 

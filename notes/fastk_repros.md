@@ -1,6 +1,6 @@
 # FastK bug reproductions
 
-Reproductions for the FastK bugs listed in `notes/fastk_review.md` (FK-01..FK-45), written so
+Reproductions for the FastK bugs listed in `notes/fastk_review.md` (FK-01..FK-49), written so
 that each can be pasted into a GitHub issue on https://github.com/thegenemyers/FASTK.
 
 **FastK version tested:** thegenemyers/FASTK commit `0e24fb4` (v1.2), built with its Makefile on
@@ -80,6 +80,8 @@ are related to existing issues, as noted in each entry.
 | FK-43 | Table parts over 2 GiB lose 4,087 bytes | yes | yes | none |
 | FK-44 | Valid SAM records stop FastK; SAM N counts as `a` | yes | yes | none |
 | FK-45 | CRAM: <= 8 containers fail, 3.1/2.1 and a missing reference crash, 0x900 records counted | yes | yes (one or three) | none |
+| FK-48 | An empty FASTA record takes the next header line as sequence | yes | no: fixed after 1.2 | fixed in 059ec64 |
+| FK-49 | No build from a fresh clone since 003fa0d (htscodecs missing) | yes (13b5f7e) | yes | none |
 
 ---
 
@@ -2042,6 +2044,134 @@ Expected: every file read, 2,400 reads profiled from each with the same counts a
 a message rather than a crash when the reference cannot be found.
 
 Reproduced: **yes**. Upstream: none.
+
+---
+
+## FK-48: An empty FASTA record takes the next header line as its sequence
+
+**Suggested title:** "An empty FASTA record swallows the next header line: two records merge,
+positions shift, header letters are counted"
+
+In the FASTA reader's state machine the newline that ends a header leads to `ASEQ` (io.c:690-695),
+which adds every byte up to the next newline to the sequence (io.c:728-732); only `AEOL`, the state at
+the start of a later line, checks for `>` (io.c:717-725). So the first line after a header is always
+taken as sequence. After an empty record (a header followed straight by another header), the next
+header line and the next record's bases become one record. Assemblies can hold empty records (some
+pipelines leave them for contigs they removed), and then: there is one profile fewer; the merged
+profile starts with one empty position per byte of the swallowed header, so positions in that record
+are off by the header's length (MerquryFK's `_only.bed` intervals for it are shifted by exactly that);
+and a header with k a/c/g/t letters in a row adds k-mers that are in no sequence. Suggested fix: go to
+`AEOL` rather than `ASEQ` at the end of a header, so that a `>` at the start of the next line ends an
+empty record.
+
+```bash
+d=$(mktemp -d)
+cd "$d"
+# three records, the first empty: FastK makes two profiles, the first 14 positions long
+printf '>e\n>b x\nACGTTGCAAG\n>c\nGGCATTCAGC\n' > e.fa
+FastK -k5 -T1 -t1 -p -P"$d" -Ne e.fa
+echo "exit $?"
+Profex e 1-2
+# a header with five a/c/g/t letters in a row adds k-mers to the table
+printf '>e\n>b acgta\nTTTTTTTTTT\n' > h.fa
+FastK -k5 -T1 -t1 -P"$d" -Nh h.fa
+Tabex -A h
+```
+
+Observed (two profiles where there are two non-empty records but three records; read 1 is `>b x`
+plus b's bases, 14 bytes, so 10 positions with the first 4 empty; `>b acgta` adds `acgta` and the four
+k-mers across it into `TTTTTTTTTT`, whose only k-mer is `aaaaa`):
+
+```
+exit 0
+
+Read 1:
+     0:     0
+     1:     0
+     2:     0
+     3:     0
+     4:     1
+     5:     1
+     6:     1
+     7:     2
+     8:     2
+     9:     1
+
+Read 2:
+     0:     1
+     1:     1
+     2:     1
+     3:     1
+     4:     1
+     5:     1
+aaaaa	6
+aaaat	1
+aaata	1
+aatac	1
+acgta	1
+atacg	1
+```
+
+Expected: three records, the first empty (no profile positions), b's profile 6 positions long; the
+second table holding only `aaaaa 6`.
+
+Reproduced: **yes**. Upstream: not reported (issues and PRs searched for "empty" and "header",
+2026-12-30), but **fixed in 059ec64** (2026-12-15, after 1.2), whose `HSKP` goes to `AEOL`: at
+13b5f7e this block prints the expected output (read 1 empty, read 2 six positions, the table only
+`aaaaa 6`), plus a warning that sequences are short. FastK 1.2, and the fastk/1.2-c1 container
+that runs MerquryFK at ToL, still have it.
+
+---
+
+## FK-49: FastK does not build from a fresh clone since 003fa0d
+
+<!-- check: skip needs network (git clone) and builds FastK -->
+
+**Suggested title:** "Build fails from a fresh clone since 003fa0d: HTSLIB lacks htscodecs and
+hts_probe_cc.sh"
+
+Commit 003fa0d ("Latest versions of htslib and ONElib", 2026-12-15) updated the bundled htslib
+to 1.25. Its Makefile includes `htscodecs.mk` (HTSLIB/Makefile:152), which `configure` writes or,
+failing that, its own rule makes by running `./hts_probe_cc.sh` and including
+`htscodecs_bundled.mk` (HTSLIB/Makefile:131-135); and libhts.a is built from the sources in the
+`htscodecs/` folder, a git submodule in htslib. None of the three is in the FastK repository, so
+`make libhts.a` fails; FastK's Makefile goes on regardless (`cd HTSLIB; make libhts.a; cd ..`), and
+the build stops at the link with `cannot find HTSLIB/libhts.a`. So no commit since 003fa0d,
+including the fixes in 059ec64, 030e7d9, 19c2fbb and 13b5f7e, builds from GitHub. Suggested fix:
+add `hts_probe_cc.sh`, `htscodecs_bundled.mk` and the htscodecs sources from the htslib 1.25
+release tarball (which bundles them) to HTSLIB, and stop the top Makefile when `make libhts.a`
+fails.
+
+```bash
+d=$(mktemp -d); cd "$d"
+git clone -q https://github.com/thegenemyers/FASTK.git
+cd FASTK
+git log --oneline -1
+make > build.log 2>&1
+echo "exit $?"
+grep -E 'not found|No such file|Error [0-9]' build.log
+ls HTSLIB/htscodecs HTSLIB/htscodecs_bundled.mk HTSLIB/hts_probe_cc.sh
+```
+
+Observed (on Ubuntu 22.04, gcc 11.4):
+
+```
+13b5f7e Bug fixes to SAM/BAM/CRAM reading
+exit 2
+/bin/sh: 1: ./hts_probe_cc.sh: not found
+Makefile:152: htscodecs.mk: No such file or directory
+make[1]: *** [Makefile:135: htscodecs.mk] Error 127
+/usr/bin/ld: cannot find HTSLIB/libhts.a: No such file or directory
+make: *** [Makefile:26: FastK] Error 1
+ls: cannot access 'HTSLIB/htscodecs': No such file or directory
+ls: cannot access 'HTSLIB/htscodecs_bundled.mk': No such file or directory
+ls: cannot access 'HTSLIB/hts_probe_cc.sh': No such file or directory
+```
+
+Expected: `make` builds FastK and the other programs, as it does at 0e24fb4.
+
+Reproduced: **yes** (13b5f7e). Upstream: none (issues searched for "htscodecs", "hts_probe_cc",
+"libhts.a", "build", "compile", 2026-12-30).
 
 ---
 
