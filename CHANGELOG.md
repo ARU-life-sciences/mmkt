@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.0 (Loricalepis)
 
 - Tables FastK's Fastmerge made from 2 or 3 tables are read as they should be (FastK bug FK-34).
   Fastmerge starts each part of such a table with the first k-mer of the first source table in

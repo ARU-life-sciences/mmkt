@@ -71,7 +71,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`mmkt = { version = "0.7", default-features = false }` leaves out the command-line tool. The [crate documentation](https://docs.rs/mmkt) maps each command to its functions and has worked examples.
+`mmkt = { version = "0.8", default-features = false }` leaves out the command-line tool. The [crate documentation](https://docs.rs/mmkt) maps each command to its functions and has worked examples.
 
 ## Output
 
