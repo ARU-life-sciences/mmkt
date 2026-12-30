@@ -449,6 +449,17 @@ struct CompArgs {
     /// Threads [default: $LSB_DJOB_NUMPROC, else all cores]
     #[arg(short = 'T', long, default_value_t = 0, hide_default_value = true, value_parser = parse_threads)]
     threads: usize,
+    /// Also write the copy-number track, in windows of LEN k-mer positions (10k, 1M allowed):
+    /// PREFIX.ASM.windows.tsv, PREFIX.ASM.copy.bed (collapsed and expanded segments), PREFIX.copy.stats
+    #[arg(long, value_parser = parse_size, value_name = "LEN", help_heading = "Copy-number track")]
+    windows: Option<usize>,
+    /// The read count of one copy [default: from READS.hist; with one assembly, the count of all its
+    /// haplotypes together]
+    #[arg(long, value_name = "C", requires = "windows", help_heading = "Copy-number track")]
+    depth: Option<f64>,
+    /// The least score of a segment: its collapsed (or expanded) positions less the others
+    #[arg(long, default_value_t = 1000.0, value_name = "N", requires = "windows", help_heading = "Copy-number track")]
+    min_score: f64,
     #[command(flatten)]
     prov: ProvArgs,
 }
@@ -816,26 +827,63 @@ fn table_hist(p: &Path) -> PathBuf {
 }
 
 fn comp(a: CompArgs) -> anyhow::Result<()> {
+    use mmkt::comp::track::CopyOptions;
     use mmkt::comp::{assembly_name, comp_files, open_reads, CompOptions};
     if a.mem.is_some_and(|g| !(g > 0.0 && g.is_finite())) {
         anyhow::bail!("--mem must be a positive number of GB");
+    }
+    if a.windows == Some(0) {
+        anyhow::bail!("--windows must be positive");
+    }
+    if a.depth.is_some_and(|d| !(d > 0.0 && d.is_finite())) {
+        anyhow::bail!("--depth must be a positive number");
     }
     let (reads, hist) = open_reads(&a.reads).map_err(|e| anyhow::anyhow!("Cannot open the reads' table {} ({e})", a.reads.display()))?;
     warn_mended(&reads);
     warn_min_count(&reads, "not in the reads");
     let asms: Vec<(String, &PathBuf)> = a.asm.iter().map(|p| (assembly_name(p), p)).collect();
-    a.prov.report([fastk_file(&a.reads, "ktab"), table_hist(&a.reads)].iter().chain(&a.asm));
+    let inputs: Vec<PathBuf> = [fastk_file(&a.reads, "ktab"), table_hist(&a.reads)].into_iter().chain(a.asm.iter().cloned()).collect();
+    // the track's files start with the provenance line (MerquryFK's never do)
+    let header = a.windows.and_then(|_| {
+        let r = a.prov.record(&inputs);
+        r.is_on().then(|| r.table_line())
+    });
+    a.prov.report(&inputs);
     let opts = CompOptions {
         threads: a.threads,
         memory: a.mem.map(|g| (g * (1u64 << 30) as f64) as usize).unwrap_or(0),
         temp_dir: a.tmp.clone(),
         batch: a.batch,
+        copy: a.windows.map(|window| CopyOptions { window, depth: a.depth, min_score: a.min_score }),
+        header,
     };
     let c = comp_files(&reads, &hist, &asms, &a.out, &opts)?;
     for s in &c.assemblies {
         let q = s.qv(c.k).map_or("-nan".to_string(), |(_, q)| format!("{q:.1}"));
         let pct = if c.solid_kmers == 0 { 0.0 } else { 100.0 * s.found as f64 / c.solid_kmers as f64 };
         step!("{}: QV {q}, {} of {} k-mers not in the reads; {pct:.2}% of the reads' solid k-mers", s.name, s.unsupported, s.kmers);
+    }
+    if let Some(t) = &c.copy {
+        for s in &t.assemblies {
+            let med = s.median_ratio.map_or("NA".to_string(), |m| format!("{m:.2}"));
+            step!(
+                "{}: {} collapsed segments ({} bp), {} expanded ({} bp), {:.0} copies missing; median ratio {med}",
+                s.name,
+                s.collapsed,
+                s.collapsed_bases,
+                s.expanded,
+                s.expanded_bases,
+                s.missing
+            );
+            if s.median_ratio.is_some_and(|m| !(0.75..=1.34).contains(&m)) {
+                mmio::log::warn!(
+                    "{}: the median ratio of reads to copies is {med}, not about 1: the read count of one copy ({:.2}) looks wrong; give it with --depth",
+                    s.name,
+                    t.depth
+                );
+            }
+        }
+        step!("one copy: {:.2} reads; read k-mers in no assembly: {} copies", t.depth, t.unassembled);
     }
     Ok(())
 }

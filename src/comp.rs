@@ -38,6 +38,12 @@
 //! A reads table made with a count cutoff (`-t N`, N > 1) lacks the k-mers
 //! below it, so they count as not in the reads, as in MerquryFK.
 //!
+//! With [`CompOptions::copy`], `comp` also makes the copy-number track
+//! ([`track`]): at every position of the assemblies, the reads' count of
+//! its k-mer against its copies in the assemblies, in windows and cut into
+//! collapsed and expanded segments ([`segments`]). [`comp_files_with`]
+//! hands the track to a function of the caller's, piece by piece.
+//!
 //! ```
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! # let dir = std::env::temp_dir().join(format!("mmkt-doc-{}-comp", std::process::id()));
@@ -83,11 +89,16 @@ use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
 
-use crate::fastk::ktab::{Stream, TempTable};
+use crate::fastk::ktab::{Chunk, KtabStream, Stream, TempTable};
 use crate::fastk::{split_name, FastkTable};
 use crate::kmer::{for_each_canonical, with_code, Code};
 use crate::runlog::{detail, Progress, Unit};
 use crate::{Counter, Error, Histogram, Result, Table, TableOptions, MAX_COUNT};
+
+pub mod segments;
+pub mod track;
+
+use track::{CopyOptions, CopyTrack, CopyWriter, TrackPiece};
 
 /// The spectra's top count: counts of 1000 or more share its entry, as in
 /// MerquryFK's (Logex `-H1000`).
@@ -95,7 +106,7 @@ pub const SPECTRUM_TOP: u32 = 1000;
 
 /// Options for [`comp_files`]. The default: all threads, the default
 /// counting memory, temporary tables in `$TMPDIR` (else `/tmp`), 64 Mb of
-/// assembly scanned at a time.
+/// assembly scanned at a time, no copy-number track.
 #[derive(Clone, Debug)]
 pub struct CompOptions {
     /// Threads (0 = all available, [`default_threads`](crate::default_threads)).
@@ -109,11 +120,16 @@ pub struct CompOptions {
     pub temp_dir: Option<PathBuf>,
     /// Bases of an assembly held at once while its sequences are scanned.
     pub batch: usize,
+    /// The copy-number track to make as well ([`track`]), or `None`.
+    pub copy: Option<CopyOptions>,
+    /// A line the track's text files start with (`mmkt comp` gives its
+    /// provenance line, `#mm {...}`); MerquryFK's files never have one.
+    pub header: Option<String>,
 }
 
 impl Default for CompOptions {
     fn default() -> Self {
-        CompOptions { threads: 0, memory: 0, temp_dir: None, batch: 1 << 26 }
+        CompOptions { threads: 0, memory: 0, temp_dir: None, batch: 1 << 26, copy: None, header: None }
     }
 }
 
@@ -170,6 +186,8 @@ pub struct Comp {
     /// neither, the first only, the second only and both, then assembly
     /// counts (summed for both) of those not in the reads.
     pub spectra_asm: Vec<Histogram>,
+    /// The copy-number track's totals, if it was made ([`CompOptions::copy`]).
+    pub copy: Option<CopyTrack>,
 }
 
 /// MerquryFK's error rate (a fraction) and QV for `unsupported` of `total`
@@ -277,6 +295,56 @@ pub fn comp_files<N: AsRef<str>, P: AsRef<Path>>(
     prefix: impl AsRef<Path>,
     opts: &CompOptions,
 ) -> Result<Comp> {
+    comp_files_with(reads, hist, assemblies, prefix, opts, None)
+}
+
+/// The function [`comp_files_with`] hands the copy-number track to: the
+/// assembly's number (in the order given) and a piece of one of its
+/// sequences.
+pub type TrackFn<'a> = &'a mut dyn FnMut(usize, &TrackPiece) -> Result<()>;
+
+/// [`comp_files`], handing each assembly's copy-number track to `each`, in
+/// order, a piece at a time ([`TrackPiece`]), whether or not
+/// [`CompOptions::copy`] makes the track's files.
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// # let dir = std::env::temp_dir().join(format!("mmkt-doc-{}-compwith", std::process::id()));
+/// # std::fs::create_dir_all(&dir)?;
+/// use mmkt::comp::{comp_files_with, CompOptions};
+/// use mmkt::{Counter, Histogram, Table, TableOptions};
+///
+/// let genome = b"ACGTTGCATGCATCGATCGGGATCATTACGATCAGCATCATTTACGAGCAGCTACGACTAGC".repeat(3);
+/// let reads = Counter::new(21)?.threads(2).count_seqs([&genome, &genome])?;
+/// reads.write_table(dir.join("reads"), &TableOptions::default())?;
+/// reads.write_hist(dir.join("reads"))?;
+/// std::fs::write(dir.join("asm.fa"), [b">c\n".as_slice(), &genome[..80], b"\n"].concat())?;
+/// let (table, hist) = (Table::open(dir.join("reads"))?, Histogram::open(dir.join("reads"))?);
+/// let opts = CompOptions { threads: 2, temp_dir: Some(dir.clone()), ..Default::default() };
+/// // the highest read count over the assembly's positions
+/// let mut most = 0;
+/// comp_files_with(&table, &hist, &[("asm", dir.join("asm.fa"))], dir.join("out"), &opts, Some(&mut |_, p| {
+///     most = most.max(p.reads.iter().copied().max().unwrap_or(0));
+///     Ok(())
+/// }))?;
+/// assert_eq!(most, 6); // the 63 bp unit is in the genome 3 times, read twice
+/// # std::fs::remove_dir_all(&dir)?;
+/// # Ok(()) }
+/// ```
+///
+/// # Errors
+///
+/// As [`comp_files`]; also, with [`CompOptions::copy`], a window length of
+/// 0, a depth not positive, or no depth given and none found in the
+/// histogram ([`track::one_copy_depth`]); and any error of `each`.
+pub fn comp_files_with<N: AsRef<str>, P: AsRef<Path>>(
+    reads: &Table,
+    hist: &Histogram,
+    assemblies: &[(N, P)],
+    prefix: impl AsRef<Path>,
+    opts: &CompOptions,
+    each: Option<TrackFn>,
+) -> Result<Comp> {
     let prefix = prefix.as_ref();
     if assemblies.is_empty() || assemblies.len() > 2 {
         return Err(Error::Invalid(format!("comp takes one or two assemblies, not {}", assemblies.len())));
@@ -300,6 +368,25 @@ pub fn comp_files<N: AsRef<str>, P: AsRef<Path>>(
     }
     let (solid, solid_kmers) = solid_threshold(hist);
     detail!("solid k-mers: read count {solid} or more, {solid_kmers} of them");
+    let copy = match &opts.copy {
+        None => None,
+        Some(co) => {
+            if co.window == 0 {
+                return Err(Error::Invalid("the window length must be positive".into()));
+            }
+            let depth = match co.depth {
+                Some(d) => d,
+                None => track::one_copy_depth(hist, assemblies.len()).ok_or_else(|| {
+                    Error::Invalid("Cannot find the depth of one copy in the reads' histogram (it has no peak): give it (--depth)".into())
+                })?,
+            };
+            if !(depth > 0. && depth.is_finite()) {
+                return Err(Error::Invalid(format!("the depth of one copy must be positive, not {depth}")));
+            }
+            detail!("one copy: read count {depth:.2}; collapsed at {:.2} times the copies assembled", track::collapse_cutoff(depth));
+            Some((co, depth))
+        }
+    };
 
     let pool = crate::util::pool(opts.threads)?;
     let threads = pool.current_num_threads();
@@ -315,12 +402,25 @@ pub fn comp_files<N: AsRef<str>, P: AsRef<Path>>(
         tabs.push(Table::open(t.prefix())?);
         temps.push(t);
     }
+    // the assemblies' k-mers with their read counts, for the track
+    let ar = if copy.is_some() || each.is_some() { Some(TempTable::new(&temp)?) } else { None };
     let names: Vec<String> = assemblies.iter().map(|(n, _)| n.as_ref().to_string()).collect();
     let paths: Vec<&Path> = assemblies.iter().map(|(_, p)| p.as_ref()).collect();
-    let c = with_code!(k, C => run::<C>(reads, &tabs, &names, &paths, prefix, (solid, solid_kmers), &pool, opts))?;
+    let track = Track { copy, ar: ar.as_ref().map(|t| t.prefix()), each };
+    let c = with_code!(k, C => run::<C>(reads, &tabs, &names, &paths, prefix, (solid, solid_kmers), &pool, opts, track))?;
     drop(tabs);
     drop(temps);
+    drop(ar);
     Ok(c)
+}
+
+/// What [`run`] makes of the copy-number track: the files, with their
+/// options and depth; the table of the assemblies' k-mers with their read
+/// counts to write (when there is a track); the caller's function.
+struct Track<'a, 'f> {
+    copy: Option<(&'a CopyOptions, f64)>,
+    ar: Option<&'a Path>,
+    each: Option<TrackFn<'f>>,
 }
 
 /// `prefix` with `s` appended to its last component.
@@ -340,11 +440,20 @@ fn run<C: Code>(
     (solid, solid_kmers): (u32, u64),
     pool: &rayon::ThreadPool,
     opts: &CompOptions,
+    mut track: Track,
 ) -> Result<Comp> {
     let k = reads.k();
     let asms: Vec<&FastkTable> = tabs.iter().map(|t| t.as_fastk()).collect();
     detail!("merging the reads' table with the assemblies'");
-    let m = pool.install(|| merge::<C>(reads.as_fastk(), &asms, solid, pool.current_num_threads()));
+    let rounded = track.copy.map(|(_, d)| track::copies_rounded(d));
+    let mut ar = match track.ar {
+        Some(p) => Some(KtabStream::create(p, k, 1, 1, asms.iter().map(|t| t.len()).sum())?),
+        None => None,
+    };
+    let m = pool.install(|| merge::<C>(reads.as_fastk(), &asms, solid, pool.current_num_threads(), ar.as_mut(), rounded.as_deref()))?;
+    if let Some(ar) = ar {
+        ar.finish()?;
+    }
     let n = names.len();
     let mut out = Comp {
         k,
@@ -363,8 +472,9 @@ fn run<C: Code>(
             }
             [&m.cn[0][0], &shared, &m.cn[0][6]].iter().map(|s| s.histogram(k)).collect()
         },
+        copy: None,
     };
-    let Merged { cn, found, distinct, ao, .. } = m;
+    let Merged { cn, found, distinct, ao, missing_in, unassembled, .. } = m;
     for (i, ao) in ao.into_iter().enumerate() {
         let lookup = Lookup::new(ao, k);
         let (qv_path, bed_path) = (with_suffix(prefix, &format!(".{}.qv", names[i])), with_suffix(prefix, &format!(".{}_only.bed", names[i])));
@@ -393,6 +503,42 @@ fn run<C: Code>(
         write_file(&with_suffix(prefix, ".spectra-cn.cni"), |w| out.write_spectra_cn(None, w))?;
     }
     write_file(&with_suffix(prefix, ".spectra-asm.asmi"), |w| out.write_spectra_asm(w))?;
+    if let Some(arp) = track.ar {
+        let ar = Table::open(arp)?;
+        let mut summaries = Vec::with_capacity(n);
+        for (i, name) in names.iter().enumerate() {
+            detail!("the copy-number track of {name}");
+            let each = &mut track.each;
+            let mut hand = |p: &TrackPiece| match each {
+                Some(f) => f(i, p),
+                None => Ok(()),
+            };
+            let Some((co, depth)) = track.copy else {
+                track::walk(paths[i], k, &ar, tabs, opts.batch, pool, &mut hand)?;
+                continue;
+            };
+            let (wp, bp) = (with_suffix(prefix, &format!(".{name}.windows.tsv")), with_suffix(prefix, &format!(".{name}.copy.bed")));
+            let (mut ww, mut bw) = (create(&wp)?, create(&bp)?);
+            let mut cw = CopyWriter::new(name, k, depth, co, opts.header.as_deref(), (&mut ww, &wp), (&mut bw, &bp))?;
+            track::walk(paths[i], k, &ar, tabs, opts.batch, pool, &mut |p| {
+                cw.piece(p)?;
+                hand(p)
+            })?;
+            summaries.push(cw.finish()?);
+            finish(ww, &wp)?;
+            finish(bw, &bp)?;
+        }
+        if let Some((_, depth)) = track.copy {
+            let t = CopyTrack { depth, cutoff: track::collapse_cutoff(depth), assemblies: summaries, assembled_missing: missing_in, unassembled };
+            write_file(&with_suffix(prefix, ".copy.stats"), |w| {
+                if let Some(h) = &opts.header {
+                    writeln!(w, "{}", h.trim_end())?;
+                }
+                t.write_stats(w)
+            })?;
+            out.copy = Some(t);
+        }
+    }
     Ok(out)
 }
 
@@ -570,13 +716,16 @@ impl Spectrum {
 /// The merge's tallies: per assembly (then both together, with two) the
 /// copy-number spectrum, the solid k-mers found and the distinct k-mers;
 /// per assembly its k-mers not in the reads, in order; with two, the
-/// assembly spectrum.
+/// assembly spectrum; for the copy-number track, the copies missing from
+/// the assemblies of the k-mers they have and of those they lack.
 struct Merged<C> {
     cn: Vec<Vec<Spectrum>>,
     found: Vec<u64>,
     distinct: Vec<u64>,
     ao: Vec<Vec<C>>,
     asm: Vec<Spectrum>,
+    missing_in: u64,
+    unassembled: u64,
 }
 
 impl<C: Code> Merged<C> {
@@ -588,15 +737,26 @@ impl<C: Code> Merged<C> {
             distinct: vec![0; sets],
             ao: (0..n).map(|_| Vec::new()).collect(),
             asm: if n == 2 { vec![Spectrum::new(); 7] } else { Vec::new() },
+            missing_in: 0,
+            unassembled: 0,
         }
     }
 
     /// One k-mer: `cs` holds its count in the reads, then in each assembly
-    /// (0 where absent).
+    /// (0 where absent); `rounded[r]` is `round(r / c)` for the track.
     #[inline]
-    fn add(&mut self, x: C, cs: &[u16], solid: u32) {
+    fn add(&mut self, x: C, cs: &[u16], solid: u32, rounded: Option<&[u32]>) {
         let r = cs[0] as u32;
         let n = self.ao.len();
+        if let Some(rounded) = rounded {
+            let a: u32 = cs[1..].iter().map(|&a| a as u32).sum();
+            let want = rounded[r as usize];
+            if a == 0 {
+                self.unassembled += want as u64;
+            } else {
+                self.missing_in += want.saturating_sub(a) as u64;
+            }
+        }
         for i in 0..n {
             let a = cs[1 + i] as u32;
             self.tally(i, r, a, solid);
@@ -663,6 +823,8 @@ impl<C: Code> Merged<C> {
         for (x, y) in self.asm.iter_mut().zip(&o.asm) {
             x.absorb(y);
         }
+        self.missing_in += o.missing_in;
+        self.unassembled += o.unassembled;
     }
 }
 
@@ -701,32 +863,65 @@ fn unit_bounds<C: Code>(fx: &[&FastkTable], units: usize) -> Vec<Vec<u64>> {
 /// The reads' table merged with the assemblies', in ranges of k-mer space
 /// on the current pool's threads, each reading its range in order with
 /// its own file descriptors and big blocks (the reads' table may be tens of
-/// GB on a network file system).
-fn merge<C: Code>(reads: &FastkTable, asms: &[&FastkTable], solid: u32, threads: usize) -> Merged<C> {
+/// GB on a network file system). With `ar`, writes the assemblies' k-mers
+/// in the reads there with their read counts, a wave of ranges at a time.
+fn merge<C: Code>(
+    reads: &FastkTable,
+    asms: &[&FastkTable],
+    solid: u32,
+    threads: usize,
+    mut ar: Option<&mut KtabStream>,
+    rounded: Option<&[u32]>,
+) -> Result<Merged<C>> {
     let mut tabs = vec![reads];
     tabs.extend_from_slice(asms);
     let biggest = tabs.iter().map(|t| t.len()).max().unwrap_or(0);
     // ranges of at least 4k entries, 16 per thread at most
-    let units = ((biggest >> 12) as usize).clamp(1, 16 * threads.max(1));
+    let mut units = ((biggest >> 12) as usize).clamp(1, 16 * threads.max(1));
+    if ar.is_some() {
+        // ... and of at most about 8M assembly k-mers, whose entries for
+        // `ar` are held until their wave (two ranges a thread) is written
+        let held: u64 = asms.iter().map(|t| t.len()).sum();
+        units = units.max((held >> 23) as usize).min(1 << 16);
+    }
     let bounds = unit_bounds::<C>(&tabs, units);
+    let nunits = bounds.len() - 1;
+    let wave = if ar.is_some() { 2 * threads.max(1) } else { nunits.max(1) };
+    let enc = ar.as_ref().map(|s| s.encoder());
     let eb = reads.entry_bytes() as u64;
     let progress = Progress::new("comparing", Some(reads.len() * eb), Unit::Bytes);
-    let parts: Vec<Merged<C>> = (0..bounds.len() - 1)
-        .into_par_iter()
-        .map(|u| {
-            let (from, to) = (&bounds[u], &bounds[u + 1]);
-            let mut acc = Merged::new(asms.len());
-            merge_range::<C>(&tabs, from, to, |x, cs| acc.add(x, cs, solid));
-            progress.add((to[0] - from[0]) * eb);
-            acc
-        })
-        .collect();
-    progress.finish();
     let mut all = Merged::new(asms.len());
-    for p in parts {
-        all.absorb(p);
+    for w in (0..nunits).step_by(wave) {
+        let parts: Vec<(Merged<C>, Chunk)> = (w..(w + wave).min(nunits))
+            .into_par_iter()
+            .map(|u| {
+                let (from, to) = (&bounds[u], &bounds[u + 1]);
+                let mut acc = Merged::new(asms.len());
+                let (mut bytes, mut runs) = (Vec::new(), Vec::new());
+                merge_range::<C>(&tabs, from, to, |x, cs| {
+                    acc.add(x, cs, solid, rounded);
+                    if let Some(e) = &enc
+                        && cs[0] > 0
+                        && cs[1..].iter().any(|&a| a > 0)
+                    {
+                        e.put(x, cs[0], &mut bytes, &mut runs);
+                    }
+                });
+                progress.add((to[0] - from[0]) * eb);
+                (acc, (bytes, runs))
+            })
+            .collect();
+        let mut chunks = Vec::with_capacity(parts.len());
+        for (p, c) in parts {
+            all.absorb(p);
+            chunks.push(c);
+        }
+        if let Some(s) = ar.as_deref_mut() {
+            s.append(&chunks)?;
+        }
     }
-    all
+    progress.finish();
+    Ok(all)
 }
 
 /// Merges entries `from[i]..to[i]` of up to three tables, calling `f(kmer,

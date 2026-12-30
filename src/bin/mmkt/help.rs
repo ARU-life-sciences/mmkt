@@ -416,8 +416,32 @@ afresh (MerquryFK adds to an old one). An empty record is a sequence, as in Fast
 FastK 1.2 merges it with the next record, so MerquryFK on 1.2 numbers the later records one
 lower, and its BED positions in the next record are too high by the header's length.
 
+With --windows LEN, comp also makes the copy-number track. With c the read count of one copy
+(--depth; by default from READS.hist, and with one assembly the count of all its haplotypes
+together), a k-mer seen r times in the reads is in about r/c copies; with a copies in the
+assemblies (both judged together: give both haplotypes), its ratio x = r/(c a) is about 1 where
+the assemblies hold it as often as the genome, 2 or more where they hold fewer copies
+(collapsed: rDNA, satellites, duplications assembled once) and about 0.5 where they hold more
+(expanded: a haplotype assembled twice). A position is collapsed if x >= t = max(1.5,
+1 + 2/sqrt(c)) and expanded if x <= 1/t; segments are the stretches where collapsed (or
+expanded) positions outnumber the rest by at least --min-score (maximal scoring segments).
+  PREFIX.ASM.windows.tsv     one line per window of LEN k-mer positions (as 'mmkt windows'):
+                             seq, start, end, kmers (positions with a k-mer), unsupported
+                             (not in the reads), capped (read count at the cap of 32767, so
+                             copies too low), copies (median r/c), ratio (median x), ge2
+                             (share of positions with x >= 2), missing (bases: per position
+                             (round(r/c) - a)/a where positive, Merfin's K*)
+  PREFIX.ASM.copy.bed        collapsed and expanded segments, 0-based, in bases: seq, start,
+                             end, type, score, strand (.), kmers, copies (mean r/c), assembled
+                             (mean a), missing
+  PREFIX.copy.stats          per assembly: depth, cut-off, positions, median ratio, segments
+                             and their bases, missing bases; then the copies of the read
+                             k-mers in no assembly
+These files start with the provenance line ('#mm ...'); MerquryFK's never do.
+
 The reads' table is read once, in order, never held in memory. Memory is that of counting an
-assembly (--mem), or --batch bases and 8 bytes per assembly k-mer not in the reads.";
+assembly (--mem), or --batch bases and 8 bytes per assembly k-mer not in the reads; with
+--windows, also about 30 bytes per base of --batch while the track is made.";
 
 pub const COMP_AFTER: &str = "\
 Inputs in these examples:
@@ -430,6 +454,8 @@ Examples:
   mmkt comp reads hap1.fa.gz -o qv/hap1                # qv/hap1.qv, qv/hap1.hap1.qv, ...
   mmkt comp reads hap1.fa.gz hap2.fa.gz -o qv/both -T 8 --tmp /tmp
   MerquryFK -k -T1 reads hap1.fa.gz hap2.fa.gz qv/both  # the same files, and the plots
+  mmkt comp reads hap1.fa.gz hap2.fa.gz -o cn/both --windows 10k   # and the copy-number track
+  awk '$4 == \"collapsed\" && $8 / $9 >= 4' cn/both.hap1.copy.bed  # collapsed 4-fold or more
 
 Output of 'mmkt comp reads asm1.fa -o out', where asm1.fa is a simulated assembly with errors:
 out.qv and out.completeness.stats

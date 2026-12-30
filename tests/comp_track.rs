@@ -1,0 +1,512 @@
+//! `mmkt comp --windows`, the copy-number track, against a naive model of
+//! its definition (src/comp/track.rs): per position the reads' count `r`
+//! and the copies `a` summed over the assemblies, from hash maps of the
+//! k-mers; windows; maximal scoring segments by their recursive definition;
+//! the merge's totals. A diploid with a repeat collapsed in both
+//! haplotypes, a haplotype region assembled twice, heterozygous sites, an
+//! N gap, a satellite past the count cap, an empty record and one shorter
+//! than k; judged as two assemblies and as one, on 1 and 3 threads, in one
+//! batch and in pieces. Also: the phase-1 files are the same with and
+//! without the track, and `comp_files_with` hands over the same values.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use mmkt::comp::track::{collapse_cutoff, CopyOptions, NO_KMER};
+use mmkt::comp::{comp_files, comp_files_with, open_reads, CompOptions};
+use mmkt::{Counter, TableOptions};
+
+const K: usize = 21;
+const CAP: u32 = 32767;
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+    fn seq(&mut self, n: usize) -> Vec<u8> {
+        (0..n).map(|_| b"ACGT"[self.below(4)]).collect()
+    }
+    fn mutate(&mut self, s: &mut [u8], n: usize) {
+        for _ in 0..n {
+            let i = self.below(s.len());
+            let b = s[i].to_ascii_uppercase();
+            let alt: Vec<u8> = b"ACGT".iter().copied().filter(|&c| c != b).collect();
+            s[i] = alt[self.below(3)];
+        }
+    }
+}
+
+fn code(b: u8) -> Option<u64> {
+    match b {
+        b'a' | b'A' => Some(0),
+        b'c' | b'C' => Some(1),
+        b'g' | b'G' => Some(2),
+        b't' | b'T' => Some(3),
+        _ => None,
+    }
+}
+
+/// The canonical k-mer at each position (None where it has a base other
+/// than a/c/g/t).
+fn kmers(s: &[u8]) -> Vec<Option<u64>> {
+    if s.len() < K {
+        return Vec::new();
+    }
+    (0..=s.len() - K)
+        .map(|i| {
+            let (mut f, mut r) = (0u64, 0u64);
+            for (j, &b) in s[i..i + K].iter().enumerate() {
+                let c = code(b)?;
+                f = f << 2 | c;
+                r |= (3 - c) << (2 * j);
+            }
+            Some(f.min(r))
+        })
+        .collect()
+}
+
+fn counts<S: AsRef<[u8]>>(seqs: &[S]) -> HashMap<u64, u32> {
+    let mut m = HashMap::new();
+    for s in seqs {
+        for x in kmers(s.as_ref()).into_iter().flatten() {
+            *m.entry(x).or_insert(0) += 1;
+        }
+    }
+    m.values_mut().for_each(|c| *c = (*c).min(CAP));
+    m
+}
+
+fn fasta(path: &Path, recs: &[(&str, Vec<u8>)]) {
+    let mut s = Vec::new();
+    for (name, seq) in recs {
+        s.extend_from_slice(format!(">{name} a description\n").as_bytes());
+        for line in seq.chunks(60) {
+            s.extend_from_slice(line);
+            s.push(b'\n');
+        }
+    }
+    std::fs::write(path, s).unwrap();
+}
+
+fn dir(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("mmkt-test-track-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(d.join("tmp")).unwrap();
+    d
+}
+
+type Asm = Vec<(&'static str, Vec<u8>)>;
+
+/// The sample: reads (both haplotypes 8 times, error fragments, a
+/// satellite read 33,000 times) and the two haplotype assemblies.
+fn sample() -> (Vec<Vec<u8>>, Asm, Asm) {
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    let (a, rep, b, c, e) = (rng.seq(50_000), rng.seq(1_500), rng.seq(6_000), rng.seq(6_000), rng.seq(10_000));
+    let (x1, x2) = (rng.seq(2_000), rng.seq(2_500));
+    let mut a2 = a.clone();
+    rng.mutate(&mut a2, 40);
+    let sat = rng.seq(25);
+    // the haplotypes: the repeat 3 times in each, a region on each alone
+    let hap1 = [&a, &rep, &b, &rep, &c, &rep, &e, &x1].map(|s| s.as_slice()).concat();
+    let hap2 = [&a2, &rep, &b, &rep, &c, &rep, &e, &x2].map(|s| s.as_slice()).concat();
+    let mut reads: Vec<Vec<u8>> = Vec::new();
+    for _ in 0..8 {
+        reads.push(hap1.clone());
+        reads.push(hap2.clone());
+    }
+    for _ in 0..30 {
+        let at = rng.below(hap1.len() - 300);
+        let mut f = hap1[at..at + 300].to_vec();
+        rng.mutate(&mut f, 2);
+        reads.push(f);
+    }
+    reads.extend(std::iter::repeat_n(sat.clone(), 33_000));
+    // hap1: the repeat once, an N gap and soft-masking in a, the satellite,
+    // a record shorter than k, an empty one
+    let mut ctg1 = [&a, &rep, &b, &c, &e, &x1].map(|s| s.as_slice()).concat();
+    ctg1[20_000..20_050].fill(b'N');
+    ctg1[30_000..31_000].make_ascii_lowercase();
+    let asm1: Asm = vec![("h1ctg1", ctg1), ("short", a[..15].to_vec()), ("empty", Vec::new()), ("sat", sat)];
+    // hap2: the repeat once, its own region assembled twice
+    let ctg2 = [&a2, &rep, &b, &c, &e, &x2, &x2].map(|s| s.as_slice()).concat();
+    let asm2: Asm = vec![("h2ctg1", ctg2)];
+    (reads, asm1, asm2)
+}
+
+/// The model's values at one position: `None` without a k-mer, else
+/// (r, a).
+type Pos = Option<(u32, u32)>;
+
+fn positions(seq: &[u8], reads: &HashMap<u64, u32>, asms: &[HashMap<u64, u32>]) -> Vec<Pos> {
+    kmers(seq)
+        .into_iter()
+        .map(|x| x.map(|x| (reads.get(&x).copied().unwrap_or(0), asms.iter().map(|m| m.get(&x).copied().unwrap_or(0)).sum::<u32>().max(1))))
+        .collect()
+}
+
+/// The maximal scoring segments of `x[from..to]` by their recursive
+/// definition (the best stretch, the shortest of the best, then the
+/// leftmost; then those left and right of it), as (start, end, score).
+fn segments(x: &[i64]) -> Vec<(usize, usize, i64)> {
+    let mut out = Vec::new();
+    let mut todo = vec![(0, x.len())];
+    while let Some((from, to)) = todo.pop() {
+        let mut best: Option<(i64, usize, usize)> = None;
+        let (mut p, mut minp, mut mini) = (0i64, 0i64, from);
+        for b in from..to {
+            p += x[b];
+            let s = p - minp;
+            if s > 0 {
+                let better = match best {
+                    None => true,
+                    Some((v, ba, bb)) => s > v || (s == v && b + 1 - mini < bb - ba),
+                };
+                if better {
+                    best = Some((s, mini, b + 1));
+                }
+            }
+            // the latest least prefix: the shortest best stretch ending here
+            if p <= minp {
+                (minp, mini) = (p, b + 1);
+            }
+        }
+        if let Some((s, a, b)) = best {
+            out.push((a, b, s));
+            todo.push((from, a));
+            todo.push((b, to));
+        }
+    }
+    out.sort();
+    out
+}
+
+fn f2(x: Option<f32>, p: usize) -> String {
+    x.map_or("NA".to_string(), |x| format!("{x:.p$}"))
+}
+
+fn upper_median(v: &mut [f32]) -> Option<f32> {
+    v.sort_by(|a, b| a.total_cmp(b));
+    v.get(v.len() / 2).copied()
+}
+
+struct Model {
+    windows: String,
+    bed: String,
+    kmers: u64,
+    unsupported: u64,
+    capped: u64,
+    missing: f64,
+    collapsed: (u64, u64),
+    expanded: (u64, u64),
+    ratios: Vec<f32>,
+}
+
+/// One assembly's windows and segments, as the track defines them.
+fn model(asm: &Asm, reads: &HashMap<u64, u32>, tabs: &[HashMap<u64, u32>], depth: f64, window: usize, min_score: f64, header: &str) -> Model {
+    let t = collapse_cutoff(depth) as f32;
+    let mut m = Model {
+        windows: format!("{header}\n#seq\tstart\tend\tkmers\tunsupported\tcapped\tcopies\tratio\tge2\tmissing\n"),
+        bed: format!("{header}\n#seq\tstart\tend\ttype\tscore\tstrand\tkmers\tcopies\tassembled\tmissing\n"),
+        kmers: 0,
+        unsupported: 0,
+        capped: 0,
+        missing: 0.,
+        collapsed: (0, 0),
+        expanded: (0, 0),
+        ratios: Vec::new(),
+    };
+    for (name, seq) in asm {
+        let pos = positions(seq, reads, tabs);
+        // per position: copies, ratio, missing
+        let vals: Vec<Option<(f32, f32, f64, u32, u32)>> = pos
+            .iter()
+            .map(|p| {
+                p.map(|(r, a)| {
+                    let copies = (r as f64 / depth) as f32;
+                    let want = (r as f64 / depth).round() as u32;
+                    (copies, copies / a as f32, want.saturating_sub(a) as f64 / a as f64, r, a)
+                })
+            })
+            .collect();
+        for (w, chunk) in vals.chunks(window).enumerate() {
+            let (mut n, mut un, mut cap, mut twice, mut miss) = (0u64, 0u64, 0u64, 0u64, 0f64);
+            let (mut cs, mut rs) = (Vec::new(), Vec::new());
+            for &(copies, ratio, mi, r, _) in chunk.iter().flatten() {
+                n += 1;
+                un += (r == 0) as u64;
+                cap += (r >= CAP) as u64;
+                twice += (ratio >= 2.) as u64;
+                miss += mi;
+                cs.push(copies);
+                rs.push(ratio);
+            }
+            m.ratios.extend_from_slice(&rs);
+            let ge2 = (n > 0).then(|| twice as f32 / n as f32);
+            let (start, end) = (w * window, w * window + chunk.len());
+            m.windows += &format!(
+                "{name}\t{start}\t{end}\t{n}\t{un}\t{cap}\t{}\t{}\t{}\t{miss:.1}\n",
+                f2(upper_median(&mut cs), 2),
+                f2(upper_median(&mut rs), 3),
+                f2(ge2, 4)
+            );
+            m.kmers += n;
+            m.unsupported += un;
+            m.capped += cap;
+            m.missing += miss;
+        }
+        let mut rows: Vec<(usize, usize, String)> = Vec::new();
+        for kind in ["collapsed", "expanded"] {
+            let score: Vec<i64> = vals
+                .iter()
+                .map(|v| match v {
+                    Some((_, ratio, _, r, _)) if *r > 0 && (if kind == "collapsed" { *ratio >= t } else { *ratio <= 1. / t }) => 1,
+                    _ => -1,
+                })
+                .collect();
+            for (s, e, sc) in segments(&score) {
+                if (sc as f64) < min_score {
+                    continue;
+                }
+                let inside: Vec<_> = vals[s..e].iter().flatten().collect();
+                let n = inside.len() as f64;
+                let copies: f64 = inside.iter().map(|v| v.0 as f64).sum();
+                let a: f64 = inside.iter().map(|v| v.4 as f64).sum();
+                let miss: f64 = inside.iter().map(|v| v.2).sum();
+                let end = e + K - 1;
+                let tally = if kind == "collapsed" { &mut m.collapsed } else { &mut m.expanded };
+                tally.0 += 1;
+                tally.1 += (end - s) as u64;
+                rows.push((s, e, format!("{name}\t{s}\t{end}\t{kind}\t{sc}\t.\t{n}\t{:.2}\t{:.2}\t{miss:.1}\n", copies / n, a / n)));
+            }
+        }
+        rows.sort_by_key(|r| (r.0, r.1));
+        for (_, _, row) in rows {
+            m.bed += &row;
+        }
+    }
+    m
+}
+
+/// Median ratio as the summary gives it: bins 0.01 wide, the last for 20
+/// and up.
+fn binned_median(ratios: &[f32]) -> Option<f64> {
+    let mut bins = vec![0u64; 2001];
+    for &r in ratios {
+        bins[((r * 100.) as usize).min(2000)] += 1;
+    }
+    let n = ratios.len() as u64;
+    let mut seen = 0;
+    for (b, &c) in bins.iter().enumerate() {
+        seen += c;
+        if seen > n / 2 {
+            return Some(b as f64 / 100.);
+        }
+    }
+    None
+}
+
+fn run(name: &str, two: bool) {
+    let d = dir(name);
+    let (reads, asm1, asm2) = sample();
+    let c = Counter::new(K).unwrap().threads(2).count_seqs(&reads).unwrap();
+    c.write_table(d.join("reads"), &TableOptions::default()).unwrap();
+    c.write_hist(d.join("reads")).unwrap();
+    fasta(&d.join("hap1.fa"), &asm1);
+    fasta(&d.join("hap2.fa"), &asm2);
+    let (table, hist) = open_reads(d.join("reads")).unwrap();
+    let rmap = counts(&reads);
+    let asms: Vec<&Asm> = if two { vec![&asm1, &asm2] } else { vec![&asm1] };
+    let tabs: Vec<HashMap<u64, u32>> = asms.iter().map(|a| counts(&a.iter().map(|r| r.1.clone()).collect::<Vec<_>>())).collect();
+    let names = ["hap1", "hap2"];
+    let files: Vec<(&str, PathBuf)> = (0..asms.len()).map(|i| (names[i], d.join(format!("{}.fa", names[i])))).collect();
+    // one copy of one haplotype is 8 reads; one assembly of a diploid is
+    // judged at the depth of both together
+    let depth = if two { 8. } else { 16. };
+    let header = "#mm {\"test\":true}";
+
+    // the merge's totals
+    let (mut missing_in, mut unassembled) = (0u64, 0u64);
+    let mut all: Vec<u64> = rmap.keys().copied().collect();
+    for t in &tabs {
+        all.extend(t.keys().copied());
+    }
+    all.sort_unstable();
+    all.dedup();
+    for x in &all {
+        let r = rmap.get(x).copied().unwrap_or(0);
+        let a: u32 = tabs.iter().map(|t| t.get(x).copied().unwrap_or(0)).sum();
+        let want = (r as f64 / depth).round() as u32;
+        if a == 0 {
+            unassembled += want as u64;
+        } else {
+            missing_in += want.saturating_sub(a) as u64;
+        }
+    }
+
+    let plain = CompOptions { threads: 2, temp_dir: Some(d.join("tmp")), ..Default::default() };
+    comp_files(&table, &hist, &files, d.join("plain"), &plain).unwrap();
+    for (threads, batch, window, min_score) in [(1, 1 << 26, 1000, 100.), (3, 1 << 16, 4096, 50.)] {
+        let models: Vec<Model> = asms.iter().map(|a| model(a, &rmap, &tabs, depth, window, min_score, header)).collect();
+        let opts = CompOptions {
+            threads,
+            batch,
+            temp_dir: Some(d.join("tmp")),
+            copy: Some(CopyOptions { window, depth: Some(depth), min_score }),
+            header: Some(header.to_string()),
+            ..Default::default()
+        };
+        let tag = format!("T{threads}w{window}");
+        let out = d.join(&tag);
+        // the pieces handed over: per assembly and sequence, in order
+        let mut got: HashMap<(usize, usize), (String, usize, Vec<u32>, Vec<u32>)> = HashMap::new();
+        let comp = comp_files_with(
+            &table,
+            &hist,
+            &files,
+            &out,
+            &opts,
+            Some(&mut |i, p| {
+                let e = got.entry((i, p.seq)).or_insert_with(|| (p.name.to_string(), p.seq_len, Vec::new(), Vec::new()));
+                assert_eq!(p.offset, e.2.len(), "{tag}: pieces of {} out of order", p.name);
+                e.2.extend_from_slice(p.reads);
+                e.3.extend_from_slice(p.asm);
+                Ok(())
+            }),
+        )
+        .unwrap();
+        for (i, asm) in asms.iter().enumerate() {
+            for (s, (name, seq)) in asm.iter().enumerate() {
+                let (gname, glen, gr, ga) = got.get(&(i, s)).unwrap_or_else(|| panic!("{tag}: no piece of {name}"));
+                assert_eq!((gname.as_str(), *glen), (*name, seq.len()));
+                let want = positions(seq, &rmap, &tabs);
+                let gpos: Vec<Pos> = gr.iter().zip(ga).map(|(&r, &a)| (r != NO_KMER).then_some((r, a))).collect();
+                assert_eq!(gpos, want, "{tag}: values of {name}");
+                assert!(gr.iter().zip(ga).all(|(&r, &a)| (r == NO_KMER) == (a == NO_KMER)));
+            }
+        }
+        // the phase-1 files are MerquryFK's whatever the track
+        let mut p1 = vec![".qv".to_string(), ".completeness.stats".into(), ".spectra-asm.asmi".into()];
+        for (n, _) in &files {
+            p1.extend([format!(".{n}.qv"), format!(".{n}_only.bed"), format!(".{n}.spectra-cn.cni")]);
+        }
+        if two {
+            p1.push(".spectra-cn.cni".into());
+        }
+        for s in &p1 {
+            let read = |p: &Path| std::fs::read(format!("{}{s}", p.display())).unwrap_or_else(|e| panic!("{}{s}: {e}", p.display()));
+            assert!(read(&d.join("plain")) == read(&out), "{tag}: {s} differs with the track");
+        }
+        // windows, segments, totals
+        let t = comp.copy.expect("a track");
+        assert_eq!((t.depth, t.cutoff, t.assembled_missing, t.unassembled), (depth, collapse_cutoff(depth), missing_in, unassembled), "{tag}");
+        let mut sum_missing = 0.;
+        for (i, (n, _)) in files.iter().enumerate() {
+            let m = &models[i];
+            let w = std::fs::read_to_string(format!("{}.{n}.windows.tsv", out.display())).unwrap();
+            assert!(w == m.windows, "{tag} {n}: windows differ\n{}", first_diff(&w, &m.windows));
+            let b = std::fs::read_to_string(format!("{}.{n}.copy.bed", out.display())).unwrap();
+            assert!(b == m.bed, "{tag} {n}: segments differ\ngot:\n{b}\nwant:\n{}", m.bed);
+            let s = &t.assemblies[i];
+            assert_eq!(
+                (s.name.as_str(), s.kmers, s.unsupported, s.capped, s.collapsed, s.collapsed_bases, s.expanded, s.expanded_bases),
+                (*n, m.kmers, m.unsupported, m.capped, m.collapsed.0, m.collapsed.1, m.expanded.0, m.expanded.1),
+                "{tag}"
+            );
+            assert!((s.missing - m.missing).abs() < 1e-6 * m.missing.max(1.), "{tag}: {} {}", s.missing, m.missing);
+            assert_eq!(s.median_ratio, binned_median(&m.ratios), "{tag}");
+            sum_missing += s.missing;
+        }
+        // the windows of all assemblies add up to the merge's total
+        assert!((sum_missing - missing_in as f64).abs() < 1e-6 * sum_missing.max(1.), "{tag}: {sum_missing} {missing_in}");
+        let stats = std::fs::read_to_string(format!("{}.copy.stats", out.display())).unwrap();
+        assert!(stats.starts_with(&format!("{header}\nAssembly\tDepth\t")), "{stats}");
+        assert!(stats.ends_with(&format!("(not assembled)\t{depth:.2}\t{:.2}\t-\t-\t-\t-\t-\t-\t-\t-\t{unassembled}\n", collapse_cutoff(depth))), "{stats}");
+    }
+
+    // what the sample must show, beyond agreeing with the model
+    let t = comp_files(
+        &table,
+        &hist,
+        &files,
+        d.join("final"),
+        &CompOptions { threads: 2, temp_dir: Some(d.join("tmp")), copy: Some(CopyOptions { window: 1000, depth: Some(depth), min_score: 500. }), ..Default::default() },
+    )
+    .unwrap()
+    .copy
+    .unwrap();
+    let bed = |n: &str| std::fs::read_to_string(d.join(format!("final.{n}.copy.bed"))).unwrap();
+    let rows = |n: &str| -> Vec<(usize, usize, String)> {
+        bed(n)
+            .lines()
+            .skip(1)
+            .map(|l| {
+                let f: Vec<&str> = l.split('\t').collect();
+                (f[1].parse().unwrap(), f[2].parse().unwrap(), f[3].to_string())
+            })
+            .collect()
+    };
+    // the repeat (50,000..51,500 in both) is collapsed 3-fold
+    let rep = |n: &str| rows(n).into_iter().any(|(s, e, k)| k == "collapsed" && s <= 50_010 && e >= 51_490);
+    assert!(rep("hap1"), "{}", bed("hap1"));
+    assert!(t.assemblies[0].median_ratio.is_some_and(|m| (0.95..=1.05).contains(&m)), "{:?}", t.assemblies[0]);
+    if two {
+        assert!(rep("hap2"), "{}", bed("hap2"));
+        // hap2's own region, assembled twice: 73,500..78,500
+        assert!(rows("hap2").iter().any(|(s, e, k)| k == "expanded" && *s <= 73_510 && *e >= 78_490), "{}", bed("hap2"));
+        assert!(!rows("hap1").iter().any(|r| r.2 == "expanded"), "{}", bed("hap1"));
+    } else {
+        // alone, hap1's own region looks expanded by half
+        assert!(rows("hap1").iter().any(|(s, e, k)| k == "expanded" && *s <= 73_510 && *e >= 75_490), "{}", bed("hap1"));
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+fn first_diff(a: &str, b: &str) -> String {
+    for (i, (x, y)) in a.lines().zip(b.lines()).enumerate() {
+        if x != y {
+            return format!("line {}: got\n{x}\nwant\n{y}", i + 1);
+        }
+    }
+    format!("{} lines, want {}", a.lines().count(), b.lines().count())
+}
+
+#[test]
+fn track_matches_the_model_two_haplotypes() {
+    run("two", true);
+}
+
+#[test]
+fn track_matches_the_model_one_assembly() {
+    run("one", false);
+}
+
+#[test]
+fn track_refuses_bad_options() {
+    let d = dir("bad");
+    let c = Counter::new(K).unwrap().count_seqs([b"ACGTTGCAAGGCTTAGCCATGCAGTACGGT"]).unwrap();
+    c.write_table(d.join("r"), &TableOptions::default()).unwrap();
+    c.write_hist(d.join("r")).unwrap();
+    fasta(&d.join("a.fa"), &[("x", b"ACGTTGCAAGGCTTAGCCATGCAGTACGGT".to_vec())]);
+    let (table, hist) = open_reads(d.join("r")).unwrap();
+    let asm = [("a", d.join("a.fa"))];
+    for (copy, what) in [
+        (CopyOptions { window: 0, depth: Some(10.), min_score: 1. }, "window"),
+        (CopyOptions { window: 10, depth: Some(-1.), min_score: 1. }, "depth"),
+        (CopyOptions { window: 10, depth: Some(f64::NAN), min_score: 1. }, "depth"),
+        // a histogram without a peak
+        (CopyOptions { window: 10, depth: None, min_score: 1. }, "depth"),
+    ] {
+        let opts = CompOptions { threads: 1, temp_dir: Some(d.join("tmp")), copy: Some(copy), ..Default::default() };
+        let e = comp_files(&table, &hist, &asm, d.join("o"), &opts).unwrap_err().to_string();
+        assert!(e.contains(what), "{e}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}

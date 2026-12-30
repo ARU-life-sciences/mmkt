@@ -1,0 +1,602 @@
+//! The copy-number track: at every k-mer position of the assemblies, the
+//! k-mer's count in the reads against its copies in the assemblies, summed
+//! over windows and cut into collapsed and expanded segments
+//! (`mmkt comp --windows`).
+//!
+//! With `c` the depth of one copy, a k-mer seen `r` times in the reads is
+//! in about `r / c` copies in the genome; with `a` copies in the
+//! assemblies (one or both haplotypes, judged together), its *ratio*
+//! `x = r / (c a)` is about 1 where the assemblies hold it as often as the
+//! genome does, 2 or more where they hold fewer copies (collapsed: an rDNA
+//! array or a satellite assembled as a few units, a duplication assembled
+//! once) and about 0.5 where they hold more (expanded: a haplotype assembled
+//! twice). This is Merfin's K\* (Formenti et al. 2022): with
+//! `K_r = round(r / c)`, `K* = (K_r - a) / min(K_r, a)` is positive exactly
+//! where `x` rounds above 1.
+//!
+//! [`comp_files`](super::comp_files) with [`CopyOptions`] writes, per
+//! assembly `ASM`:
+//!
+//! | File | Holds |
+//! |---|---|
+//! | `PREFIX.ASM.windows.tsv` | one line per window of k-mer positions (as `mmkt windows`): the positions with a k-mer, those not in the reads, those at the count cap, the median copies `r / c` and ratio `x`, the share of positions with `x >= 2`, and the missing bases |
+//! | `PREFIX.ASM.copy.bed` | the collapsed and expanded segments, 0-based, half-open, in bases: type, score, then the k-mers in it, their mean copies in the reads and in the assemblies, and its missing bases |
+//!
+//! and `PREFIX.copy.stats`, the totals per assembly. The text files start
+//! with [`CompOptions::header`](super::CompOptions::header) if one is given.
+//!
+//! *Missing bases* are Merfin's: a k-mer the reads put in `K_r` copies and
+//! the assemblies in `a < K_r` lacks `K_r - a` copies; each of its `a`
+//! positions takes `(K_r - a) / a` of them, so the windows add up to the
+//! copies missing from the assemblies of the k-mers they have. Read
+//! k-mers in no assembly at all (`K_r` copies each, read errors having
+//! `K_r = 0`) are in no window: `PREFIX.copy.stats` gives their sum.
+//!
+//! A position is *collapsed* if `x` is at least the cut-off `t =
+//! max(1.5, 1 + 2 / sqrt(c))` ([`collapse_cutoff`]): halfway from one copy
+//! to two, and at low depth two standard deviations of a one-copy count
+//! above its mean. It is *expanded* if `x <= 1 / t` (and the reads have
+//! it). Each position scores +1 if it is collapsed and -1 if not (a
+//! position with no k-mer, or none in the reads, included), and the maximal
+//! scoring segments ([`Segmenter`](super::segments::Segmenter)) scoring at
+//! least [`CopyOptions::min_score`] are the collapsed segments; the same
+//! for expanded. A segment `s..e` of k-mer positions covers bases
+//! `s..e + k - 1`.
+//!
+//! Judge both haplotypes of a diploid together (two assemblies): then a
+//! k-mer on both haplotypes has `a = 2` and `r` about `2c`, one on one
+//! haplotype `a = 1` and `r` about `c`, and `x` is about 1 for both. With
+//! one assembly of a diploid, every k-mer the two haplotypes share would
+//! look collapsed by half, so the default depth for one assembly is that
+//! of all its haplotypes together ([`one_copy_depth`]), as Merfin
+//! advises, and its heterozygous k-mers then look expanded by half.
+//!
+//! Counts in a FastK table stop at 32,767, so `r / c` is too low for
+//! k-mers past about 32,767 / c copies (some 1,000 at 30x): the `capped`
+//! column counts the positions at the cap. Expect copy numbers to be right
+//! in rank but 15-29% off in value (read-depth biases in repeats), and the
+//! collapse cut-off to see a doubling at depth 15 and above.
+//!
+//! ```
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # let dir = std::env::temp_dir().join(format!("mmkt-doc-{}-track", std::process::id()));
+//! # std::fs::create_dir_all(&dir)?;
+//! use mmkt::comp::track::CopyOptions;
+//! use mmkt::comp::{comp_files, CompOptions};
+//! use mmkt::{Counter, Histogram, Table, TableOptions};
+//!
+//! let mut x = 3u64;
+//! let mut random = |n: usize| -> Vec<u8> {
+//!     (0..n)
+//!         .map(|_| {
+//!             x ^= x << 13;
+//!             x ^= x >> 7;
+//!             x ^= x << 17;
+//!             b"ACGT"[(x >> 32) as usize % 4]
+//!         })
+//!         .collect()
+//! };
+//! // a genome with a 1 kb repeat in 4 copies; the assembly has one
+//! let rep = random(1000);
+//! let (a, b, c, d, e) = (random(4000), random(3000), random(3000), random(3000), random(4000));
+//! let genome = [&a, &rep, &b, &rep, &c, &rep, &d, &rep, &e].concat();
+//! let asm = [&a, &rep, &b, &c, &d, &e].concat();
+//! let reads = Counter::new(21)?.threads(2).count_seqs(vec![&genome; 10])?;
+//! reads.write_table(dir.join("reads"), &TableOptions::default())?;
+//! reads.write_hist(dir.join("reads"))?;
+//! std::fs::write(dir.join("asm.fa"), [b">ctg1\n".as_slice(), &asm, b"\n"].concat())?;
+//!
+//! let (table, hist) = (Table::open(dir.join("reads"))?, Histogram::open(dir.join("reads"))?);
+//! // one copy is seen 10 times; windows of 1000 positions
+//! let copy = CopyOptions { window: 1000, depth: Some(10.), min_score: 100., ..Default::default() };
+//! let opts = CompOptions { threads: 2, temp_dir: Some(dir.clone()), copy: Some(copy), ..Default::default() };
+//! let c = comp_files(&table, &hist, &[("asm", dir.join("asm.fa"))], dir.join("out"), &opts)?;
+//! // the repeat's 980 k-mers are collapsed 4-fold, 3 copies of each missing
+//! let bed = std::fs::read_to_string(dir.join("out.asm.copy.bed"))?;
+//! assert!(bed.ends_with("ctg1\t4000\t5000\tcollapsed\t980\t.\t980\t4.00\t1.00\t2940.0\n"), "{bed}");
+//! let t = c.copy.unwrap();
+//! assert_eq!((t.assemblies[0].collapsed_bases, t.assembled_missing), (1000, 2940));
+//! let windows = std::fs::read_to_string(dir.join("out.asm.windows.tsv"))?;
+//! assert!(windows.contains("\nctg1\t4000\t5000\t1000\t0\t0\t4.00\t4.000\t0.9800\t2940.0\n"), "{windows}");
+//! # std::fs::remove_dir_all(&dir)?;
+//! # Ok(()) }
+//! ```
+
+use std::io::Write;
+use std::path::Path;
+
+use rayon::prelude::*;
+
+use super::segments::Segmenter;
+use crate::profile::profile_arena;
+use crate::{Error, Histogram, Result, Sequences, Table, MAX_COUNT};
+
+/// The value of [`TrackPiece::reads`] and [`TrackPiece::asm`] at a
+/// position with no k-mer: a base other than a/c/g/t in its k bases.
+pub const NO_KMER: u32 = u32::MAX;
+
+/// A stretch of one sequence of an assembly with, at each k-mer position,
+/// the k-mer's count in the reads and its copies in the assemblies. The
+/// pieces of a sequence come in order and cover its positions; a sequence
+/// with no positions (shorter than k) comes as one empty piece.
+#[derive(Clone, Copy, Debug)]
+pub struct TrackPiece<'a> {
+    /// The sequence's number in its file, from 0.
+    pub seq: usize,
+    /// The sequence's name (its record's ID).
+    pub name: &'a str,
+    /// The sequence's length in bases.
+    pub seq_len: usize,
+    /// The k-mer position of the piece's first, from 0 in the sequence.
+    pub offset: usize,
+    /// At each position `offset + i`: the k-mer's count in the reads (0 if
+    /// not there, at most 32,767), or [`NO_KMER`].
+    pub reads: &'a [u32],
+    /// At each position: the k-mer's count in each assembly (each at most
+    /// 32,767), summed, at least 1; or [`NO_KMER`].
+    pub asm: &'a [u32],
+}
+
+/// What the copy-number track is made with ([`CompOptions::copy`](super::CompOptions::copy)).
+/// The default: windows of 10,000 positions, the depth from the reads'
+/// histogram, segments scoring at least 1,000.
+#[derive(Clone, Debug)]
+pub struct CopyOptions {
+    /// Window length in k-mer positions (windows side by side, the last of
+    /// a sequence cut short).
+    pub window: usize,
+    /// The depth of one copy, `c`; `None`: [`one_copy_depth`].
+    pub depth: Option<f64>,
+    /// The least score of a segment written: its positions past the
+    /// cut-off, less the others.
+    pub min_score: f64,
+}
+
+impl Default for CopyOptions {
+    fn default() -> Self {
+        CopyOptions { window: 10_000, depth: None, min_score: 1000. }
+    }
+}
+
+/// The depth of one copy from the reads' histogram
+/// ([`Histogram::copy_depth`]): with two assemblies (both haplotypes) the
+/// depth of one haplotype's copy, with one the depth of all haplotypes
+/// together (the highest multiple with a peak at least a quarter as high as
+/// the highest, [`CopyDepth::highest_multiple`](crate::CopyDepth::highest_multiple)).
+/// `None` if the histogram has no peak.
+///
+/// ```
+/// use mmkt::comp::track::one_copy_depth;
+/// // a diploid: heterozygous k-mers at 15, homozygous at 30
+/// let mut counts = vec![(1, 5_000_000), (2, 400_000), (3, 50_000)];
+/// for c in 4..120u32 {
+///     let p = |m: f64, s: f64, n: f64| n * (-((c as f64 - m) / s).powi(2) / 2.).exp();
+///     counts.push((c, (p(15., 4., 30_000.) + p(30., 5.5, 60_000.)) as i64 + 1));
+/// }
+/// let h = mmkt::Histogram::from_counts(21, counts)?;
+/// let (both, one) = (one_copy_depth(&h, 2).unwrap(), one_copy_depth(&h, 1).unwrap());
+/// assert!((14.0..16.5).contains(&both) && (one / both - 2.).abs() < 1e-9, "{both} {one}");
+/// # Ok::<(), mmkt::Error>(())
+/// ```
+pub fn one_copy_depth(hist: &Histogram, assemblies: usize) -> Option<f64> {
+    let cd = hist.copy_depth()?;
+    Some(if assemblies >= 2 { cd.depth } else { cd.depth * cd.highest_multiple(0.25) as f64 })
+}
+
+/// The collapse cut-off on the ratio `x` at depth `c`: `max(1.5, 1 + 2 /
+/// sqrt(c))`. A position is expanded at `x` up to its inverse.
+///
+/// ```
+/// use mmkt::comp::track::collapse_cutoff;
+/// assert_eq!(collapse_cutoff(30.), 1.5);
+/// assert_eq!(collapse_cutoff(4.), 2.);
+/// ```
+pub fn collapse_cutoff(depth: f64) -> f64 {
+    (1. + 2. / depth.sqrt()).max(1.5)
+}
+
+/// The track's totals for one assembly ([`CopyTrack::assemblies`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CopySummary {
+    /// The assembly's name.
+    pub name: String,
+    /// Positions with a k-mer.
+    pub kmers: u64,
+    /// Those whose k-mer is not in the reads.
+    pub unsupported: u64,
+    /// Those whose k-mer's read count is at the cap (32,767): their copies
+    /// are underestimated.
+    pub capped: u64,
+    /// The median ratio `x` over the positions, to 0.01 (the higher middle
+    /// value; 20 for 20 or more), or `None` with no positions. Far from 1,
+    /// it says the depth is not that of one copy.
+    pub median_ratio: Option<f64>,
+    /// Missing bases (the sum over the windows).
+    pub missing: f64,
+    /// Collapsed segments, and the bases they cover.
+    pub collapsed: u64,
+    /// The bases the collapsed segments cover.
+    pub collapsed_bases: u64,
+    /// Expanded segments.
+    pub expanded: u64,
+    /// The bases the expanded segments cover.
+    pub expanded_bases: u64,
+}
+
+/// What the copy-number track found ([`Comp::copy`](super::Comp::copy)).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CopyTrack {
+    /// The depth of one copy used, `c`.
+    pub depth: f64,
+    /// The collapse cut-off on the ratio ([`collapse_cutoff`]).
+    pub cutoff: f64,
+    /// One per assembly.
+    pub assemblies: Vec<CopySummary>,
+    /// Copies missing from the assemblies of the k-mers they have: the sum
+    /// of `K_r - a` over k-mers with `K_r > a >= 1` (the windows of all
+    /// assemblies add up to it, but for rounding).
+    pub assembled_missing: u64,
+    /// Copies of the read k-mers in no assembly: the sum of `K_r` over them
+    /// (Merfin's missing k-mers, read errors aside).
+    pub unassembled: u64,
+}
+
+impl CopyTrack {
+    /// Writes `PREFIX.copy.stats`: a header, then per assembly its name,
+    /// the depth and cut-off, the positions with a k-mer, not in the reads
+    /// and at the count cap, the median ratio, the collapsed and expanded
+    /// segments with the bases they cover, and the missing bases; then a
+    /// line `(not assembled)` with the copies of the read k-mers in no
+    /// assembly as its missing bases.
+    ///
+    /// # Errors
+    ///
+    /// Writing fails.
+    pub fn write_stats(&self, w: &mut impl Write) -> std::io::Result<()> {
+        writeln!(
+            w,
+            "Assembly\tDepth\tCut-off\tK-mers\tNot in reads\tAt cap\tMedian ratio\tCollapsed\tCollapsed bp\tExpanded\tExpanded bp\tMissing"
+        )?;
+        for a in &self.assemblies {
+            let med = a.median_ratio.map_or("NA".to_string(), |m| format!("{m:.2}"));
+            writeln!(
+                w,
+                "{}\t{:.2}\t{:.2}\t{}\t{}\t{}\t{med}\t{}\t{}\t{}\t{}\t{:.0}",
+                a.name, self.depth, self.cutoff, a.kmers, a.unsupported, a.capped, a.collapsed, a.collapsed_bases, a.expanded, a.expanded_bases, a.missing
+            )?;
+        }
+        writeln!(w, "(not assembled)\t{:.2}\t{:.2}\t-\t-\t-\t-\t-\t-\t-\t-\t{}", self.depth, self.cutoff, self.unassembled)
+    }
+}
+
+/// `round(r / c)` for every count `r` up to the cap.
+pub(crate) fn copies_rounded(depth: f64) -> Vec<u32> {
+    (0..=MAX_COUNT as u32).map(|r| (r as f64 / depth).round() as u32).collect()
+}
+
+static ACGT: [bool; 256] = {
+    let mut t = [false; 256];
+    let b = b"ACGTacgt";
+    let mut i = 0;
+    while i < b.len() {
+        t[b[i] as usize] = true;
+        i += 1;
+    }
+    t
+};
+
+/// Positions `off..off + len` of sequence `seq`, at `at` in the batch.
+struct Piece {
+    seq: usize,
+    name: std::rc::Rc<str>,
+    seq_len: usize,
+    off: usize,
+    len: usize,
+    at: usize,
+}
+
+/// Every sequence of the file at `path` as [`TrackPiece`]s, in order: the
+/// read counts from `ar` (the assemblies' k-mers with their read counts),
+/// the copies summed over the assemblies' tables `asms`. Profiles about
+/// `batch` bases at a time on `pool`; `each` runs on the calling thread.
+/// Returns the number of sequences.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn walk(
+    path: &Path,
+    k: usize,
+    ar: &Table,
+    asms: &[Table],
+    batch: usize,
+    pool: &rayon::ThreadPool,
+    each: &mut dyn FnMut(&TrackPiece) -> Result<()>,
+) -> Result<u64> {
+    let batch = batch.max(1 << 16).max(4 * k);
+    let progress = crate::seqs::reading(&[path]);
+    let ierr = |e| Error::Input { path: path.to_path_buf(), source: e };
+    let mut r = progress.opener(4).open(path).map_err(ierr)?;
+    let mut seqs = Sequences::new();
+    let mut pieces: Vec<Piece> = Vec::new();
+    let mut bufs = (Vec::new(), Vec::new());
+    let mut nseq = 0usize;
+    while let Some(rec) = r.next().map_err(ierr)? {
+        let name: std::rc::Rc<str> = String::from_utf8_lossy(rec.id()).into();
+        let mut bases = Vec::new();
+        crate::seqs::push_bases(&rec, &mut bases);
+        let seq = nseq;
+        nseq += 1;
+        let npos = (bases.len() + 1).saturating_sub(k);
+        if npos == 0 {
+            pieces.push(Piece { seq, name, seq_len: bases.len(), off: 0, len: 0, at: seqs.total_bases() });
+            continue;
+        }
+        let mut off = 0;
+        while off < npos {
+            let room = batch.saturating_sub(seqs.total_bases()).max(1 << 16);
+            let len = (npos - off).min(room);
+            pieces.push(Piece { seq, name: name.clone(), seq_len: bases.len(), off, len, at: seqs.total_bases() });
+            seqs.push(&bases[off..off + len + k - 1]);
+            off += len;
+            if seqs.total_bases() >= batch {
+                run_batch(&seqs, &pieces, k, ar, asms, pool, &mut bufs, each)?;
+                seqs = Sequences::new();
+                pieces.clear();
+            }
+        }
+    }
+    if !pieces.is_empty() {
+        run_batch(&seqs, &pieces, k, ar, asms, pool, &mut bufs, each)?;
+    }
+    progress.finish();
+    Ok(nseq as u64)
+}
+
+/// Profiles a batch against the tables and hands its pieces to `each`.
+#[allow(clippy::too_many_arguments)]
+fn run_batch(
+    seqs: &Sequences,
+    pieces: &[Piece],
+    k: usize,
+    ar: &Table,
+    asms: &[Table],
+    pool: &rayon::ThreadPool,
+    (reads, asm): &mut (Vec<u32>, Vec<u32>),
+    each: &mut dyn FnMut(&TrackPiece) -> Result<()>,
+) -> Result<()> {
+    const SUB: usize = 1 << 18;
+    let (rp, ap) = pool.install(|| (profile_arena(ar, seqs), asms.iter().map(|t| profile_arena(t, seqs)).collect::<Vec<_>>()));
+    let (rp, ap): (&[u16], Vec<&[u16]>) = (&rp[..], ap.iter().map(|p| &p[..]).collect());
+    let arena = seqs.arena();
+    for p in pieces {
+        reads.clear();
+        reads.resize(p.len, 0);
+        asm.clear();
+        asm.resize(p.len, 0);
+        let pat = p.at;
+        pool.install(|| {
+            reads.par_chunks_mut(SUB).zip(asm.par_chunks_mut(SUB)).enumerate().for_each(|(ci, (rs, xs))| {
+                let at = pat + ci * SUB;
+                // a k-mer at q: k a/c/g/t bases from q on
+                let mut run = arena[at..at + k - 1].iter().fold(0usize, |n, &b| if ACGT[b as usize] { n + 1 } else { 0 });
+                for (i, (r, x)) in rs.iter_mut().zip(xs.iter_mut()).enumerate() {
+                    run = if ACGT[arena[at + i + k - 1] as usize] { run + 1 } else { 0 };
+                    if run >= k {
+                        *r = rp[at + i] as u32;
+                        *x = ap.iter().map(|a| a[at + i] as u32).sum::<u32>().max(1);
+                    } else {
+                        (*r, *x) = (NO_KMER, NO_KMER);
+                    }
+                }
+            })
+        });
+        each(&TrackPiece { seq: p.seq, name: &p.name, seq_len: p.seq_len, offset: p.off, reads, asm })?;
+    }
+    Ok(())
+}
+
+/// A window being filled.
+#[derive(Default)]
+struct Window {
+    kmers: u64,
+    unsupported: u64,
+    capped: u64,
+    twice: u64,
+    missing: f64,
+    copies: Vec<f32>,
+    ratios: Vec<f32>,
+}
+
+/// The sequence being read.
+struct Current {
+    seq: usize,
+    name: String,
+    npos: usize,
+    /// The first position of the window being filled.
+    start: usize,
+    win: Window,
+    collapsed: Segmenter,
+    expanded: Segmenter,
+}
+
+/// Bins of the ratio, 0.01 wide, for its median (the last holds 20 and up).
+const RATIO_BINS: usize = 2001;
+
+/// Writes one assembly's windows and segments from its [`TrackPiece`]s.
+pub(crate) struct CopyWriter<'w> {
+    k: usize,
+    window: usize,
+    min_score: f64,
+    cutoff: f32,
+    /// `r / c` and `round(r / c)` by count
+    copies: Vec<f32>,
+    rounded: Vec<u32>,
+    windows: (&'w mut dyn Write, &'w Path),
+    bed: (&'w mut dyn Write, &'w Path),
+    cur: Option<Current>,
+    sum: CopySummary,
+    ratio_bins: Vec<u64>,
+}
+
+impl<'w> CopyWriter<'w> {
+    /// A writer for assembly `name` at one-copy depth `depth`, writing the
+    /// header lines (after `header`, a provenance line, if given).
+    pub(crate) fn new(
+        name: &str,
+        k: usize,
+        depth: f64,
+        opts: &CopyOptions,
+        header: Option<&str>,
+        windows: (&'w mut dyn Write, &'w Path),
+        bed: (&'w mut dyn Write, &'w Path),
+    ) -> Result<CopyWriter<'w>> {
+        for (w, p, cols) in [
+            (&mut *windows.0, windows.1, "#seq\tstart\tend\tkmers\tunsupported\tcapped\tcopies\tratio\tge2\tmissing"),
+            (&mut *bed.0, bed.1, "#seq\tstart\tend\ttype\tscore\tstrand\tkmers\tcopies\tassembled\tmissing"),
+        ] {
+            if let Some(h) = header {
+                writeln!(w, "{}", h.trim_end()).map_err(|e| Error::io(p, e))?;
+            }
+            writeln!(w, "{cols}").map_err(|e| Error::io(p, e))?;
+        }
+        Ok(CopyWriter {
+            k,
+            window: opts.window.max(1),
+            min_score: opts.min_score,
+            cutoff: collapse_cutoff(depth) as f32,
+            copies: (0..=MAX_COUNT as u32).map(|r| (r as f64 / depth) as f32).collect(),
+            rounded: copies_rounded(depth),
+            windows,
+            bed,
+            cur: None,
+            sum: CopySummary { name: name.to_string(), ..Default::default() },
+            ratio_bins: vec![0; RATIO_BINS],
+        })
+    }
+
+    /// Takes the next piece.
+    pub(crate) fn piece(&mut self, p: &TrackPiece) -> Result<()> {
+        if self.cur.as_ref().is_none_or(|c| c.seq != p.seq) {
+            self.end_sequence()?;
+            self.cur = Some(Current {
+                seq: p.seq,
+                name: p.name.to_string(),
+                npos: (p.seq_len + 1).saturating_sub(self.k),
+                start: 0,
+                win: Window::default(),
+                collapsed: Segmenter::new().min_score(self.min_score).sums(4),
+                expanded: Segmenter::new().min_score(self.min_score).sums(4),
+            });
+        }
+        let cur = self.cur.as_mut().unwrap();
+        let (hi, lo) = (self.cutoff, 1. / self.cutoff);
+        for (i, (&r, &a)) in p.reads.iter().zip(p.asm).enumerate() {
+            let (col, exp, vals) = if r == NO_KMER {
+                (-1., -1., [0.; 4])
+            } else {
+                let w = &mut cur.win;
+                let (r, a) = (r.min(MAX_COUNT as u32), a.max(1));
+                let copies = self.copies[r as usize];
+                let ratio = copies / a as f32;
+                let miss = self.rounded[r as usize].saturating_sub(a) as f64 / a as f64;
+                w.kmers += 1;
+                w.unsupported += (r == 0) as u64;
+                w.capped += (r >= MAX_COUNT as u32) as u64;
+                w.twice += (ratio >= 2.) as u64;
+                w.missing += miss;
+                w.copies.push(copies);
+                w.ratios.push(ratio);
+                self.ratio_bins[((ratio * 100.) as usize).min(RATIO_BINS - 1)] += 1;
+                let col = if r > 0 && ratio >= hi { 1. } else { -1. };
+                let exp = if r > 0 && ratio <= lo { 1. } else { -1. };
+                (col, exp, [1., copies as f64, a as f64, miss])
+            };
+            cur.collapsed.push_values(col, &vals);
+            cur.expanded.push_values(exp, &vals);
+            let pos = p.offset + i;
+            if pos + 1 - cur.start == self.window {
+                write_window(&mut self.windows, &mut self.sum, &cur.name, cur.start, pos + 1, &mut cur.win)?;
+                cur.start = pos + 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes the last window and the segments of the sequence being read.
+    fn end_sequence(&mut self) -> Result<()> {
+        let Some(mut cur) = self.cur.take() else { return Ok(()) };
+        if cur.start < cur.npos {
+            write_window(&mut self.windows, &mut self.sum, &cur.name, cur.start, cur.npos, &mut cur.win)?;
+        }
+        let mut segs: Vec<(&str, _, Vec<f64>)> = Vec::new();
+        segs.extend(cur.collapsed.finish_with_sums().into_iter().map(|(s, v)| ("collapsed", s, v)));
+        segs.extend(cur.expanded.finish_with_sums().into_iter().map(|(s, v)| ("expanded", s, v)));
+        segs.sort_by_key(|(_, s, _)| (s.start, s.end));
+        let (w, path) = (&mut self.bed.0, self.bed.1);
+        for (kind, s, v) in segs {
+            let (start, end) = (s.start, s.end + self.k - 1);
+            let n = v[0].max(1.);
+            writeln!(w, "{}\t{start}\t{end}\t{kind}\t{:.0}\t.\t{}\t{:.2}\t{:.2}\t{:.1}", cur.name, s.score, v[0], v[1] / n, v[2] / n, v[3])
+                .map_err(|e| Error::io(path, e))?;
+            if kind == "collapsed" {
+                self.sum.collapsed += 1;
+                self.sum.collapsed_bases += (end - start) as u64;
+            } else {
+                self.sum.expanded += 1;
+                self.sum.expanded_bases += (end - start) as u64;
+            }
+        }
+        Ok(())
+    }
+
+    /// Ends the last sequence and gives the assembly's totals.
+    pub(crate) fn finish(mut self) -> Result<CopySummary> {
+        self.end_sequence()?;
+        let n: u64 = self.ratio_bins.iter().sum();
+        if n > 0 {
+            let mut seen = 0;
+            for (b, &c) in self.ratio_bins.iter().enumerate() {
+                seen += c;
+                if seen > n / 2 {
+                    self.sum.median_ratio = Some(b as f64 / 100.);
+                    break;
+                }
+            }
+        }
+        Ok(self.sum)
+    }
+}
+
+/// The median of `v` (the higher middle value), reordering it.
+fn median(v: &mut [f32]) -> Option<f32> {
+    if v.is_empty() {
+        return None;
+    }
+    let m = v.len() / 2;
+    Some(*v.select_nth_unstable_by(m, |a, b| a.total_cmp(b)).1)
+}
+
+/// Writes window `start..end` of sequence `name` and starts the next.
+fn write_window(out: &mut (&mut dyn Write, &Path), sum: &mut CopySummary, name: &str, start: usize, end: usize, w: &mut Window) -> Result<()> {
+    let fmt = |x: Option<f32>, p: usize| x.map_or("NA".to_string(), |x| format!("{x:.p$}"));
+    let twice = (w.kmers > 0).then(|| w.twice as f32 / w.kmers as f32);
+    writeln!(
+        out.0,
+        "{name}\t{start}\t{end}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.1}",
+        w.kmers,
+        w.unsupported,
+        w.capped,
+        fmt(median(&mut w.copies), 2),
+        fmt(median(&mut w.ratios), 3),
+        fmt(twice, 4),
+        w.missing
+    )
+    .map_err(|e| Error::io(out.1, e))?;
+    sum.kmers += w.kmers;
+    sum.unsupported += w.unsupported;
+    sum.capped += w.capped;
+    sum.missing += w.missing;
+    let (copies, ratios) = (std::mem::take(&mut w.copies), std::mem::take(&mut w.ratios));
+    *w = Window { copies, ratios, ..Default::default() };
+    w.copies.clear();
+    w.ratios.clear();
+    Ok(())
+}
