@@ -81,7 +81,7 @@ are related to existing issues, as noted in each entry.
 | FK-44 | Valid SAM records stop FastK; SAM N counts as `a` | yes | yes | none |
 | FK-45 | CRAM: <= 8 containers fail, 3.1/2.1 and a missing reference crash, 0x900 records counted | yes | yes (one or three) | none |
 | FK-48 | An empty FASTA record takes the next header line as sequence | yes | no: fixed after 1.2 | fixed in 059ec64 |
-| FK-49 | No build from a fresh clone since 003fa0d (htscodecs missing) | yes (13b5f7e) | yes | none |
+| FK-49 | No build from a fresh clone since 003fa0d (htscodecs missing) | yes (13b5f7e) | posted | **#38** |
 
 ---
 
@@ -2133,7 +2133,7 @@ hts_probe_cc.sh"
 Commit 003fa0d ("Latest versions of htslib and ONElib", 2026-12-15) updated the bundled htslib
 to 1.25. Its Makefile includes `htscodecs.mk` (HTSLIB/Makefile:152), which `configure` writes or,
 failing that, its own rule makes by running `./hts_probe_cc.sh` and including
-`htscodecs_bundled.mk` (HTSLIB/Makefile:131-135); and libhts.a is built from the sources in the
+`htscodecs_bundled.mk` (HTSLIB/Makefile:132-135); and libhts.a is built from the sources in the
 `htscodecs/` folder, a git submodule in htslib. None of the three is in the FastK repository, so
 `make libhts.a` fails; FastK's Makefile goes on regardless (`cd HTSLIB; make libhts.a; cd ..`), and
 the build stops at the link with `cannot find HTSLIB/libhts.a`. So no commit since 003fa0d,
@@ -2170,8 +2170,8 @@ ls: cannot access 'HTSLIB/hts_probe_cc.sh': No such file or directory
 
 Expected: `make` builds FastK and the other programs, as it does at 0e24fb4.
 
-Reproduced: **yes** (13b5f7e). Upstream: none (issues searched for "htscodecs", "hts_probe_cc",
-"libhts.a", "build", "compile", 2026-12-30).
+Reproduced: **yes** (13b5f7e). Upstream: **#38** (posted 2026-12-30,
+https://github.com/thegenemyers/FASTK/issues/38).
 
 ---
 

@@ -582,6 +582,7 @@ mmkt agrees with a naive model.
 - *Hits* anyone building FastK from GitHub now, and so the fixes since 1.2 (FK-48 among them).
   Category: build; severity high (no binary), easy to fix.
 - mmkt: none. To run current FastK here, its sources were built against 0e24fb4's `libhts.a`.
+- *Upstream:* posted as #38 (2026-12-30).
 
 ---
 
