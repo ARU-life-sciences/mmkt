@@ -417,17 +417,23 @@ FastK 1.2 merges it with the next record, so MerquryFK on 1.2 numbers the later 
 lower, and its BED positions in the next record are too high by the header's length.
 
 With --windows LEN, comp also makes the copy-number track. With c the read count of one copy
-(--depth; by default the peak of READS.hist, or half of one, nearest the read k-mers' total
-count over the assemblies' k-mers: one haplotype's depth for two assemblies the smaller of which
-has at least half the other's k-mers, all haplotypes' for one assembly or a primary with its
-haplotigs), a k-mer seen r times in the reads is in about r/c copies; with a copies in the
-assemblies (both judged together), its ratio x = r/(c a) is about 1
-where the assemblies hold it as often as the genome, 2 or more where they hold fewer copies
-(collapsed: rDNA, satellites, duplications assembled once) and about 0.5 where they hold more
-(expanded: a haplotype assembled twice). A position is collapsed if x >= t = max(1.5,
-1 + 2/sqrt(c)) and expanded if x <= 1/t with r below the count cap (a capped count is a least
-value); segments are the stretches where collapsed (or expanded) positions outnumber the rest
-by at least --min-score (maximal scoring segments).
+(one haplotype's depth for two assemblies the smaller of which has at least half the other's
+k-mers, all haplotypes' for one assembly or a primary with its haplotigs; --depth, or by default
+a peak of READS.hist or half of one: the one nearest the read k-mers' total count over the
+assemblies' k-mers, or the one at which fewest of a 64th of the assemblies' k-mers would be
+collapsed or expanded if fewer by more than 2 points, twice the depth of one copy a candidate
+too), a k-mer seen r times in the reads is in about r/c copies; with a copies in the assemblies
+(both judged together), its ratio x = r/(c a)
+is about 1 where the assemblies hold it as often as the genome, 2 or more where they hold fewer
+copies (collapsed: rDNA, satellites, duplications assembled once) and about 0.5 where they hold
+more (expanded: a haplotype assembled twice). A position is collapsed if x >= t = max(1.5,
+1 + 2/sqrt(c)), and expanded if x <= 1/t, a >= 2 and r is below the count cap: a k-mer held
+once is never expanded (one assembly of a heterozygous genome holds its heterozygous k-mers
+once, at x about 0.5), nor a capped count (a least value). Segments are the stretches where
+collapsed (or expanded) positions outnumber the rest by at least --min-score (maximal scoring
+segments). Expanded segments are provisional: in high-copy repeats the reads can fall short of
+the copies assembled with none too many. A warning says when over a quarter of the positions
+are collapsed or expanded, as at a wrong depth.
   PREFIX.ASM.windows.tsv     one line per window of LEN k-mer positions (as 'mmkt windows'):
                              seq, start, end, kmers (positions with a k-mer), unsupported
                              (not in the reads), capped (read count at the cap of 32767, so
@@ -444,20 +450,21 @@ These files start with the provenance line ('#mm ...'); MerquryFK's never do.
 
 With --organelle (or --organelle-seqs), comp also finds organelle DNA by read depth, with no
 homology search, for NUMT/NUPT checks and chimeric-contig flags. A position is at organelle
-level if its read count is at least 5 c and, when organelle sequences are known (the assemblies'
-records whose headers name an organelle, as INSDC and ToL headers do, and --organelle-seqs
-files), its k-mer is one of theirs; without them depth alone decides, and deep repeats (rDNA,
-satellites) pass too. Stretches are maximal scoring segments (+1 a position at organelle level,
--0.25 any other) that cross no N run and no more than 1000 positions in a row below the level,
-of 100 bases or more, outside the organelles' own records. Each end is judged by the k-1 k-mers
-that cross it: no_join if fewer than half are k-mers (a sequence end or an N run), unsupported
-if a quarter or more of those are not in the reads (a join no molecule has), deep if their
-median count is at organelle level, else supported.
+level if its read count is at least 5 times the nuclear depth (c times the haplotypes: a k-mer's
+read count on every haplotype; Oatk advises 5-10 times the nuclear coverage) and, when organelle
+sequences are known (the assemblies' records whose headers name an organelle, as INSDC and ToL
+headers do, and --organelle-seqs files), its k-mer is one of theirs; without them depth alone
+decides, and deep repeats (rDNA, satellites) pass too. Stretches are maximal scoring segments
+(+1 a position at organelle level, -0.25 any other) that cross no N run and no more than 1000
+positions in a row below the level, of 100 bases or more, outside the organelles' own records.
+Each end is judged by the k-1 k-mers that cross it: no_join if fewer than half are k-mers (a
+sequence end or an N run), unsupported if a quarter or more of those are not in the reads (a
+join no molecule has), deep if their median count is at organelle level, else supported.
   PREFIX.ASM.organelle.tsv   per sequence: seq, length, kmers, median_count, copies (the median
-                             over c), organelle_kmers and organelle_level (shares of kmers),
-                             call (organelle: an organelle record; organelle_depth: its median
-                             at organelle level, an organelle copy among the nuclear sequences;
-                             deep: as deep, not of organelle k-mers; nuclear; no_kmers)
+                             over the nuclear depth), organelle_kmers and organelle_level (shares
+                             of kmers), call (organelle: an organelle record; organelle_depth: its
+                             median at organelle level, an organelle copy among the nuclear
+                             sequences; deep: as deep, not of organelle k-mers; nuclear; no_kmers)
   PREFIX.ASM.organelle.bed   stretches, 0-based, in bases: seq, start, end, call (chimeric: an
                              end unsupported; insertion: both ends supported, or one with the
                              other no_join; no_join; unclear), kmers, level (share of positions

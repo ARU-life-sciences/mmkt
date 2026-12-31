@@ -4,13 +4,15 @@
 //!
 //! A cell holds tens to thousands of copies of its mitochondrion and
 //! plastid, so their k-mers' read counts are tens to thousands of times
-//! the depth of one nuclear copy (Oatk separates them at 5 times).
+//! the nuclear depth: the read count of a k-mer on every haplotype, the
+//! nuclear coverage (Oatk's README sets its coverage threshold at 5 to 10
+//! times that) and mmom's depth over all copies.
 //! Organelle DNA inside a nuclear sequence has the same counts where its
 //! k-mers are also the organelle's. That is a young insertion (a NUMT or
 //! NUPT, read from the organelle too), or organelle DNA the assembly joined
 //! into a nuclear sequence, which no molecule has. The k-mers that cross
 //! each end of such a stretch tell the two apart: reads from the place
-//! itself hold them, at about one copy's depth, for a real insertion; no
+//! itself hold them, at about the nuclear depth, for a real insertion; no
 //! read holds them for a join the assembly made. mmom finds insertions by
 //! their homology to the organelle and tests each end the same way; this
 //! scan needs no alignment, so it also finds organelle DNA that is not
@@ -21,8 +23,8 @@
 //! sequence by sequence, in pieces ([`TrackPiece`], which carry their
 //! bases):
 //! - A position is at organelle level when its k-mer's read count is at
-//!   least [`multiple`](OrganelleOptions::multiple) times the depth of one
-//!   copy (5, Oatk's cut-off between organelle and nuclear unitigs) and,
+//!   least [`multiple`](OrganelleOptions::multiple) times the nuclear
+//!   depth (5, the low end of Oatk's advice) and,
 //!   when the organelles' sequences are known ([`Organelles`]), the k-mer is
 //!   one of theirs. Without them, deep nuclear repeats (satellites, rDNA)
 //!   are at organelle level too.
@@ -102,8 +104,9 @@ use super::Lookup;
 use crate::kmer::{check_k, for_each_canonical, Code};
 use crate::{Error, Kmer, Result, MAX_COUNT};
 
-/// The default organelle level, in multiples of one copy's depth: Oatk's
-/// cut-off between organelle and nuclear unitigs.
+/// The default organelle level, in multiples of the nuclear depth: the low
+/// end of the 5 to 10 times the nuclear coverage Oatk's README advises for
+/// its coverage threshold.
 pub const MULTIPLE: f64 = 5.0;
 
 /// The default score of a position not at organelle level (one at it
@@ -126,13 +129,13 @@ pub const UNSUPPORTED: f64 = 0.25;
 /// organelle level to be called a copy of an organelle.
 pub const WHOLE: f64 = 0.5;
 
-/// Settings of an [`OrganelleScan`]. The default: level 5 times one copy's
+/// Settings of an [`OrganelleScan`]. The default: level 5 times the nuclear
 /// depth, penalty 0.25, no more than 1,000 positions in a row below the
 /// level inside a stretch, stretches of 100 bases or more.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OrganelleOptions {
-    /// Organelle level: a read count of at least this many times one copy's
-    /// depth ([`MULTIPLE`]).
+    /// Organelle level: a read count of at least this many times the
+    /// nuclear depth ([`MULTIPLE`]).
     pub multiple: f64,
     /// The score of a position not at organelle level, subtracted (one at
     /// it scores 1; [`PENALTY`]).
@@ -575,7 +578,7 @@ pub struct SequenceDepth {
 pub struct OrganelleDepth {
     /// The k-mer length.
     pub k: usize,
-    /// The depth of one copy given.
+    /// The nuclear depth given.
     pub depth: f64,
     /// The organelle level: the least read count at it.
     pub level: u32,
@@ -591,7 +594,7 @@ pub struct OrganelleDepth {
 impl OrganelleDepth {
     /// Writes the sequences as TSV (`PREFIX.ASM.organelle.tsv`): a header
     /// line, then `seq length kmers median_count copies organelle_kmers
-    /// organelle_level call` (copies the median over one copy's depth;
+    /// organelle_level call` (copies the median over the nuclear depth;
     /// `organelle_kmers` and `organelle_level` as shares of `kmers`;
     /// `organelle_kmers` is `-` when the organelles' k-mers were not known).
     ///
@@ -617,7 +620,7 @@ impl OrganelleDepth {
     /// call kmers level mean_count copies left left_count left_missing
     /// right right_count right_missing` (0-based, half-open; `level` the
     /// share of positions at organelle level; `copies` the mean count over
-    /// one copy's depth; each end's call, its crossing k-mers' median count
+    /// the nuclear depth; each end's call, its crossing k-mers' median count
     /// and those of them not in the reads, `missing/crossing`).
     ///
     /// # Errors
@@ -918,8 +921,11 @@ impl fmt::Debug for OrganelleScan<'_> {
 }
 
 impl<'a> OrganelleScan<'a> {
-    /// A scan of k-mers of length `k` against `depth`, the reads' depth of
-    /// one copy ([`Histogram::copy_depth`](crate::Histogram::copy_depth)).
+    /// A scan of k-mers of length `k` against `depth`, the nuclear depth:
+    /// the read count of a k-mer on every haplotype (for a diploid, twice
+    /// the depth of one haplotype's copy; [`TrackInfo::depth`](super::TrackInfo::depth)
+    /// times [`TrackInfo::haplotypes`](super::TrackInfo::haplotypes) for
+    /// both haplotypes, or for one assembly of all its haplotypes).
     /// `organelles` gives the organelles' k-mers (`None`, or none in it:
     /// depth alone makes the level). `file` is the index of this assembly
     /// among the files [`Organelles::read`] was given: its sequences that are
@@ -937,7 +943,7 @@ impl<'a> OrganelleScan<'a> {
             return Err(Error::Invalid(format!("the organelles' k-mers have k = {}, not {k}", o.k())));
         }
         if !(depth > 0.0 && depth.is_finite()) {
-            return Err(Error::Invalid(format!("the depth of one copy must be positive, not {depth}")));
+            return Err(Error::Invalid(format!("the nuclear depth must be positive, not {depth}")));
         }
         if !(opts.multiple > 0.0 && opts.multiple.is_finite() && opts.penalty > 0.0 && opts.penalty.is_finite() && opts.max_gap > 0) {
             return Err(Error::Invalid(format!(

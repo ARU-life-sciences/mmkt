@@ -405,7 +405,7 @@ impl FastkTable {
     /// start, its place a few entries on, in one part 131 entries and three
     /// prefixes on. An X whose place is in a later prefix may show only
     /// where a prefix's first two entries are out of order, or not at all;
-    /// a part whose first 256 entries rise is read as it is (and a few
+    /// a part whose first 4096 entries rise is read as it is (and a few
     /// k-mers there with the wrong prefix, as FastK reads them).
     ///
     /// Equal neighbouring entries but X and its second are a k-mer FastK's
@@ -467,7 +467,9 @@ impl FastkTable {
             let (s, e) = (self.starts[p], self.starts[p + 1]);
             ks.clear();
             cs.clear();
-            self.decode_stored_into::<C>(s, e.min(s + PEEK), &mut ks, &mut cs);
+            // (4096, not 256: ToL's idAnoFune12 10x table, its index 70
+            // entries ahead, shows it only past a part's first 256 entries)
+            self.decode_stored_into::<C>(s, e.min(s + LOOK), &mut ks, &mut cs);
             if ks.windows(2).all(|w| w[0] < w[1]) {
                 continue;
             }
@@ -2854,19 +2856,21 @@ mod tests {
     /// fDanRer4: entries of zeros stored in a later prefix but counted in
     /// the first) is refused, saying so: where its part starts with two
     /// equal entries, as an FK-34 X and its second do, and the first
-    /// disorder is past the 4096 entries looked at for FK-50; and where the
-    /// part's first prefix runs past the window read at its start. One
-    /// whose part starts in order, its first prefix within that window, is
-    /// read as it is, as mmkt 0.8.0 read it.
+    /// disorder is past the 4096 entries looked at for FK-50; where the
+    /// part's first prefix runs past the window read at its start; and where
+    /// its first disorder is in the part's first 4096 entries but past the
+    /// first 256 (as in ToL's idAnoFune12). One whose part's first 4096
+    /// entries are in order, its first prefix within the window, is read as
+    /// it is, as mmkt 0.8.0 read it.
     #[test]
     fn refuses_index_ahead_of_entries() {
         let dir = test_dir("ktab-ahead");
         let mut r = Lcg(144);
         let (k, d) = (31usize, 5usize);
         // (entries in the first index prefix, the part's first k-mer twice,
-        // refused): 6000 in the first 1-byte prefix (aaaa), or 70,000 in
-        // the first prefix of 1 or 2 bytes
-        for (dense, twice, refused) in [(6000usize, true, true), (6000, false, false), (70_000, false, true)] {
+        // refused): 6000 or 2000 in the first 1-byte prefix (aaaa), or
+        // 70,000 in the first prefix of 1 or 2 bytes
+        for (dense, twice, refused) in [(6000usize, true, true), (6000, false, false), (2000, false, true), (70_000, false, true)] {
             let shift = if dense > 10_000 { 16 } else { 8 };
             let mut ks: Vec<u64> = (0..dense).map(|_| r.code::<u64>(k) >> shift).collect();
             ks.extend((0..14_000).map(|_| r.code::<u64>(k)));

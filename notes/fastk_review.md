@@ -630,13 +630,15 @@ mmkt agrees with a naive model.
   holds over 65,536 entries (prefix 0 ends at entry 7,790,236), past what mmkt reads at a part's
   start, so mmkt also reads the last 256 entries of such a prefix, and refuses the table: "the
   index is 144 entries ahead of the entries there". So is ilCroElin1's PacBio table (77 entries
-  ahead), which 0.8.0 read. idAnoFune12's 10x table also has its index ahead of its entries in
-  places (26 entries), but only past the first 256 entries of a part, in a first prefix within the
-  window read there: 0.8.0 and mmkt read it as it is, as FastK does (the first entries of each
-  prefix affected read with the prefix before). Looking at 4,096 entries per part finds it.
-- *ToL-wide* (all 7,094 read tables opened again, 2026-12-31): the same 1,063 tables mended for
-  FK-34 with the same 6,438 entries; the five FK-50 tables open (2.5 to 4.5 s, cold); refused:
-  fDanRer4 and ilCroElin1's PacBio table (index ahead), ilMimTili1 and uyRhoBalt1 (part sizes).
+  ahead), which 0.8.0 read. idAnoFune12's 10x table also has its index ahead of its entries, but
+  only past the first 256 entries of a part, in a first prefix within the window read there, so
+  0.8.0 read it as it is, as FastK does (the first entries of each prefix affected read with the
+  prefix before). mmkt now decodes the first 4,096 entries of each part, which finds it, and
+  refuses it: "entries 1291872707 and 1291872708 are out of order: the index is 70 entries ahead".
+- *ToL-wide* (all 7,094 read tables opened again, 2026-12-31, with the 4,096-entry check): the
+  same 1,063 tables mended for FK-34 with the same 6,438 entries; the five FK-50 tables open (2.5
+  to 4.5 s, cold); refused: fDanRer4, ilCroElin1's PacBio table and idAnoFune12's 10x table (index
+  ahead), ilMimTili1 and uyRhoBalt1 (part sizes).
 - *Upstream:* fixed in 64572b9, before v1.0.0; nothing to report.
 
 ---

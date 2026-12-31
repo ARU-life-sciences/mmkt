@@ -13,38 +13,51 @@
   synthetic diploid data with errors, gaps, soft-masking, IUPAC bases, short, all-N and empty
   records, at k 21 and 31, with one and two assemblies (bench/validate/comp_golden.sh).
   Library: `mmkt::comp` (`comp_files`, `open_reads`, `solid_threshold`, `assembly_name`, `qv`).
-- `mmkt comp --windows LEN`: the copy-number track, to find collapsed and expanded regions.
-  At every k-mer position of the assemblies, the k-mer's read count r against its copies a in
-  the assemblies (both haplotypes judged together), as the ratio x = r / (c a) with c the read
-  count of one copy (`--depth`, else the histogram's peak, or half of one, nearest the read
-  k-mers' total count over the assemblies' k-mers: one haplotype's depth for both haplotypes, all
-  haplotypes' for one assembly or a primary with its haplotigs): Merfin's K*. Per window of LEN
-  positions, `PREFIX.ASM.windows.tsv` gives the median copies and ratio, the share of positions
-  at x >= 2, the missing bases (Merfin's, adding up over the windows to the copies the
-  assemblies lack), and the positions not in the reads or at the count cap. `PREFIX.ASM.copy.bed`
-  gives the collapsed (x >= max(1.5, 1 + 2/sqrt(c))) and expanded (x <= its inverse, with the
-  read count below the cap, as a capped count is a least value) segments as exact maximal
-  scoring segments (Ruzzo-Tompa, streamed), scoring at least `--min-score`; `PREFIX.copy.stats`
-  the totals, and the copies of read k-mers in no assembly. MerquryFK's files are unchanged; the
-  track's start with the provenance line. The merge writes two temporary tables of the
-  assemblies' k-mers (read counts; copies where two or more) that the assemblies are then looked
-  up in, `--mem` / 16 bases at a time. Checked against a naive model (tests/comp_track.rs).
-  Library: `comp::track`, `comp::segments` (`Segmenter`, streaming maximal scoring segments),
-  `comp_files_with` (the track handed over piece by piece, with its bases).
+- `mmkt comp --windows LEN`: the copy-number track, to find collapsed and expanded regions. At
+  every k-mer position of the assemblies, the k-mer's read count r against its copies a in the
+  assemblies (both haplotypes judged together), as the ratio x = r / (c a) with c the read count
+  of one copy (one haplotype's depth for both haplotypes, all haplotypes' for one assembly or a
+  primary with its haplotigs; `--depth`, else a peak of the reads' histogram or half of one: the
+  one nearest the read k-mers' total count over the assemblies' k-mers, or the one at which the
+  fewest of a 64th of the assemblies' k-mers would be collapsed or expanded, if fewer by more than
+  2 points, twice the depth of one copy a candidate too); this is Merfin's K*. On four ToL species
+  that depth leaves 1.7 to 8% of positions collapsed or expanded, 23% on iySymGrac1 (both
+  haplotypes, where over half the windows of low ratio are sequence held once in each haplotype
+  and read once). On ieEcdTorr1, whose one peak is its heterozygous one, it takes twice that peak:
+  24 Mb collapsed, not 397 Mb. Per window of LEN positions, `PREFIX.ASM.windows.tsv` gives the
+  median copies and ratio, the share of positions at x >= 2, the missing bases (Merfin's, adding
+  up over the windows to the copies the assemblies lack), and the positions not in the reads or at
+  the count cap. `PREFIX.ASM.copy.bed` gives the collapsed (x >= max(1.5, 1 + 2/sqrt(c))) and
+  expanded segments as exact maximal scoring segments (Ruzzo-Tompa, streamed), scoring at least
+  `--min-score`; `PREFIX.copy.stats` the totals, and the copies of read k-mers in no assembly. A
+  position is expanded at x up to the cut-off's inverse only where the assemblies hold its k-mer
+  twice or more (a primary assembly of a heterozygous genome holds its heterozygous k-mers once,
+  at x about 0.5: ilPieNapi1, 3.2% heterozygous, was 255 of 319 Mb expanded; now 6 Mb) and its
+  read count is below the cap (a capped count is a least value). Expanded segments are
+  provisional: in high-copy repeats HiFi reads can fall short of the copies assembled with none
+  too many. A warning says when over a quarter of an assembly's positions are collapsed or
+  expanded, as at a wrong depth. MerquryFK's files are unchanged; the track's start with the
+  provenance line. The merge writes two temporary tables of the assemblies' k-mers (read counts;
+  copies where two or more) that the assemblies are then looked up in, `--mem` / 16 bases at a
+  time. Checked against a naive model (tests/comp_track.rs). Library: `comp::track`,
+  `comp::segments` (`Segmenter`, streaming maximal scoring segments), `comp_files_with` (the track
+  handed over piece by piece, with its bases).
 - `mmkt comp --organelle` (or `--organelle-seqs FILE`): organelle DNA in an assembly by read
   depth, with no homology search, for NUMT/NUPT checks and chimeric-contig flags (mmom). A
-  position is at organelle level when its read count is at least 5 times the depth of one copy
-  and, when organelle sequences are known (the assemblies' records whose headers name an
-  organelle, as mmom finds them, and `--organelle-seqs` files), its k-mer is one of theirs.
-  `PREFIX.ASM.organelle.tsv` gives each sequence's median count, copies and shares of organelle
-  k-mers and of positions at organelle level, with a call (organelle, organelle_depth, deep,
-  nuclear); `PREFIX.ASM.organelle.bed` the stretches at organelle level (maximal scoring
-  segments, split at N runs and where over 1,000 positions in a row are below the level), each
-  end tested by mmom's rules on its k-1 crossing k-mers: unsupported when a quarter or more are
-  not in the reads (a chimeric join), no join at a gap or a sequence's end. On mmom's survey
-  events in three ToL species it finds the ends mmom finds and makes the same calls. Library:
-  `comp::organelle` (`OrganelleScan`, `Organelles`); `comp_files_with` hands its function a
-  `TrackInfo` (the assembly and the depth of one copy) with each piece.
+  position is at organelle level when its read count is at least 5 times the nuclear depth (a
+  k-mer's read count on every haplotype: twice one haplotype's depth for a diploid; the low end of
+  the 5-10 times the nuclear coverage Oatk advises) and, when organelle sequences are known (the
+  assemblies' records whose headers name an organelle, as mmom finds them, and `--organelle-seqs`
+  files), its k-mer is one of theirs. `PREFIX.ASM.organelle.tsv` gives each sequence's median
+  count, copies and shares of organelle k-mers and of positions at organelle level, with a call
+  (organelle, organelle_depth, deep, nuclear); `PREFIX.ASM.organelle.bed` the stretches at
+  organelle level (maximal scoring segments, split at N runs and where over 1,000 positions in a
+  row are below the level), each end tested by mmom's rules on its k-1 crossing k-mers:
+  unsupported when a quarter or more are not in the reads (a chimeric join), no join at a gap or a
+  sequence's end. On mmom's survey events in three ToL species it finds the ends mmom finds and
+  makes the same calls. Library: `comp::organelle` (`OrganelleScan`, `Organelles`);
+  `comp_files_with` hands its function a `TrackInfo` (the assembly, the depth of one copy and the
+  complete haplotypes) with each piece.
 - Correction to 0.8.0's note on FK-34: the count of affected ToL tables came from the read sets
   their fastk.fofn lists, and most tables have no fofn. Opening all 7,094 ToL read tables finds
   1,063 with misplaced entries (6,438 in all), 701 of them with no fofn; none of those listing
@@ -65,7 +78,8 @@
   zeros counted in the first prefix) is refused, saying so: open now also reads the end of each
   part's first index prefix, where that lies past the entries read at the part's start. That
   refuses one more ToL table, read by 0.8.0: ilCroElin1's PacBio table, its index 77 entries
-  ahead.
+  ahead. A part whose first 4,096 entries are not in order (256 before) is looked at closely, which
+  refuses idAnoFune12's 10x table too, its index 70 entries ahead.
 - FastK bug FK-48: FastK 1.2 reads the line after an empty FASTA record's header as sequence,
   even when it is the next header, so the two records become one (fixed in FastK after 1.2, in
   commit 059ec64). mmkt reads an empty record as an empty sequence, as FastK now does. So on an

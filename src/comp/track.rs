@@ -35,15 +35,20 @@
 //! A position is *collapsed* if `x` is at least the cut-off `t =
 //! max(1.5, 1 + 2 / sqrt(c))` ([`collapse_cutoff`]): halfway from one copy
 //! to two, and at low depth two standard deviations of a one-copy count
-//! above its mean. It is *expanded* if `x <= 1 / t`, the reads have it
-//! and its count is below the cap (a count at the cap is a least value,
-//! so it can show a collapse, never an expansion: a satellite the assembly
-//! holds a thousand times would otherwise look expanded). Each position
-//! scores +1 if it is collapsed and -1 if not (a
-//! position with no k-mer, or none in the reads, included), and the maximal
-//! scoring segments ([`Segmenter`]) scoring at
-//! least [`CopyOptions::min_score`] are the collapsed segments; the same
-//! for expanded. A segment `s..e` of k-mer positions covers bases
+//! above its mean. It is *expanded* if `x <= 1 / t`, the assemblies hold
+//! its k-mer twice or more, and its read count is below the cap. A k-mer
+//! held once is never expanded: a primary assembly of a heterozygous
+//! genome holds each heterozygous k-mer once, read at half the depth of
+//! its homozygous ones, and no depth fits both. A count at the cap is a
+//! least value, so it can show a collapse, never an expansion (a satellite
+//! the assembly holds a thousand times would otherwise look expanded).
+//! Expanded segments are provisional: in high-copy repeats the reads can
+//! fall short of the assembly's copies (HiFi reads under-represent some
+//! repeats) with no copy too many. Each position scores +1 if it is
+//! collapsed and -1 if not (a position with no k-mer, or none in the
+//! reads, included), and the maximal scoring segments ([`Segmenter`])
+//! scoring at least [`CopyOptions::min_score`] are the collapsed segments;
+//! the same for expanded. A segment `s..e` of k-mer positions covers bases
 //! `s..e + k - 1`.
 //!
 //! Judge both haplotypes of a diploid together (two assemblies): then a
@@ -52,13 +57,22 @@
 //! one assembly of a diploid, every k-mer the two haplotypes share would
 //! look collapsed by half, so the depth for one assembly is that of all
 //! its haplotypes together, as Merfin advises, and its heterozygous k-mers
-//! then look expanded by half. A primary assembly with its haplotigs (the
-//! second assembly with less than half the first's k-mers,
-//! [`haplotypes`]) is judged as one assembly. The default depth
-//! ([`one_copy_depth`]) is the peak of the reads' histogram (or half of
-//! one) nearest the read k-mers' total count over the assemblies' k-mers,
-//! so a lone peak is taken for that of one haplotype or of both as the
-//! assemblies say.
+//! (held once) have `x` about 0.5. A primary assembly with its haplotigs
+//! (the second assembly with less than half the first's k-mers,
+//! [`haplotypes`]) is judged as one assembly.
+//!
+//! The default depth is one of the candidates the reads' histogram gives,
+//! its peaks' depths and their halves. [`one_copy_depth`] picks the one
+//! nearest the read k-mers' total count over the assemblies' k-mers, so a
+//! lone peak is taken for that of one haplotype or of both as the
+//! assemblies say. [`comp_files`](super::comp_files) then reads a sample
+//! of the assemblies' k-mers (a 64th of k-mer space, in 64 ranges across
+//! it) with their read counts, and takes instead the candidate at which
+//! the fewest of their positions would be collapsed or expanded, if that is
+//! fewer by more than 2 points; twice the depth of one copy is a candidate
+//! too. A histogram can mislead the first rule: in a heterozygous diploid
+//! whose homozygous peak is too broad to be found (ToL's ieEcdTorr1), one
+//! assembly's depth is twice the one peak's.
 //!
 //! Counts in a FastK table stop at 32,767, so `r / c` is too low for
 //! k-mers past about 32,767 / c copies (some 1,000 at 30x): the `capped`
@@ -168,7 +182,9 @@ pub struct CopyOptions {
     /// Window length in k-mer positions (windows side by side, the last of
     /// a sequence cut short).
     pub window: usize,
-    /// The depth of one copy, `c`; `None`: [`one_copy_depth`].
+    /// The depth of one copy, `c`; `None`: chosen from the reads'
+    /// histogram and a sample of the assemblies' k-mers (see the
+    /// [module](self) docs).
     pub depth: Option<f64>,
     /// The least score of a segment written: its positions past the
     /// cut-off, less the others.
@@ -222,9 +238,7 @@ impl Default for CopyOptions {
 /// ```
 pub fn one_copy_depth(hist: &Histogram, assemblies: &[Histogram]) -> Option<f64> {
     let cd = hist.copy_depth()?;
-    let mut cands: Vec<f64> = cd.peaks.iter().filter_map(|&(_, m)| m).chain([1]).map(|m| cd.depth * m as f64).collect();
-    let top = cands.iter().copied().fold(cd.depth, f64::max);
-    cands.extend(cands.clone().into_iter().map(|c| c / 2.));
+    let (cands, top) = candidates(&cd);
     let kmers: Vec<u64> = assemblies.iter().map(|h| h.distinct().max(0) as u64).collect();
     let haps = haplotypes(&kmers);
     // copies of the k-mers in one or two copies
@@ -248,6 +262,71 @@ pub fn one_copy_depth(hist: &Histogram, assemblies: &[Histogram]) -> Option<f64>
     }
     let want = mass / held;
     cands.into_iter().min_by(|a, b| (a / want).ln().abs().total_cmp(&(b / want).ln().abs()))
+}
+
+/// The candidates for the depth of one copy: the depths of the reads'
+/// histogram's peaks and of one copy, and their halves; and the highest.
+fn candidates(cd: &crate::peaks::CopyDepth) -> (Vec<f64>, f64) {
+    let mut cands: Vec<f64> = cd.peaks.iter().filter_map(|&(_, m)| m).chain([1]).map(|m| cd.depth * m as f64).collect();
+    let top = cands.iter().copied().fold(cd.depth, f64::max);
+    cands.extend(cands.clone().into_iter().map(|c| c / 2.));
+    (cands, top)
+}
+
+/// Read counts of a sample of the assemblies' k-mers by the copies the
+/// assemblies hold: `n[r][a - 1]` k-mers read `r` times (up to the cap)
+/// and held `a` times (1 to 4, summed over the assemblies).
+pub(crate) type CopySample = Vec<[u64; 4]>;
+
+/// With fewer sampled k-mers in the reads, [`one_copy_depth`]'s pick stands.
+const MIN_SAMPLE: u64 = 10_000;
+
+/// How much fewer positions off another candidate needs, as a share, to
+/// replace [`one_copy_depth`]'s pick.
+const MARGIN: f64 = 0.02;
+
+/// The share of `sample`'s positions (a k-mer held `a` times is at `a`)
+/// that would be collapsed or expanded at depth `c`, by the rules of
+/// [`CopyWriter`].
+pub(crate) fn off_share(sample: &[[u64; 4]], c: f64) -> f64 {
+    let t = collapse_cutoff(c);
+    let (mut off, mut all) = (0u64, 0u64);
+    for (r, ns) in sample.iter().enumerate().skip(1) {
+        for (i, &n) in ns.iter().enumerate() {
+            let a = i as u64 + 1;
+            let x = r as f64 / (c * a as f64);
+            all += n * a;
+            if x >= t || (a >= 2 && r < MAX_COUNT as usize && x <= 1. / t) {
+                off += n * a;
+            }
+        }
+    }
+    if all == 0 { 0. } else { off as f64 / all as f64 }
+}
+
+/// The depth of one copy: [`one_copy_depth`]'s, or the candidate at which
+/// the fewest of `sample`'s positions would be collapsed or expanded
+/// ([`off_share`]) if fewer by more than [`MARGIN`]. The candidates are
+/// [`one_copy_depth`]'s and twice the depth of one copy (a diploid's
+/// homozygous peak, which a broad heterozygous one can hide). `None` if the
+/// reads' histogram has no peak.
+pub(crate) fn sampled_depth(hist: &Histogram, assemblies: &[Histogram], sample: &[[u64; 4]]) -> Option<f64> {
+    let first = one_copy_depth(hist, assemblies)?;
+    let n: u64 = sample.iter().skip(1).flatten().sum();
+    let cd = hist.copy_depth()?;
+    if n < MIN_SAMPLE {
+        return Some(first);
+    }
+    let (mut cands, _) = candidates(&cd);
+    cands.extend([first, 2. * cd.depth]);
+    cands.sort_by(f64::total_cmp);
+    cands.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+    let shares: Vec<(f64, f64)> = cands.iter().map(|&c| (c, off_share(sample, c))).collect();
+    let list: Vec<String> = shares.iter().map(|(c, s)| format!("{c:.2} ({:.1}%)", 100. * s)).collect();
+    crate::runlog::detail!("depth of one copy: candidates, with the share of {n} sampled k-mers' positions off at each: {}", list.join(", "));
+    let at_first = off_share(sample, first);
+    let best = shares.iter().copied().min_by(|a, b| a.1.total_cmp(&b.1))?;
+    Some(if at_first <= best.1 + MARGIN { first } else { best.0 })
 }
 
 /// The complete haplotypes in assemblies of `kmers` distinct k-mers each:
@@ -293,9 +372,14 @@ pub struct CopySummary {
     /// are underestimated.
     pub capped: u64,
     /// The median ratio `x` over the positions, to 0.01 (the higher middle
-    /// value; 20 for 20 or more), or `None` with no positions. Far from 1,
-    /// it says the depth is not that of one copy.
+    /// value; 20 for 20 or more), or `None` with no positions. About 1, or
+    /// 0.5 to 0.8 in one assembly of a heterozygous genome (its
+    /// heterozygous k-mers, held once, at 0.5).
     pub median_ratio: Option<f64>,
+    /// Positions collapsed or expanded each on its own, before segments.
+    /// More than a quarter of [`kmers`](Self::kmers) says the depth is not
+    /// that of one copy.
+    pub off: u64,
     /// Missing bases (the sum over the windows).
     pub missing: f64,
     /// Collapsed segments, and the bases they cover.
@@ -603,8 +687,10 @@ impl<'w> CopyWriter<'w> {
                 w.ratios.push(ratio);
                 self.ratio_bins[((ratio * 100.) as usize).min(RATIO_BINS - 1)] += 1;
                 let col = if r > 0 && ratio >= hi { 1. } else { -1. };
-                // a count at the cap is a least value: never expanded
-                let exp = if r > 0 && r < MAX_COUNT as u32 && ratio <= lo { 1. } else { -1. };
+                // held twice or more (a k-mer held once is never expanded),
+                // its count below the cap (a count at the cap is a least value)
+                let exp = if r > 0 && r < MAX_COUNT as u32 && a >= 2 && ratio <= lo { 1. } else { -1. };
+                self.sum.off += (col > 0. || exp > 0.) as u64;
                 (col, exp, [1., copies as f64, a as f64, miss])
             };
             cur.collapsed.push_values(col, &vals);

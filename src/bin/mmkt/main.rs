@@ -454,8 +454,9 @@ struct CompArgs {
     /// PREFIX.ASM.windows.tsv, PREFIX.ASM.copy.bed (collapsed and expanded segments), PREFIX.copy.stats
     #[arg(long, value_parser = parse_size, value_name = "LEN", help_heading = "Copy-number track")]
     windows: Option<usize>,
-    /// The read count of one copy, for --windows and --organelle [default: the peak of READS.hist, or
-    /// half of one, nearest the read k-mers' total count over the assemblies' k-mers]
+    /// The read count of one copy (for both haplotypes, of one haplotype's), for --windows and
+    /// --organelle [default: a peak of READS.hist or half of one, chosen with a sample of the
+    /// assemblies' k-mers]
     #[arg(long, value_name = "C", help_heading = "Copy-number track")]
     depth: Option<f64>,
     /// The least score of a segment: its collapsed (or expanded) positions less the others
@@ -899,9 +900,10 @@ fn comp(a: CompArgs) -> anyhow::Result<()> {
         let mut scan = |info: &TrackInfo, p: &TrackPiece| -> mmkt::Result<()> {
             let slot = &mut scans[info.assembly];
             if slot.is_none() {
+                // the nuclear depth: a k-mer's read count on every haplotype
                 let depth = a.depth.or(info.depth).ok_or_else(|| {
                     mmkt::Error::Invalid("Cannot find the depth of one copy in the reads' histogram (it has no peak): give it (--depth)".into())
-                })?;
+                })? * info.haplotypes as f64;
                 *slot = Some(OrganelleScan::new(k, depth, orgs.as_ref(), Some(info.assembly), OrganelleOptions::default())?);
             }
             slot.as_mut().map_or(Ok(()), |s| s.push(p))
@@ -920,8 +922,9 @@ fn comp(a: CompArgs) -> anyhow::Result<()> {
         let haplotigs = (t.haplotypes == 1 && t.assemblies.len() == 2).then(|| usize::from(t.assemblies[1].kmers < t.assemblies[0].kmers));
         for (i, s) in t.assemblies.iter().enumerate() {
             let med = s.median_ratio.map_or("NA".to_string(), |m| format!("{m:.2}"));
+            let off = if s.kmers == 0 { 0. } else { 100. * s.off as f64 / s.kmers as f64 };
             step!(
-                "{}: {} collapsed segments ({} bp), {} expanded ({} bp), {:.0} copies missing; median ratio {med}",
+                "{}: {} collapsed segments ({} bp), {} expanded ({} bp), {:.0} copies missing; median ratio {med}, {off:.1}% of positions collapsed or expanded",
                 s.name,
                 s.collapsed,
                 s.collapsed_bases,
@@ -929,9 +932,9 @@ fn comp(a: CompArgs) -> anyhow::Result<()> {
                 s.expanded_bases,
                 s.missing
             );
-            if haplotigs != Some(i) && s.median_ratio.is_some_and(|m| !(0.75..=1.34).contains(&m)) {
+            if haplotigs != Some(i) && off > 25. {
                 mmio::log::warn!(
-                    "{}: the median ratio of reads to copies is {med}, not about 1: the read count of one copy ({:.2}) looks wrong; give it with --depth",
+                    "{}: {off:.0}% of its positions are collapsed or expanded at one copy = {:.2} reads: that depth looks wrong; give it with --depth",
                     s.name,
                     t.depth
                 );
@@ -960,8 +963,10 @@ fn comp(a: CompArgs) -> anyhow::Result<()> {
         let whole = found.sequences.iter().filter(|s| s.call == SequenceCall::OrganelleDepth).count();
         let calls = |c: StretchCall| found.stretches.iter().filter(|s| s.call == c).count();
         step!(
-            "{name}: organelle level {} reads; {whole} sequences at organelle depth; {} stretches ({} insertions, {} chimeric, {} no join, {} unclear)",
+            "{name}: organelle level {} reads ({} times the nuclear depth, {:.2}); {whole} sequences at organelle depth; {} stretches ({} insertions, {} chimeric, {} no join, {} unclear)",
             found.level,
+            OrganelleOptions::default().multiple,
+            found.depth,
             found.stretches.len(),
             calls(StretchCall::Insertion),
             calls(StretchCall::Chimeric),

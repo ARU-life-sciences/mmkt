@@ -275,7 +275,7 @@ fn model(asm: &Asm, reads: &HashMap<u64, u32>, tabs: &[HashMap<u64, u32>], depth
             let score: Vec<i64> = vals
                 .iter()
                 .map(|v| match v {
-                    Some((_, ratio, _, r, _)) if *r > 0 && (if kind == "collapsed" { *ratio >= t } else { *ratio <= 1. / t && *r < CAP }) => 1,
+                    Some((_, ratio, _, r, a)) if *r > 0 && (if kind == "collapsed" { *ratio >= t } else { *ratio <= 1. / t && *r < CAP && *a >= 2 }) => 1,
                     _ => -1,
                 })
                 .collect();
@@ -478,8 +478,13 @@ fn run(name: &str, two: bool) {
         assert!(rows("hap2").iter().any(|(s, e, k)| k == "expanded" && *s <= 73_510 && *e >= 78_490), "{}", bed("hap2"));
         assert!(!rows("hap1").iter().any(|r| r.2 == "expanded"), "{}", bed("hap1"));
     } else {
-        // alone, hap1's own region looks expanded by half
-        assert!(rows("hap1").iter().any(|(s, e, k)| k == "expanded" && *s <= 73_510 && *e >= 75_490), "{}", bed("hap1"));
+        // alone, hap1's own region is at half the depth of both haplotypes,
+        // but held once, so not expanded (as heterozygous k-mers in one
+        // assembly of a diploid)
+        assert!(!rows("hap1").iter().any(|r| r.2 == "expanded"), "{}", bed("hap1"));
+        // (the collapsed repeat's positions are off; few others)
+        let s = &t.assemblies[0];
+        assert!(s.off >= 1_000 && s.off * 10 < s.kmers, "{s:?}");
     }
     let _ = std::fs::remove_dir_all(&d);
 }

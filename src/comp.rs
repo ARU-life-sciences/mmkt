@@ -307,9 +307,15 @@ pub struct TrackInfo {
     /// The assembly's number, in the order given, from 0.
     pub assembly: usize,
     /// The read count of one copy: [`CopyOptions::depth`] when given, else
-    /// [`track::one_copy_depth`]; `None` when neither gives one (the reads'
-    /// histogram has no peak).
+    /// chosen from the reads' histogram and a sample of the assemblies'
+    /// k-mers (see [`track`]); `None` when neither gives one (the reads'
+    /// histogram has no peak). For both haplotypes of a diploid, that of
+    /// one haplotype.
     pub depth: Option<f64>,
+    /// The complete haplotypes the assemblies hold ([`track::haplotypes`]):
+    /// 2 for both haplotypes of a diploid, else 1. `depth` times this is
+    /// the read count of a k-mer on every haplotype, the nuclear depth.
+    pub haplotypes: usize,
 }
 
 /// The function [`comp_files_with`] hands the copy-number track to: what
@@ -414,14 +420,21 @@ pub fn comp_files_with<N: AsRef<str>, P: AsRef<Path>>(
     }
     // the depth of one copy, once the assemblies' sizes say whether they
     // are both haplotypes
+    let kmers: Vec<u64> = tabs.iter().map(|t| t.as_fastk().len()).collect();
+    let haps = track::haplotypes(&kmers);
     let depth = if opts.copy.is_some() || each.is_some() {
-        opts.copy.as_ref().and_then(|co| co.depth).or_else(|| track::one_copy_depth(hist, &ahists))
+        match opts.copy.as_ref().and_then(|co| co.depth) {
+            Some(d) => Some(d),
+            None => {
+                let asms: Vec<&FastkTable> = tabs.iter().map(|t| t.as_fastk()).collect();
+                let sample = pool.install(|| with_code!(k, C => copy_sample::<C>(reads.as_fastk(), &asms)));
+                track::sampled_depth(hist, &ahists, &sample)
+            }
+        }
     } else {
         None
     };
     let copy = opts.copy.as_ref().map(|co| {
-        let kmers: Vec<u64> = tabs.iter().map(|t| t.as_fastk().len()).collect();
-        let haps = track::haplotypes(&kmers);
         let depth = depth.unwrap_or(1.);
         let what = if haps == 2 { "both haplotypes" } else if assemblies.len() == 2 { "a primary and its haplotigs, as one" } else { "one assembly" };
         detail!("one copy: read count {depth:.2} ({what}); collapsed at {:.2} times the copies assembled", track::collapse_cutoff(depth));
@@ -437,7 +450,7 @@ pub fn comp_files_with<N: AsRef<str>, P: AsRef<Path>>(
         Some((co, _, _)) if co.batch > 0 => co.batch,
         _ => memory / 16,
     };
-    let track = Track { copy, depth, tables: tables.as_ref().map(|(r, c)| (r.prefix(), c.prefix())), batch, each };
+    let track = Track { copy, depth, haplotypes: haps, tables: tables.as_ref().map(|(r, c)| (r.prefix(), c.prefix())), batch, each };
     let c = with_code!(k, C => run::<C>(reads, &tabs, &names, &paths, prefix, (solid, solid_kmers), &pool, opts, track))?;
     drop(tabs);
     drop(temps);
@@ -446,14 +459,15 @@ pub fn comp_files_with<N: AsRef<str>, P: AsRef<Path>>(
 }
 
 /// What [`run`] makes of the copy-number track: the files, with their
-/// options, depth and complete haplotypes; the depth of one copy for the
-/// caller's function; the tables to write for it (when there is a track),
-/// of the assemblies' k-mers with their read counts and of those in two or
-/// more copies with their copies; the bases to profile at once; the
-/// caller's function.
+/// options, depth and complete haplotypes; the depth of one copy and the
+/// complete haplotypes for the caller's function; the tables to write for
+/// it (when there is a track), of the assemblies' k-mers with their read
+/// counts and of those in two or more copies with their copies; the bases
+/// to profile at once; the caller's function.
 struct Track<'a, 'f> {
     copy: Option<(&'a CopyOptions, f64, usize)>,
     depth: Option<f64>,
+    haplotypes: usize,
     tables: Option<(&'a Path, &'a Path)>,
     batch: usize,
     each: Option<TrackFn<'f>>,
@@ -548,7 +562,7 @@ fn run<C: Code>(
         let mut summaries = Vec::with_capacity(n);
         for (i, name) in names.iter().enumerate() {
             detail!("the copy-number track of {name}");
-            let (each, info) = (&mut track.each, TrackInfo { assembly: i, depth: track.depth });
+            let (each, info) = (&mut track.each, TrackInfo { assembly: i, depth: track.depth, haplotypes: track.haplotypes });
             let mut hand = |p: &TrackPiece| match each {
                 Some(f) => f(&info, p),
                 None => Ok(()),
@@ -971,6 +985,56 @@ fn merge<C: Code>(
     Ok(all)
 }
 
+/// The ranges of k-mer space the depth of one copy is sampled from: 64,
+/// each a 4096th of the largest table, so a 64th of its k-mers.
+const SAMPLE_RANGES: (u64, u64) = (64, 4096);
+
+/// Read counts of a sample of the assemblies' k-mers, by the copies they
+/// hold (1 to 4, summed over the assemblies; [`track::CopySample`]): every
+/// k-mer of 64 ranges of k-mer space, each a 4096th of the largest table,
+/// at the middles of its 64 equal parts, on the current pool's threads (all
+/// of it for small tables). Only the ranges' ends are looked up, a few
+/// hundred reads of a table that may be cold on a network file system.
+fn copy_sample<C: Code>(reads: &FastkTable, asms: &[&FastkTable]) -> track::CopySample {
+    let mut tabs = vec![reads];
+    tabs.extend_from_slice(asms);
+    let (want, of) = SAMPLE_RANGES;
+    let pivot = (0..tabs.len()).fold(0, |p, a| if tabs[a].len() > tabs[p].len() { a } else { p });
+    let plen = tabs[pivot].len();
+    let ranges: Vec<(Vec<u64>, Vec<u64>)> = if plen < want * of {
+        vec![(vec![0; tabs.len()], tabs.iter().map(|t| t.len()).collect())]
+    } else {
+        (0..want)
+            .filter_map(|j| {
+                let p = plen / (2 * want) * (2 * j + 1);
+                let (x, y) = (tabs[pivot].entry::<C>(p).0, tabs[pivot].entry::<C>(p + plen / of).0);
+                // (a range starting at an entry's k-mer, not inside a split one)
+                (x < y).then(|| (tabs.iter().map(|t| t.lower_bound(x)).collect(), tabs.iter().map(|t| t.lower_bound(y)).collect()))
+            })
+            .collect()
+    };
+    let empty = || vec![[0u64; 4]; MAX_COUNT as usize + 1];
+    ranges
+        .into_par_iter()
+        .fold(empty, |mut acc, (from, to)| {
+            merge_range::<C>(&tabs, &from, &to, |_, cs| {
+                let a: u32 = cs[1..].iter().map(|&a| a as u32).sum();
+                if cs[0] > 0 && (1..=4).contains(&a) {
+                    acc[cs[0] as usize][a as usize - 1] += 1;
+                }
+            });
+            acc
+        })
+        .reduce(empty, |mut a, b| {
+            for (x, y) in a.iter_mut().zip(&b) {
+                for (p, q) in x.iter_mut().zip(y) {
+                    *p += q;
+                }
+            }
+            a
+        })
+}
+
 /// Merges entries `from[i]..to[i]` of up to three tables, calling `f(kmer,
 /// counts)` once per distinct k-mer in order, with its count in each table
 /// (0 where absent).
@@ -1214,5 +1278,38 @@ mod tests {
             assert!(!l.contains(x + 1) || codes.binary_search(&(x + 1)).is_ok());
         }
         assert!(!Lookup::<u64>::new(Vec::new(), 21).contains(5));
+    }
+
+    /// A table past 64 ranges' worth of entries (262,144) is sampled in 64
+    /// ranges, a 64th of its k-mers, each with its counts.
+    #[test]
+    fn copy_sample_takes_a_64th() {
+        let dir = std::env::temp_dir().join(format!("mmkt-test-sample-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut x = 7u64;
+        let genome: Vec<u8> = (0..600_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                b"ACGT"[(x >> 32) as usize % 4]
+            })
+            .collect();
+        // read 3 times; the first 200 kb assembled once, the rest twice
+        let asm = [&genome[..], &genome[200_000..]].concat();
+        let reads = Counter::new(21).unwrap().threads(2).count_seqs([&genome, &genome, &genome]).unwrap();
+        reads.write_table(dir.join("r"), &TableOptions::default()).unwrap();
+        let held = Counter::new(21).unwrap().threads(2).count_seqs([&asm]).unwrap();
+        held.write_table(dir.join("a"), &TableOptions::default()).unwrap();
+        let (r, a) = (Table::open(dir.join("r")).unwrap(), Table::open(dir.join("a")).unwrap());
+        let n = r.as_fastk().len();
+        assert!(n > 2 * 262_144, "{n}");
+        let s = copy_sample::<u64>(r.as_fastk(), &[a.as_fastk()]);
+        let by: Vec<u64> = (0..4).map(|i| s.iter().map(|c| c[i]).sum()).collect();
+        let total: u64 = by.iter().sum();
+        assert!((total as f64 / (n as f64 / 64.) - 1.).abs() < 0.05, "{total} of {n}");
+        assert_eq!(s[3][0] + s[3][1], total, "{by:?}");
+        assert!((by[1] as f64 / by[0] as f64 - 2.).abs() < 0.3, "{by:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
