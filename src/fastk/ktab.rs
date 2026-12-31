@@ -1492,25 +1492,25 @@ impl<'a, C: Code> Stream<'a, C> {
         }
         let after = (look > to).then(|| (self.ks.pop().unwrap(), self.cs.pop().unwrap()));
         merge_runs(0, &mut self.ks, &mut self.cs, Some(&mut self.lens));
-        if let Some((y, d)) = after {
-            if self.ks.last() == Some(&y) {
-                // the last k-mer goes on past the block
-                let last = self.ks.len() - 1;
-                self.cs[last] = add_counts(self.cs[last], d);
-                let mut j = look;
-                while j < t.len() {
-                    let (z, e) = t.pread_entry::<C>(j);
-                    if z != y {
-                        break;
-                    }
-                    self.cs[last] = add_counts(self.cs[last], e);
-                    j += 1;
+        if let Some((y, d)) = after
+            && self.ks.last() == Some(&y)
+        {
+            // the last k-mer goes on past the block
+            let last = self.ks.len() - 1;
+            self.cs[last] = add_counts(self.cs[last], d);
+            let mut j = look;
+            while j < t.len() {
+                let (z, e) = t.pread_entry::<C>(j);
+                if z != y {
+                    break;
                 }
-                if self.lens.is_empty() {
-                    self.lens.resize(self.ks.len(), 1);
-                }
-                self.lens[last] += (j - to) as u32;
+                self.cs[last] = add_counts(self.cs[last], e);
+                j += 1;
             }
+            if self.lens.is_empty() {
+                self.lens.resize(self.ks.len(), 1);
+            }
+            self.lens[last] += (j - to) as u32;
         }
     }
 
