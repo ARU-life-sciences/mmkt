@@ -1,6 +1,6 @@
 # FastK bug reproductions
 
-Reproductions for the FastK bugs listed in `notes/fastk_review.md` (FK-01..FK-49), written so
+Reproductions for the FastK bugs listed in `notes/fastk_review.md` (FK-01..FK-50), written so
 that each can be pasted into a GitHub issue on https://github.com/thegenemyers/FASTK.
 
 **FastK version tested:** thegenemyers/FASTK commit `0e24fb4` (v1.2), built with its Makefile on
@@ -82,6 +82,7 @@ are related to existing issues, as noted in each entry.
 | FK-45 | CRAM: <= 8 containers fail, 3.1/2.1 and a missing reference crash, 0x900 records counted | yes | yes (one or three) | none |
 | FK-48 | An empty FASTA record takes the next header line as sequence | yes | no: fixed after 1.2 | fixed in 059ec64 |
 | FK-49 | No build from a fresh clone since 003fa0d (htscodecs missing) | yes (13b5f7e) | posted | **#38** |
+| FK-50 | Before 64572b9 (2021-04-02), k-mers split over consecutive table entries | yes (0c9c0d7) | no: fixed before 1.0 | fixed in 64572b9 |
 
 ---
 
@@ -2172,6 +2173,107 @@ Expected: `make` builds FastK and the other programs, as it does at 0e24fb4.
 
 Reproduced: **yes** (13b5f7e). Upstream: **#38** (posted 2026-12-30,
 https://github.com/thegenemyers/FASTK/issues/38).
+
+---
+
+## FK-50: FastK before April 2021 splits k-mers over consecutive table entries
+
+<!-- check: skip needs network (git clone) and builds two 2021 FastK commits -->
+
+**Suggested title:** none: fixed in 64572b9 (2021-04-02), before v1.0.0. Kept as a record of how
+tables made by earlier builds are damaged, since some are still in use.
+
+The radix sort in MSDsort.c finishes small buckets (`THR0`, 15) with `shell_sort`, which then
+groups equal records for `COUNT` (MSDsort.c:120-126 at 0c9c0d7). It sorts
+`garray = array+digit`, the records from the current digit on, but compares
+`mycmp(garray+j,array+i,cmp)`: record j from the digit on against record i from its start
+(MSDsort.c:122). Equal records then seldom compare equal (only where their bytes happen to match
+out of step, as in low-complexity k-mers), so each record of a k-mer in such a bucket makes its own
+entry, with the count of that record, in consecutive entries; two different records could also
+compare equal, and then the later one's records are counted in the earlier one's entry. The table
+is still sorted (Tabex's CHECK passes it), its histogram counts each part as a k-mer, and a lookup
+finds one of the parts. Any FastK built before 64572b9 does it, on any input: with -T1 and -T4
+alike, 38,193,185 entries in place of 18,613,724 on 3 Mb of genome at 20x (10 kb reads, 1%
+substitutions). 19,583,660 of those entries equal the one before; taken as one with it, the
+table holds 64572b9's k-mers with 64572b9's counts but for 4,199 low-complexity k-mers (such as
+`aaaaaaaaaaaaaaaaaaaaaaaaaaacaag`), missing, their counts added to an earlier k-mer's (3,447
+k-mers, such as `aaaaaaaaaaaaaaaaaaaaaaaaaaacaaa`, 11 for 5). 64572b9 compares `garray+i`.
+
+```bash
+d=$(mktemp -d); cd "$d"
+python3 - <<'PY'
+import random
+r = random.Random(50)
+g = ''.join(r.choice('ACGT') for _ in range(20000))
+comp = str.maketrans('ACGT', 'TGCA')
+with open('reads.fa', 'w') as f:
+    for i in range(200):
+        s = r.randrange(len(g) - 2000)
+        q = [b if r.random() >= 0.01 else r.choice('ACGT'.replace(b, '')) for b in g[s:s + 2000]]
+        q = ''.join(q)
+        f.write(f'>r{i}\n{q if r.random() < 0.5 else q[::-1].translate(comp)}\n')
+PY
+git clone -q https://github.com/thegenemyers/FASTK.git
+cd FASTK
+for c in 64572b9~1 64572b9; do
+  git checkout -q $c
+  make deflate.lib libhts.a FastK Tabex Histex > "$d/build.log" 2>&1 || echo "build of $c failed"
+  t="$d/r_${c/\~/_}"
+  ./FastK -k31 -t1 -T1 -P"$d" -N"$t" ../reads.fa
+  echo "== $(git log --oneline -1)"
+  ./Tabex "$t" CHECK 2>&1
+  echo "k-mers in more than one entry: $(./Tabex "$t" LIST | awk '{print $2}' | uniq -d | wc -l)"
+  ./Histex -h1:3 "$t" | tail -4
+done
+x=$(./Tabex "$d/r_64572b9_1" LIST | awk '$2 == p {print $2; exit} {p = $2}')
+./Tabex "$d/r_64572b9_1" LIST | grep "$x"
+./Tabex "$d/r_64572b9_1" "$x" | tail -1
+./Tabex "$d/r_64572b9" "$x" | tail -1
+```
+
+Observed (on a compute node with a local /tmp, gcc 11.4): `0c9c0d7` is the commit before the fix.
+
+```
+== 0c9c0d7 Update io.c
+Opening 31-mer table with 226,632 entries
+The table is OK
+k-mers in more than one entry: 14118
+     Freq:        Count   Cum. %
+ >=     3:        10308     4.5%
+        2:          112     4.6%
+        1:       216212   100.0%
+== 64572b9 Bug in shell sort of MSDsort
+Opening 31-mer table with 122,357 entries
+The table is OK
+k-mers in more than one entry: 0
+     Freq:        Count   Cum. %
+ >=     3:        19387    15.8%
+        2:         2563    17.9%
+        1:       100407   100.0%
+         6: aaaaaacaacacacgaccttggtgcataatt =     1
+         7: aaaaaacaacacacgaccttggtgcataatt =     1
+         8: aaaaaacaacacacgaccttggtgcataatt =     1
+         9: aaaaaacaacacacgaccttggtgcataatt =     1
+        10: aaaaaacaacacacgaccttggtgcataatt =     1
+        11: aaaaaacaacacacgaccttggtgcataatt =     1
+        12: aaaaaacaacacacgaccttggtgcataatt =     1
+        13: aaaaaacaacacacgaccttggtgcataatt =     1
+        14: aaaaaacaacacacgaccttggtgcataatt =     1
+        15: aaaaaacaacacacgaccttggtgcataatt =     1
+        16: aaaaaacaacacacgaccttggtgcataatt =     1
+        17: aaaaaacaacacacgaccttggtgcataatt =     1
+        18: aaaaaacaacacacgaccttggtgcataatt =     1
+        19: aaaaaacaacacacgaccttggtgcataatt =     1
+aaaaaacaacacacgaccttggtgcataatt:     1 @ idx = 6
+aaaaaacaacacacgaccttggtgcataatt:    14 @ idx = 6
+```
+
+Expected: one entry per k-mer, with the count of all its instances, as 64572b9 writes it (14 for
+`aaaaaacaacacacgaccttggtgcataatt` here); the histogram and lookups then follow.
+
+Reproduced: **yes** (0c9c0d7 against 64572b9). Upstream: fixed in 64572b9, before v1.0.0; not to
+report. Tables FastK made before then are not mended by any FastK tool: mmkt reads equal
+neighbouring entries as one k-mer, their counts added (see `notes/fastk_review.md`).
 
 ---
 
