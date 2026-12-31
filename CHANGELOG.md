@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Library: `mmkt::comp::organelle`, organelle depth in an assembly with no homology search,
+  for mmom's NUMT/NUPT checks and chimeric-contig flags. Over the per-position read counts of
+  `comp`'s track it gives each sequence's median count, copies and the share of its k-mers at
+  organelle level (5 times the depth of one copy, and among the organelles' own k-mers when the
+  assembly or another FASTA has organelle records, found from INSDC headers as mmom finds them).
+  It also gives the stretches of nuclear sequence at that level (maximal segments, Ruzzo-Tompa,
+  split where over 1,000 positions in a row are below the level) with a test of each end by mmom's rules: unsupported when a quarter of the k-1 k-mers
+  crossing the join are not in the reads (chimeric), no join at a gap or a sequence's end.
+  `OrganelleDepth::write_sequences` writes a TSV and `write_stretches` a 0-based BED.
+
 - `mmkt comp READS ASM [ASM2] -o PREFIX`: one or two assemblies against the k-mers of their reads,
   as MerquryFK does, writing MerquryFK's files byte for byte as `MerquryFK -k -T1` writes them:
   `PREFIX.qv` (per assembly, and both, the k-mer positions not in the reads, the error rate and

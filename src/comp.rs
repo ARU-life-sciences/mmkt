@@ -78,6 +78,10 @@
 //! # Ok(()) }
 //! ```
 
+pub mod organelle;
+pub mod segments;
+pub mod track;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
