@@ -71,7 +71,9 @@ impl KmerSet<'_> {
     }
 
     /// The number of k-mers (of a table, its [`len`](Table::len) less the
-    /// second entries of k-mers it holds split in two: see [`Table::open`]).
+    /// entries that go on with the k-mer before, where one is split over
+    /// entries: see [`Table::open`]; in a table that shows k-mers split by
+    /// FastK's count, FK-50, finding those reads the whole table once).
     pub fn len(&self) -> usize {
         match self {
             KmerSet::List(l) => l.len(),
@@ -294,7 +296,9 @@ where
     P: Fn(&[C], &[u16]) -> T + Sync,
 {
     let k = set.k();
-    let total = set.len();
+    // (counted, for a table set, only for a column of counts: it may read
+    // the whole table)
+    let total = if cols.iter().any(|c| matches!(c, Column::Counts { .. })) { set.len() } else { 0 };
     for c in cols {
         match c {
             Column::Table(t) if t.k() != k => {
@@ -324,11 +328,11 @@ where
     let span = set.span();
     let chunk = span.div_ceil(4 * pool.current_num_threads()).clamp(1, CHUNK);
     let chunks: Vec<(usize, usize)> = (0..span.div_ceil(chunk)).map(|i| (i * chunk, ((i + 1) * chunk).min(span))).collect();
-    let mut st = MatrixStats { kmers: total as u64, found: vec![0; n] };
+    let mut st = MatrixStats { kmers: 0, found: vec![0; n] };
     // a few chunks per thread at a time, so the output keeps up
     let batch = 4 * pool.current_num_threads();
     for group in chunks.chunks(batch) {
-        let parts: Vec<(T, Vec<u64>)> = pool.install(|| {
+        let parts: Vec<(T, Vec<u64>, usize)> = pool.install(|| {
             group
                 .par_iter()
                 .map(|&(from, to)| {
@@ -364,11 +368,12 @@ where
                             (None, Column::Table(_)) => unreachable!("tables have their FastK view"),
                         };
                     }
-                    (per(&xs, &rows), found)
+                    (per(&xs, &rows), found, xs.len())
                 })
                 .collect()
         });
-        for (t, found) in parts {
+        for (t, found, kmers) in parts {
+            st.kmers += kmers as u64;
             for (a, b) in st.found.iter_mut().zip(found) {
                 *a += b;
             }

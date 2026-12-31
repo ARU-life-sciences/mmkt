@@ -465,10 +465,11 @@ empty.fa, onlyN.fa, short.fa, ml.fq, hi.fa, long.fa (all < 4 KB).
   99 of 104 with 3, 0 of 1,860 with 1, 0 of 115 with 4 or more, and 701 of the 4,713 with no
   fofn (so a count by fofn, 282 in 0.8.0's notes, misses most). Effect seen: MerquryFK's
   completeness misses up to 6 solid k-mers (daAchPtar1, lcPonCord1; FastK's Logex on the same
-  inputs gives MerquryFK's number, mmkt's combine mmkt's). Six more tables, all 16 parts from
-  2021-07, are refused: five hold only adjacent duplicates (one k-mer in consecutive entries,
-  its count split; mCerEla1 has 140, poly-A 20 times), fDanRer4 also 9 entries out of order.
-  Two (ilMimTili1, uyRhoBalt1) have a part whose size disagrees with its header: damaged files.
+  inputs gives MerquryFK's number, mmkt's combine mmkt's). Six more tables from 2021, refused by
+  0.8.0: five hold k-mers in consecutive entries with their counts split, FastK's own bug FK-50
+  (read since, one entry per k-mer); fDanRer4, one too, has a damaged index (see FK-50). Two (ilMimTili1,
+  uyRhoBalt1) have a part whose size disagrees with its header: damaged files. FK-34's mend now
+  only moves X to its place; X and its second are then read as one, as FK-50's split k-mers.
 
 ### FK-35..FK-42 Found by differential fuzzing (2026-12-02)
 Details and run counts in notes/fuzz_report.md; repros in bench/fuzz/repro/fastk_bugs/. In each,
@@ -583,6 +584,60 @@ mmkt agrees with a naive model.
   Category: build; severity high (no binary), easy to fix.
 - mmkt: none. To run current FastK here, its sources were built against 0e24fb4's `libhts.a`.
 - *Upstream:* posted as #38 (2026-12-30).
+
+### FK-50 FastK before April 2021 splits k-mers over consecutive table entries (found opening ToL's 2021 tables, 2026-12-30)
+- Where: MSDsort.c:122 at 0c9c0d7, the commit before 64572b9 (2021-04-02, "Bug in shell sort of
+  MSDsort"). `shell_sort` finishes small radix buckets (`THR0`, 15) and groups equal records for
+  `COUNT` with `mycmp(garray+j,array+i,cmp)`, where `garray = array+digit`: record j from the
+  current digit on against record i from its start. Equal records seldom compare equal, so the
+  records of a k-mer in such a bucket make consecutive entries, each with part of its count; and
+  where two different records compare equal (low-complexity k-mers, whose bytes match out of
+  step), the later k-mer's records are counted in the earlier one's entry. 64572b9 compares
+  `garray+i`; it is in every release (v1.0.0 on).
+- *Confirmed* by building 0c9c0d7 and 64572b9 and counting the same seeded reads (repro in
+  notes/fastk_repros.md): 226,632 entries against 122,357, 14,118 k-mers in more than one entry
+  (one in 14 entries of count 1, where 64572b9 writes one of 14). Tabex's CHECK passes the table,
+  Histex counts each part as a k-mer (216,212 of count 1 against 100,407), and a Tabex lookup
+  finds one part (1 against 14). On 3 Mb of genome at 20x: 38,193,185 entries against
+  18,613,724 at -T1 and -T4 alike; 19,583,660 entries equal the one before. `mmkt combine 'x=A'`
+  of that table gives 64572b9's k-mers and counts but for 4,199 low-complexity k-mers (0.02%)
+  missing, their counts in an earlier k-mer's entry (3,447 k-mers too high, none too low): those
+  no reader can recover.
+- *In ToL's tables:* five of the 7,094 read tables, all k31 in 16 parts, written 2021-07-29 to
+  2021-07-31 by a FastK from before 64572b9 (entries merged by mmkt / entries): mCerEla1
+  1,262,941 / 12,942,879,618, ilPieNapi1 5,976,321 / 1,193,308,677, icPodAlpi1 89,040 /
+  1,467,565,495, iyVesCrab1 54,906 / 11,742,736,159, drEuoEuro1 8 / 1,678,438,619. Their .hist
+  files count every entry, so against mmkt's merged histograms count 1 is too high (by 12 to
+  6,710,140, ilPieNapi1) and count 2 too low (by up to 2,186,036), in 97 to 100 of the first 100
+  bins (5 in drEuoEuro1): GenomeScope fits on them see extra low-count k-mers. FastK 1.2's Tabex
+  lists both of ilPieNapi1's entries for `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaac` (196 and 11,682);
+  mmkt reads one k-mer of 11,878.
+- *Hits* any table made by a FastK from before 2021-04-02, on any input: a lookup that finds one
+  part gets too low a count, and the histogram counts each part. Category: bug (wrong output);
+  severity medium (fixed in 2021, but such tables are still in use).
+- mmkt: every reader takes equal neighbouring entries as one k-mer, their counts added (capped at
+  32767); a k-mer belongs to the range holding its first entry, so streams over cut ranges,
+  lookups, `combine`, `merge`, `matrix`, `windows` and profiles agree. Opening looks at the first
+  4,096 entries of each part (all five tables show it there): `Table::split_kmers`, a warning and
+  a run-log line say so. Writing such a table out (`merge`, `combine`) gives a sound one. FK-34's
+  split k-mers are read the same way.
+- *fDanRer4* (2021-08-09), refused by 0.8.0 with these five (for one of its split k-mers), is an
+  FK-50 table (177 split entries in a full scan) damaged otherwise as well: 144 all-zero entries
+  (k-mer a..a, count 0), in runs of 48 and 96 inside part 10, are counted in the index's first
+  prefix, so up to them the index is 144 entries ahead of the entries, and each prefix's range
+  ends with the next prefix's first entries (4,700,108 entries out of order, one per prefix of
+  parts 1 to 10). No FastK build here writes count-0 entries. Each of its parts' first prefix
+  holds over 65,536 entries (prefix 0 ends at entry 7,790,236), past what mmkt reads at a part's
+  start, so mmkt also reads the last 256 entries of such a prefix, and refuses the table: "the
+  index is 144 entries ahead of the entries there". So is ilCroElin1's PacBio table (77 entries
+  ahead), which 0.8.0 read. idAnoFune12's 10x table also has its index ahead of its entries in
+  places (26 entries), but only past the first 256 entries of a part, in a first prefix within the
+  window read there: 0.8.0 and mmkt read it as it is, as FastK does (the first entries of each
+  prefix affected read with the prefix before). Looking at 4,096 entries per part finds it.
+- *ToL-wide* (all 7,094 read tables opened again, 2026-12-31): the same 1,063 tables mended for
+  FK-34 with the same 6,438 entries; the five FK-50 tables open (2.5 to 4.5 s, cold); refused:
+  fDanRer4 and ilCroElin1's PacBio table (index ahead), ilMimTili1 and uyRhoBalt1 (part sizes).
+- *Upstream:* fixed in 64572b9, before v1.0.0; nothing to report.
 
 ---
 

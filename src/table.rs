@@ -232,23 +232,30 @@ impl Table {
     /// Opens a table from its path (with or without `.ktab`). Its
     /// [name](Table::name) is the file name without `.ktab`.
     ///
-    /// A table FastK's Fastmerge made from 2 or 3 tables holds an entry out
-    /// of order at the start of each part, which may also be a second
-    /// entry for its k-mer (FastK bug FK-34). Such a table is read as it
-    /// should be: each entry in its place, an entry's two parts as one with
-    /// their counts added (capped at 32767). [`mended`](Table::mended)
-    /// says how many entries were out of order. Positions in the table
-    /// ([`len`](Table::len), [`entry`](Table::entry)) still count the
-    /// second entries, which [`iter`](Table::iter) and [`range`](Table::range)
-    /// skip.
+    /// Some tables FastK wrote hold a k-mer in more than one entry, each
+    /// with part of its count: FastK's count before April 2021 split k-mers
+    /// over neighbouring entries (FastK bug FK-50), and a table Fastmerge
+    /// made from 2 or 3 tables holds an entry out of order at the start of
+    /// each part, which may be the first part of a k-mer split in two
+    /// (FK-34). Such a table is read as it should be: each entry in its
+    /// place, and a k-mer's entries as one, their counts added (capped at
+    /// 32767), every way it is read ([`get`](Table::get),
+    /// [`lookup`](Table::lookup), [`iter`](Table::iter) and the rest).
+    /// [`mended`](Table::mended) says how many entries were out of order,
+    /// and [`split_kmers`](Table::split_kmers) whether the table showed k-mers split by
+    /// FastK's count when opened. Positions in the table
+    /// ([`len`](Table::len), [`entry`](Table::entry), [`range`](Table::range))
+    /// count entries: a split k-mer is at the position of its first entry,
+    /// and [`range`](Table::range) holds it whole if that is in the range.
     pub fn open(path: impl AsRef<Path>) -> Result<Table> {
         let name = split_name(path.as_ref(), "ktab").1;
         Ok(Table { inner: Arc::new(FastkTable::open(path)?), name })
     }
 
     /// Opens a table as its files hold it, without putting in their places
-    /// the entries FastK's Fastmerge left out of order ([`Table::open`]):
-    /// to print it or check its order as FastK's Tabex does.
+    /// the entries FastK's Fastmerge left out of order, or reading a k-mer
+    /// split over entries as one ([`Table::open`]): to print it or check
+    /// its order as FastK's Tabex does.
     pub fn open_as_stored(path: impl AsRef<Path>) -> Result<Table> {
         let name = split_name(path.as_ref(), "ktab").1;
         Ok(Table { inner: Arc::new(FastkTable::open_as_stored(path)?), name })
@@ -258,6 +265,15 @@ impl Table {
     /// [`Table::open`]), now read in their places; 0 for a sound table.
     pub fn mended(&self) -> usize {
         self.inner.mended()
+    }
+
+    /// Whether the table showed k-mers split over neighbouring entries, as
+    /// FastK's count wrote them before April 2021 (FastK bug FK-50, see
+    /// [`Table::open`]): such k-mers are read as one, their counts added.
+    /// It is looked for in the first entries of each part when the table is
+    /// opened; split k-mers elsewhere are read as one too.
+    pub fn split_kmers(&self) -> bool {
+        self.inner.split_kmers()
     }
 
     /// The table's name, which labels it in the output of
@@ -294,7 +310,8 @@ impl Table {
         self.inner.min_count().min(MAX_COUNT as u32) as u16
     }
 
-    /// Number of k-mers.
+    /// Number of entries: of k-mers, but in a table holding k-mers split
+    /// over entries ([`Table::open`]).
     pub fn len(&self) -> usize {
         self.inner.len() as usize
     }
@@ -391,8 +408,9 @@ impl Table {
         res
     }
 
-    /// The `i`th k-mer in table order (0-based) and its count; `None` if
-    /// `i >= len()`.
+    /// The k-mer of the `i`th entry in table order (0-based) and its count
+    /// (of all its entries, where it is split over several: see
+    /// [`Table::open`]); `None` if `i >= len()`.
     pub fn entry(&self, i: usize) -> Option<(Kmer, u16)> {
         (i < self.len()).then(|| {
             let (x, c) = self.inner.entry::<u128>(i as u64);
@@ -400,8 +418,9 @@ impl Table {
         })
     }
 
-    /// Index of the first k-mer `>= kmer` in table order (`kmer` is taken
-    /// as it is, not made canonical); `len()` if there is none.
+    /// Index of the first entry of the first k-mer `>= kmer` in table order
+    /// (`kmer` is taken as it is, not made canonical); `len()` if there is
+    /// none.
     pub fn lower_bound(&self, kmer: Kmer) -> usize {
         self.inner.lower_bound(kmer.bits()) as usize
     }
@@ -465,8 +484,9 @@ impl Table {
         self.range(..)
     }
 
-    /// The k-mers with indices in `range` and their counts, in order. The
-    /// range is clipped to the table (`t.range(10..)`, `t.range(..)`).
+    /// The k-mers whose (first) entries have indices in `range`, and their
+    /// counts, in order. The range is clipped to the table (`t.range(10..)`,
+    /// `t.range(..)`).
     pub fn range(&self, range: impl RangeBounds<usize>) -> impl Iterator<Item = (Kmer, u16)> + '_ {
         let k = self.k();
         let r = self.clip(range);
