@@ -389,11 +389,12 @@ pub fn comp_files_with<N: AsRef<str>, P: AsRef<Path>>(
     let memory = if opts.memory == 0 { crate::default_memory() } else { opts.memory };
     let mut temps = Vec::with_capacity(assemblies.len());
     let mut tabs = Vec::with_capacity(assemblies.len());
+    let mut ahists = Vec::with_capacity(assemblies.len());
     for (name, path) in assemblies {
         let t = TempTable::new(&temp)?;
         detail!("counting the {k}-mers of {}", name.as_ref());
         let table = TableOptions { min_count: 1, parts: 1, threads };
-        Counter::new(k)?.threads(threads).memory(memory).temp_dir(&temp).count_files_to(&[path.as_ref()], t.prefix(), Some(&table))?;
+        ahists.push(Counter::new(k)?.threads(threads).memory(memory).temp_dir(&temp).count_files_to(&[path.as_ref()], t.prefix(), Some(&table))?);
         tabs.push(Table::open(t.prefix())?);
         temps.push(t);
     }
@@ -402,7 +403,7 @@ pub fn comp_files_with<N: AsRef<str>, P: AsRef<Path>>(
     let copy = opts.copy.as_ref().map(|co| {
         let kmers: Vec<u64> = tabs.iter().map(|t| t.as_fastk().len()).collect();
         let haps = track::haplotypes(&kmers);
-        let depth = co.depth.unwrap_or_else(|| track::one_copy_depth(hist, &kmers).unwrap_or(1.));
+        let depth = co.depth.unwrap_or_else(|| track::one_copy_depth(hist, &ahists).unwrap_or(1.));
         let what = if haps == 2 { "both haplotypes" } else if assemblies.len() == 2 { "a primary and its haplotigs, as one" } else { "one assembly" };
         detail!("one copy: read count {depth:.2} ({what}); collapsed at {:.2} times the copies assembled", track::collapse_cutoff(depth));
         (co, depth, haps)

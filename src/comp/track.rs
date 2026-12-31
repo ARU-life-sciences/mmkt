@@ -179,51 +179,67 @@ impl Default for CopyOptions {
     }
 }
 
-/// The depth of one copy for assemblies of `kmers` distinct k-mers each
-/// (as many as [`haplotypes`] says they hold): of one haplotype's copy for
-/// both haplotypes of a diploid, of all haplotypes together for one
-/// assembly.
+/// The depth of one copy for assemblies with the k-mer histograms
+/// `assemblies` (of their own k-mers, as [`Counter`](crate::Counter)
+/// returns them): of one haplotype's copy for both haplotypes of a diploid
+/// ([`haplotypes`] of their distinct k-mers is 2), of all haplotypes
+/// together for one assembly.
 ///
-/// The candidates are the depths of the histogram's peaks
+/// The candidates are the depths of the reads' histogram's peaks
 /// ([`Histogram::copy_depth`]) and their halves; the one chosen is the
 /// nearest (on a log scale) to the read k-mers' total count (those past
 /// the error valley and up to 2.5 times the highest peak, which leaves
-/// out organelles and high-copy repeats) over the k-mers the haplotypes
-/// hold (the sum for two, the larger's for one). In a diploid with both
-/// haplotypes and a lone peak, that tells a homozygous peak (the depth is
-/// half of it) from a heterozygous one (its homozygous peak too low to be
-/// found). `None` if the histogram has no peak.
+/// out organelles and high-copy repeats) over the copies the haplotypes
+/// hold of their k-mers in one or two copies (both assemblies' for two,
+/// the larger's for one). In a diploid with both haplotypes and a lone
+/// peak, that tells a homozygous peak (the depth is half of it) from a
+/// heterozygous one (its homozygous peak too low to be found), and a
+/// peak of duplicated k-mers from a homozygous one. `None` if the reads'
+/// histogram has no peak.
 ///
 /// ```
-/// use mmkt::comp::track::one_copy_depth;
+/// use mmkt::{comp::track::one_copy_depth, Histogram};
 /// // a diploid: heterozygous k-mers at 15, homozygous at 30
 /// let mut counts: Vec<(u64, u64)> = vec![(1, 5_000_000), (2, 400_000), (3, 50_000)];
 /// for c in 4..120u64 {
 ///     let p = |m: f64, s: f64, n: f64| n * (-((c as f64 - m) / s).powi(2) / 2.).exp();
 ///     counts.push((c, (p(15., 4., 30_000.) + p(30., 5.5, 60_000.)) as u64 + 1));
 /// }
-/// let h = mmkt::Histogram::from_counts(21, counts)?;
+/// let h = Histogram::from_counts(21, counts)?;
 /// // each haplotype: the homozygous k-mers and half the heterozygous ones
-/// let hap = 830_000 + 150_000;
-/// let (both, one) = (one_copy_depth(&h, &[hap, hap]).unwrap(), one_copy_depth(&h, &[hap]).unwrap());
+/// let hap = Histogram::from_counts(21, [(1, 830_000 + 150_000), (2, 2_000)])?;
+/// let both = one_copy_depth(&h, &[hap.clone(), hap.clone()]).unwrap();
+/// let one = one_copy_depth(&h, &[hap]).unwrap();
 /// assert!((14.0..16.5).contains(&both) && (one / both - 2.).abs() < 0.05, "{both} {one}");
 /// # Ok::<(), mmkt::Error>(())
 /// ```
-pub fn one_copy_depth(hist: &Histogram, kmers: &[u64]) -> Option<f64> {
+pub fn one_copy_depth(hist: &Histogram, assemblies: &[Histogram]) -> Option<f64> {
     let cd = hist.copy_depth()?;
     let mut cands: Vec<f64> = cd.peaks.iter().filter_map(|&(_, m)| m).chain([1]).map(|m| cd.depth * m as f64).collect();
     let top = cands.iter().copied().fold(cd.depth, f64::max);
     cands.extend(cands.clone().into_iter().map(|c| c / 2.));
-    let held = if haplotypes(kmers) == 2 { kmers.iter().sum() } else { kmers.iter().copied().max().unwrap_or(0) };
+    let kmers: Vec<u64> = assemblies.iter().map(|h| h.distinct().max(0) as u64).collect();
+    let haps = haplotypes(&kmers);
+    // copies of the k-mers in one or two copies
+    let low_copy = |h: &Histogram| {
+        let mut u = h.clone();
+        u.set_unique(true);
+        (1..=2u32).filter(|&a| a >= u.low() && a < u.high()).map(|a| a as f64 * u.get(a).max(0) as f64).sum::<f64>()
+    };
+    let held = if haps == 2 {
+        assemblies.iter().map(low_copy).sum()
+    } else {
+        assemblies.iter().zip(&kmers).max_by_key(|&(_, k)| *k).map_or(0., |(h, _)| low_copy(h))
+    };
     let mut u = hist.clone();
     u.set_unique(true);
     let (solid, _) = super::solid_threshold(hist);
     let upper = 2.5 * top;
     let mass: f64 = u.iter().filter(|&(f, _)| f >= solid && f < u.high() && f as f64 <= upper).map(|(f, n)| f as f64 * n.max(0) as f64).sum();
-    if held == 0 || mass <= 0. {
-        return Some(cd.depth * cd.highest_multiple(0.25) as f64 / haplotypes(kmers) as f64);
+    if held <= 0. || mass <= 0. {
+        return Some(cd.depth * cd.highest_multiple(0.25) as f64 / haps as f64);
     }
-    let want = mass / held as f64;
+    let want = mass / held;
     cands.into_iter().min_by(|a, b| (a / want).ln().abs().total_cmp(&(b / want).ln().abs()))
 }
 
