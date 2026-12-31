@@ -35,8 +35,11 @@
 //! A position is *collapsed* if `x` is at least the cut-off `t =
 //! max(1.5, 1 + 2 / sqrt(c))` ([`collapse_cutoff`]): halfway from one copy
 //! to two, and at low depth two standard deviations of a one-copy count
-//! above its mean. It is *expanded* if `x <= 1 / t` (and the reads have
-//! it). Each position scores +1 if it is collapsed and -1 if not (a
+//! above its mean. It is *expanded* if `x <= 1 / t`, the reads have it
+//! and its count is below the cap (a count at the cap is a least value,
+//! so it can show a collapse, never an expansion: a satellite the assembly
+//! holds a thousand times would otherwise look expanded). Each position
+//! scores +1 if it is collapsed and -1 if not (a
 //! position with no k-mer, or none in the reads, included), and the maximal
 //! scoring segments ([`Segmenter`]) scoring at
 //! least [`CopyOptions::min_score`] are the collapsed segments; the same
@@ -600,7 +603,8 @@ impl<'w> CopyWriter<'w> {
                 w.ratios.push(ratio);
                 self.ratio_bins[((ratio * 100.) as usize).min(RATIO_BINS - 1)] += 1;
                 let col = if r > 0 && ratio >= hi { 1. } else { -1. };
-                let exp = if r > 0 && ratio <= lo { 1. } else { -1. };
+                // a count at the cap is a least value: never expanded
+                let exp = if r > 0 && r < MAX_COUNT as u32 && ratio <= lo { 1. } else { -1. };
                 (col, exp, [1., copies as f64, a as f64, miss])
             };
             cur.collapsed.push_values(col, &vals);

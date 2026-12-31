@@ -454,13 +454,23 @@ struct CompArgs {
     /// PREFIX.ASM.windows.tsv, PREFIX.ASM.copy.bed (collapsed and expanded segments), PREFIX.copy.stats
     #[arg(long, value_parser = parse_size, value_name = "LEN", help_heading = "Copy-number track")]
     windows: Option<usize>,
-    /// The read count of one copy [default: the peak of READS.hist, or half of one, nearest the read
-    /// k-mers' total count over the assemblies' k-mers]
-    #[arg(long, value_name = "C", requires = "windows", help_heading = "Copy-number track")]
+    /// The read count of one copy, for --windows and --organelle [default: the peak of READS.hist, or
+    /// half of one, nearest the read k-mers' total count over the assemblies' k-mers]
+    #[arg(long, value_name = "C", help_heading = "Copy-number track")]
     depth: Option<f64>,
     /// The least score of a segment: its collapsed (or expanded) positions less the others
     #[arg(long, default_value_t = 1000.0, value_name = "N", requires = "windows", help_heading = "Copy-number track")]
     min_score: f64,
+    /// Also find organelle DNA by read depth, with no homology search: PREFIX.ASM.organelle.tsv
+    /// (each sequence's depth) and PREFIX.ASM.organelle.bed (stretches at organelle depth, each end
+    /// tested for reads that cross it). Organelle sequences: the assemblies' records whose headers
+    /// name an organelle, and --organelle-seqs
+    #[arg(long, help_heading = "Organelle depth")]
+    organelle: bool,
+    /// More organelle sequences (FASTA or FASTQ, any compression), e.g. the assembled
+    /// mitochondrion and plastid; implies --organelle; may be repeated
+    #[arg(long, value_name = "FILE", help_heading = "Organelle depth")]
+    organelle_seqs: Vec<PathBuf>,
     #[command(flatten)]
     prov: ProvArgs,
 }
@@ -828,8 +838,9 @@ fn table_hist(p: &Path) -> PathBuf {
 }
 
 fn comp(a: CompArgs) -> anyhow::Result<()> {
-    use mmkt::comp::track::CopyOptions;
-    use mmkt::comp::{assembly_name, comp_files, open_reads, CompOptions};
+    use mmkt::comp::organelle::{OrganelleOptions, OrganelleScan, Organelles, SequenceCall, StretchCall};
+    use mmkt::comp::track::{CopyOptions, TrackPiece};
+    use mmkt::comp::{assembly_name, comp_files_with, open_reads, CompOptions, TrackFn, TrackInfo};
     if a.mem.is_some_and(|g| !(g > 0.0 && g.is_finite())) {
         anyhow::bail!("--mem must be a positive number of GB");
     }
@@ -839,16 +850,23 @@ fn comp(a: CompArgs) -> anyhow::Result<()> {
     if a.depth.is_some_and(|d| !(d > 0.0 && d.is_finite())) {
         anyhow::bail!("--depth must be a positive number");
     }
+    let organelle = a.organelle || !a.organelle_seqs.is_empty();
+    if a.depth.is_some() && a.windows.is_none() && !organelle {
+        anyhow::bail!("--depth goes with --windows or --organelle");
+    }
     let (reads, hist) = open_reads(&a.reads).map_err(|e| anyhow::anyhow!("Cannot open the reads' table {} ({e})", a.reads.display()))?;
     warn_mended(&reads);
     warn_min_count(&reads, "not in the reads");
     let asms: Vec<(String, &PathBuf)> = a.asm.iter().map(|p| (assembly_name(p), p)).collect();
     let inputs: Vec<PathBuf> = [fastk_file(&a.reads, "ktab"), table_hist(&a.reads)].into_iter().chain(a.asm.iter().cloned()).collect();
-    // the track's files start with the provenance line (MerquryFK's never do)
-    let header = a.windows.and_then(|_| {
-        let r = a.prov.record(&inputs);
-        r.is_on().then(|| r.table_line())
-    });
+    // the track's and the organelle scan's files start with the provenance
+    // line (MerquryFK's never do)
+    let header = (a.windows.is_some() || organelle)
+        .then(|| {
+            let r = a.prov.record(&inputs);
+            r.is_on().then(|| r.table_line())
+        })
+        .flatten();
     a.prov.report(&inputs);
     let opts = CompOptions {
         threads: a.threads,
@@ -858,7 +876,32 @@ fn comp(a: CompArgs) -> anyhow::Result<()> {
         copy: a.windows.map(|window| CopyOptions { window, depth: a.depth, min_score: a.min_score, ..Default::default() }),
         header,
     };
-    let c = comp_files(&reads, &hist, &asms, &a.out, &opts)?;
+    let k = reads.k();
+    let orgs = if organelle {
+        let o = Organelles::read(k, &a.asm, &a.organelle_seqs, threads_or_default(a.threads))?;
+        step!("organelle sequences: {} records, {} distinct {k}-mers", o.records().len(), o.distinct());
+        if o.is_empty() {
+            mmio::log::warn!("no organelle sequences (no header names one; see --organelle-seqs): organelle level by depth alone, so deep repeats such as rDNA and satellites pass too");
+        }
+        Some(o)
+    } else {
+        None
+    };
+    let mut scans: Vec<Option<OrganelleScan>> = a.asm.iter().map(|_| None).collect();
+    let c = {
+        let mut scan = |info: &TrackInfo, p: &TrackPiece| -> mmkt::Result<()> {
+            let slot = &mut scans[info.assembly];
+            if slot.is_none() {
+                let depth = a.depth.or(info.depth).ok_or_else(|| {
+                    mmkt::Error::Invalid("Cannot find the depth of one copy in the reads' histogram (it has no peak): give it (--depth)".into())
+                })?;
+                *slot = Some(OrganelleScan::new(k, depth, orgs.as_ref(), Some(info.assembly), OrganelleOptions::default())?);
+            }
+            slot.as_mut().map_or(Ok(()), |s| s.push(p))
+        };
+        let each: Option<TrackFn> = if organelle { Some(&mut scan) } else { None };
+        comp_files_with(&reads, &hist, &asms, &a.out, &opts, each)?
+    };
     for s in &c.assemblies {
         let q = s.qv(c.k).map_or("-nan".to_string(), |(_, q)| format!("{q:.1}"));
         let pct = if c.solid_kmers == 0 { 0.0 } else { 100.0 * s.found as f64 / c.solid_kmers as f64 };
@@ -889,6 +932,35 @@ fn comp(a: CompArgs) -> anyhow::Result<()> {
         }
         let haps = if t.haplotypes == 2 { "one haplotype's" } else { "all haplotypes'" };
         step!("one copy: {:.2} reads ({haps}); read k-mers in no assembly: {} copies", t.depth, t.unassembled);
+    }
+    for ((name, _), scan) in asms.iter().zip(scans) {
+        let Some(scan) = scan else { continue };
+        let found = scan.finish();
+        let path = |s: &str| {
+            let mut p = a.out.clone().into_os_string();
+            p.push(format!(".{name}.organelle.{s}"));
+            PathBuf::from(p)
+        };
+        for (p, bed) in [(path("tsv"), false), (path("bed"), true)] {
+            let f = std::fs::File::create(&p).map_err(|e| anyhow::anyhow!("Cannot create {} ({e})", p.display()))?;
+            let mut w = std::io::BufWriter::new(f);
+            if let Some(h) = &opts.header {
+                writeln!(w, "{}", h.trim_end())?;
+            }
+            if bed { found.write_stretches(&mut w)? } else { found.write_sequences(&mut w)? }
+            w.flush().map_err(|e| anyhow::anyhow!("Cannot write {} ({e})", p.display()))?;
+        }
+        let whole = found.sequences.iter().filter(|s| s.call == SequenceCall::OrganelleDepth).count();
+        let calls = |c: StretchCall| found.stretches.iter().filter(|s| s.call == c).count();
+        step!(
+            "{name}: organelle level {} reads; {whole} sequences at organelle depth; {} stretches ({} insertions, {} chimeric, {} no join, {} unclear)",
+            found.level,
+            found.stretches.len(),
+            calls(StretchCall::Insertion),
+            calls(StretchCall::Chimeric),
+            calls(StretchCall::NoJoin),
+            calls(StretchCall::Unclear)
+        );
     }
     Ok(())
 }

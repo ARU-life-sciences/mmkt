@@ -275,7 +275,7 @@ fn model(asm: &Asm, reads: &HashMap<u64, u32>, tabs: &[HashMap<u64, u32>], depth
             let score: Vec<i64> = vals
                 .iter()
                 .map(|v| match v {
-                    Some((_, ratio, _, r, _)) if *r > 0 && (if kind == "collapsed" { *ratio >= t } else { *ratio <= 1. / t }) => 1,
+                    Some((_, ratio, _, r, _)) if *r > 0 && (if kind == "collapsed" { *ratio >= t } else { *ratio <= 1. / t && *r < CAP }) => 1,
                     _ => -1,
                 })
                 .collect();
@@ -381,7 +381,9 @@ fn run(name: &str, two: bool) {
             &files,
             &out,
             &opts,
-            Some(&mut |i, p| {
+            Some(&mut |info, p| {
+                let i = info.assembly;
+                assert_eq!(info.depth, Some(depth), "{tag}: the depth handed over");
                 let e = got.entry((i, p.seq)).or_insert_with(|| (p.name.to_string(), p.seq_len, Vec::new(), Vec::new()));
                 assert_eq!(p.offset, e.2.len(), "{tag}: pieces of {} out of order", p.name);
                 let want: &[u8] = if p.reads.is_empty() { &[] } else { &asms[i][p.seq].1[p.offset..p.offset + p.reads.len() + K - 1] };
@@ -502,6 +504,29 @@ fn track_matches_the_model_one_assembly() {
 }
 
 #[test]
+fn capped_counts_are_never_expanded() {
+    // a 50 bp unit 2,000 times, read 30 times: each of its k-mers is
+    // counted 60,000 times, kept as 32,767, so r / (c a) is 0.55 though
+    // the assembly holds the array as the genome does
+    let d = dir("capped");
+    let mut rng = Rng(5);
+    let (unit, left, right) = (rng.seq(50), rng.seq(2000), rng.seq(2000));
+    let genome = [left, unit.repeat(2000), right].concat();
+    let c = Counter::new(K).unwrap().count_seqs(vec![&genome; 30]).unwrap();
+    c.write_table(d.join("reads"), &TableOptions::default()).unwrap();
+    c.write_hist(d.join("reads")).unwrap();
+    fasta(&d.join("asm.fa"), &[("ctg", genome.clone())]);
+    let (table, hist) = open_reads(d.join("reads")).unwrap();
+    let copy = CopyOptions { window: 10_000, depth: Some(30.), min_score: 1000., ..Default::default() };
+    let opts = CompOptions { threads: 1, temp_dir: Some(d.join("tmp")), copy: Some(copy), ..Default::default() };
+    let t = comp_files(&table, &hist, &[("asm", d.join("asm.fa"))], d.join("o"), &opts).unwrap().copy.unwrap();
+    let s = &t.assemblies[0];
+    assert!(s.capped > 90_000, "{s:?}");
+    assert_eq!((s.expanded, s.collapsed), (0, 0), "{s:?}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn track_refuses_bad_options() {
     let d = dir("bad");
     let c = Counter::new(K).unwrap().count_seqs([b"ACGTTGCAAGGCTTAGCCATGCAGTACGGT"]).unwrap();
@@ -547,7 +572,48 @@ fn cli_writes_the_track_with_provenance() {
     let w = std::fs::read_to_string(d.join("out.asm.windows.tsv")).unwrap();
     assert_eq!(w.lines().count(), 2 + 5, "{w}");
     assert!(w.ends_with("ctg\t4000\t4980\t980\t0\t0\t1.00\t1.000\t0.0000\t0.0\n"), "{w}");
-    // --depth and --min-score need --windows
+    // --depth needs --windows or --organelle; --min-score needs --windows
     assert!(!run(&["comp", "reads", "asm.fa", "-o", "out2", "--depth", "10"]).status.success());
+    assert!(!run(&["comp", "reads", "asm.fa", "-o", "out2", "--organelle", "--min-score", "10"]).status.success());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn cli_finds_an_organelle_insertion() {
+    let d = dir("cli_organelle");
+    let mut rng = Rng(11);
+    let (left, mito, right) = (rng.seq(3000), rng.seq(4000), rng.seq(3000));
+    // a nuclear sequence holding 1,000 bases of the mitochondrion
+    let nuclear = [&left[..], &mito[1000..2000], &right[..]].concat();
+    // 10 reads of the nucleus to 200 of the mitochondrion
+    let mut reads = vec![&nuclear; 10];
+    reads.extend(vec![&mito; 200]);
+    let c = Counter::new(K).unwrap().count_seqs(reads).unwrap();
+    c.write_table(d.join("reads"), &TableOptions::default()).unwrap();
+    c.write_hist(d.join("reads")).unwrap();
+    fasta(&d.join("asm.fa"), &[("ctg", nuclear.clone())]);
+    fasta(&d.join("mito.fa"), &[("chrM", mito.clone())]);
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_mmkt"))
+        .args(["comp", "reads", "asm.fa", "-o", "out", "--organelle-seqs", "mito.fa", "--depth", "10", "-T", "1", "--tmp", "tmp"])
+        .current_dir(&d)
+        .env("MM_LOG", "quiet")
+        .env_remove("MM_NO_PROVENANCE")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    // no copy-number track without --windows
+    assert!(!d.join("out.asm.windows.tsv").exists());
+    let tsv = std::fs::read_to_string(d.join("out.asm.organelle.tsv")).unwrap();
+    let bed = std::fs::read_to_string(d.join("out.asm.organelle.bed")).unwrap();
+    assert!(tsv.starts_with("#mm {") && bed.starts_with("#mm {"), "{tsv}{bed}");
+    let row: Vec<&str> = tsv.lines().nth(2).unwrap().split('\t').collect();
+    assert_eq!((row[0], row[1], row[7]), ("ctg", "7000", "nuclear"), "{tsv}");
+    let stretches: Vec<Vec<&str>> = bed.lines().filter(|l| !l.starts_with('#')).map(|l| l.split('\t').collect()).collect();
+    assert_eq!(stretches.len(), 1, "{bed}");
+    let s = &stretches[0];
+    let (start, end): (usize, usize) = (s[1].parse().unwrap(), s[2].parse().unwrap());
+    assert!(s[0] == "ctg" && start.abs_diff(3000) <= 1 && end.abs_diff(4000) <= 1, "{bed}");
+    // the reads of the nucleus cross both ends
+    assert_eq!((s[3], s[8], s[11]), ("insertion", "supported", "supported"), "{bed}");
     let _ = std::fs::remove_dir_all(&d);
 }

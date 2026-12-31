@@ -22,7 +22,8 @@
   positions, `PREFIX.ASM.windows.tsv` gives the median copies and ratio, the share of positions
   at x >= 2, the missing bases (Merfin's, adding up over the windows to the copies the
   assemblies lack), and the positions not in the reads or at the count cap. `PREFIX.ASM.copy.bed`
-  gives the collapsed (x >= max(1.5, 1 + 2/sqrt(c))) and expanded segments as exact maximal
+  gives the collapsed (x >= max(1.5, 1 + 2/sqrt(c))) and expanded (x <= its inverse, with the
+  read count below the cap, as a capped count is a least value) segments as exact maximal
   scoring segments (Ruzzo-Tompa, streamed), scoring at least `--min-score`; `PREFIX.copy.stats`
   the totals, and the copies of read k-mers in no assembly. MerquryFK's files are unchanged; the
   track's start with the provenance line. The merge writes two temporary tables of the
@@ -30,6 +31,20 @@
   up in, `--mem` / 16 bases at a time. Checked against a naive model (tests/comp_track.rs).
   Library: `comp::track`, `comp::segments` (`Segmenter`, streaming maximal scoring segments),
   `comp_files_with` (the track handed over piece by piece, with its bases).
+- `mmkt comp --organelle` (or `--organelle-seqs FILE`): organelle DNA in an assembly by read
+  depth, with no homology search, for NUMT/NUPT checks and chimeric-contig flags (mmom). A
+  position is at organelle level when its read count is at least 5 times the depth of one copy
+  and, when organelle sequences are known (the assemblies' records whose headers name an
+  organelle, as mmom finds them, and `--organelle-seqs` files), its k-mer is one of theirs.
+  `PREFIX.ASM.organelle.tsv` gives each sequence's median count, copies and shares of organelle
+  k-mers and of positions at organelle level, with a call (organelle, organelle_depth, deep,
+  nuclear); `PREFIX.ASM.organelle.bed` the stretches at organelle level (maximal scoring
+  segments, split at N runs and where over 1,000 positions in a row are below the level), each
+  end tested by mmom's rules on its k-1 crossing k-mers: unsupported when a quarter or more are
+  not in the reads (a chimeric join), no join at a gap or a sequence's end. On mmom's survey
+  events in three ToL species it finds the ends mmom finds and makes the same calls. Library:
+  `comp::organelle` (`OrganelleScan`, `Organelles`); `comp_files_with` hands its function a
+  `TrackInfo` (the assembly and the depth of one copy) with each piece.
 - Correction to 0.8.0's note on FK-34: the count of affected ToL tables came from the read sets
   their fastk.fofn lists, and most tables have no fofn. Opening all 7,094 ToL read tables finds
   1,063 with misplaced entries (6,438 in all), 701 of them with no fofn; none of those listing

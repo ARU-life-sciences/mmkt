@@ -425,8 +425,9 @@ assemblies (both judged together), its ratio x = r/(c a) is about 1
 where the assemblies hold it as often as the genome, 2 or more where they hold fewer copies
 (collapsed: rDNA, satellites, duplications assembled once) and about 0.5 where they hold more
 (expanded: a haplotype assembled twice). A position is collapsed if x >= t = max(1.5,
-1 + 2/sqrt(c)) and expanded if x <= 1/t; segments are the stretches where collapsed (or
-expanded) positions outnumber the rest by at least --min-score (maximal scoring segments).
+1 + 2/sqrt(c)) and expanded if x <= 1/t with r below the count cap (a capped count is a least
+value); segments are the stretches where collapsed (or expanded) positions outnumber the rest
+by at least --min-score (maximal scoring segments).
   PREFIX.ASM.windows.tsv     one line per window of LEN k-mer positions (as 'mmkt windows'):
                              seq, start, end, kmers (positions with a k-mer), unsupported
                              (not in the reads), capped (read count at the cap of 32767, so
@@ -441,10 +442,34 @@ expanded) positions outnumber the rest by at least --min-score (maximal scoring 
                              k-mers in no assembly
 These files start with the provenance line ('#mm ...'); MerquryFK's never do.
 
+With --organelle (or --organelle-seqs), comp also finds organelle DNA by read depth, with no
+homology search, for NUMT/NUPT checks and chimeric-contig flags. A position is at organelle
+level if its read count is at least 5 c and, when organelle sequences are known (the assemblies'
+records whose headers name an organelle, as INSDC and ToL headers do, and --organelle-seqs
+files), its k-mer is one of theirs; without them depth alone decides, and deep repeats (rDNA,
+satellites) pass too. Stretches are maximal scoring segments (+1 a position at organelle level,
+-0.25 any other) that cross no N run and no more than 1000 positions in a row below the level,
+of 100 bases or more, outside the organelles' own records. Each end is judged by the k-1 k-mers
+that cross it: no_join if fewer than half are k-mers (a sequence end or an N run), unsupported
+if a quarter or more of those are not in the reads (a join no molecule has), deep if their
+median count is at organelle level, else supported.
+  PREFIX.ASM.organelle.tsv   per sequence: seq, length, kmers, median_count, copies (the median
+                             over c), organelle_kmers and organelle_level (shares of kmers),
+                             call (organelle: an organelle record; organelle_depth: its median
+                             at organelle level, an organelle copy among the nuclear sequences;
+                             deep: as deep, not of organelle k-mers; nuclear; no_kmers)
+  PREFIX.ASM.organelle.bed   stretches, 0-based, in bases: seq, start, end, call (chimeric: an
+                             end unsupported; insertion: both ends supported, or one with the
+                             other no_join; no_join; unclear), kmers, level (share of positions
+                             at organelle level), mean_count, copies, then per end (left,
+                             right) its call, median count and missing/crossing k-mers
+Both start with the provenance line. Counts stop at 32767, so plastid copies are lower bounds.
+
 The reads' table is read once, in order, never held in memory. Memory is that of counting an
 assembly (--mem), or --batch bases and 8 bytes per assembly k-mer not in the reads. With
---windows, two more temporary tables (--tmp, some 7 bytes per distinct k-mer of the assemblies)
-are read through once for every --mem / 16 bases of assembly looked up (some 13 bytes each).";
+--windows or --organelle, two more temporary tables (--tmp, some 7 bytes per distinct k-mer of
+the assemblies) are read through once for every --mem / 16 bases of assembly looked up (some 13
+bytes each); --organelle also reads the assemblies once more, for their organelle records.";
 
 pub const COMP_AFTER: &str = "\
 Inputs in these examples:
@@ -459,6 +484,8 @@ Examples:
   MerquryFK -k -T1 reads hap1.fa.gz hap2.fa.gz qv/both  # the same files, and the plots
   mmkt comp reads hap1.fa.gz hap2.fa.gz -o cn/both --windows 10k   # and the copy-number track
   awk '$4 == \"collapsed\" && $8 / $9 >= 4' cn/both.hap1.copy.bed  # collapsed 4-fold or more
+  mmkt comp reads hap1.fa.gz hap2.fa.gz -o org/both --organelle-seqs mito.fa   # organelle DNA
+  awk '$4 == \"chimeric\"' org/both.hap1.organelle.bed     # organelle DNA joined in by the assembly
 
 Output of 'mmkt comp reads asm1.fa -o out', where asm1.fa is a simulated assembly with errors:
 out.qv and out.completeness.stats

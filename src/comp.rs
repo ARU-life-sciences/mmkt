@@ -95,6 +95,7 @@ use crate::kmer::{for_each_canonical, with_code, Code};
 use crate::runlog::{detail, Progress, Unit};
 use crate::{Counter, Error, Histogram, Result, Table, TableOptions, MAX_COUNT};
 
+pub mod organelle;
 pub mod segments;
 pub mod track;
 
@@ -298,10 +299,23 @@ pub fn comp_files<N: AsRef<str>, P: AsRef<Path>>(
     comp_files_with(reads, hist, assemblies, prefix, opts, None)
 }
 
-/// The function [`comp_files_with`] hands the copy-number track to: the
-/// assembly's number (in the order given) and a piece of one of its
+/// What [`comp_files_with`] tells the function it hands the track to,
+/// with each piece.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct TrackInfo {
+    /// The assembly's number, in the order given, from 0.
+    pub assembly: usize,
+    /// The read count of one copy: [`CopyOptions::depth`] when given, else
+    /// [`track::one_copy_depth`]; `None` when neither gives one (the reads'
+    /// histogram has no peak).
+    pub depth: Option<f64>,
+}
+
+/// The function [`comp_files_with`] hands the copy-number track to: what
+/// the track is of ([`TrackInfo`]) and a piece of one of the assembly's
 /// sequences.
-pub type TrackFn<'a> = &'a mut dyn FnMut(usize, &TrackPiece) -> Result<()>;
+pub type TrackFn<'a> = &'a mut dyn FnMut(&TrackInfo, &TrackPiece) -> Result<()>;
 
 /// [`comp_files`], handing each assembly's copy-number track to `each`, in
 /// order, a piece at a time ([`TrackPiece`]), whether or not
@@ -400,10 +414,15 @@ pub fn comp_files_with<N: AsRef<str>, P: AsRef<Path>>(
     }
     // the depth of one copy, once the assemblies' sizes say whether they
     // are both haplotypes
+    let depth = if opts.copy.is_some() || each.is_some() {
+        opts.copy.as_ref().and_then(|co| co.depth).or_else(|| track::one_copy_depth(hist, &ahists))
+    } else {
+        None
+    };
     let copy = opts.copy.as_ref().map(|co| {
         let kmers: Vec<u64> = tabs.iter().map(|t| t.as_fastk().len()).collect();
         let haps = track::haplotypes(&kmers);
-        let depth = co.depth.unwrap_or_else(|| track::one_copy_depth(hist, &ahists).unwrap_or(1.));
+        let depth = depth.unwrap_or(1.);
         let what = if haps == 2 { "both haplotypes" } else if assemblies.len() == 2 { "a primary and its haplotigs, as one" } else { "one assembly" };
         detail!("one copy: read count {depth:.2} ({what}); collapsed at {:.2} times the copies assembled", track::collapse_cutoff(depth));
         (co, depth, haps)
@@ -418,7 +437,7 @@ pub fn comp_files_with<N: AsRef<str>, P: AsRef<Path>>(
         Some((co, _, _)) if co.batch > 0 => co.batch,
         _ => memory / 16,
     };
-    let track = Track { copy, tables: tables.as_ref().map(|(r, c)| (r.prefix(), c.prefix())), batch, each };
+    let track = Track { copy, depth, tables: tables.as_ref().map(|(r, c)| (r.prefix(), c.prefix())), batch, each };
     let c = with_code!(k, C => run::<C>(reads, &tabs, &names, &paths, prefix, (solid, solid_kmers), &pool, opts, track))?;
     drop(tabs);
     drop(temps);
@@ -427,12 +446,14 @@ pub fn comp_files_with<N: AsRef<str>, P: AsRef<Path>>(
 }
 
 /// What [`run`] makes of the copy-number track: the files, with their
-/// options, depth and complete haplotypes; the tables to write for it (when there is a track),
+/// options, depth and complete haplotypes; the depth of one copy for the
+/// caller's function; the tables to write for it (when there is a track),
 /// of the assemblies' k-mers with their read counts and of those in two or
 /// more copies with their copies; the bases to profile at once; the
 /// caller's function.
 struct Track<'a, 'f> {
     copy: Option<(&'a CopyOptions, f64, usize)>,
+    depth: Option<f64>,
     tables: Option<(&'a Path, &'a Path)>,
     batch: usize,
     each: Option<TrackFn<'f>>,
@@ -527,9 +548,9 @@ fn run<C: Code>(
         let mut summaries = Vec::with_capacity(n);
         for (i, name) in names.iter().enumerate() {
             detail!("the copy-number track of {name}");
-            let each = &mut track.each;
+            let (each, info) = (&mut track.each, TrackInfo { assembly: i, depth: track.depth });
             let mut hand = |p: &TrackPiece| match each {
-                Some(f) => f(i, p),
+                Some(f) => f(&info, p),
                 None => Ok(()),
             };
             let Some((co, depth, _)) = track.copy else {
