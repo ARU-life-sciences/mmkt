@@ -92,7 +92,8 @@ struct ProvArgs {
     /// and a fingerprint of its first and last MiB. Pipes and the terminal never get it. 'count',
     /// 'profile' and 'build' write FastK's binary files, which have no room for it: they print it
     /// on stderr with -v. 'hist' and 'compat' never write it (GenomeScope stops at a '#' line, and
-    /// compat's output is FastK's). The run log (--log FILE) starts with it.
+    /// compat's output is FastK's), nor 'comp' in MerquryFK's files (only in its --windows files).
+    /// The run log (--log FILE) starts with it.
     #[arg(long)]
     no_provenance: bool,
     /// Fingerprint whole input files for the provenance line, not their first and last MiB
@@ -854,7 +855,7 @@ fn comp(a: CompArgs) -> anyhow::Result<()> {
         memory: a.mem.map(|g| (g * (1u64 << 30) as f64) as usize).unwrap_or(0),
         temp_dir: a.tmp.clone(),
         batch: a.batch,
-        copy: a.windows.map(|window| CopyOptions { window, depth: a.depth, min_score: a.min_score }),
+        copy: a.windows.map(|window| CopyOptions { window, depth: a.depth, min_score: a.min_score, ..Default::default() }),
         header,
     };
     let c = comp_files(&reads, &hist, &asms, &a.out, &opts)?;

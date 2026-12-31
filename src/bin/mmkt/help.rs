@@ -440,8 +440,9 @@ expanded) positions outnumber the rest by at least --min-score (maximal scoring 
 These files start with the provenance line ('#mm ...'); MerquryFK's never do.
 
 The reads' table is read once, in order, never held in memory. Memory is that of counting an
-assembly (--mem), or --batch bases and 8 bytes per assembly k-mer not in the reads; with
---windows, also about 30 bytes per base of --batch while the track is made.";
+assembly (--mem), or --batch bases and 8 bytes per assembly k-mer not in the reads. With
+--windows, two more temporary tables (--tmp, some 7 bytes per distinct k-mer of the assemblies)
+are read through once for every --mem / 16 bases of assembly looked up (some 13 bytes each).";
 
 pub const COMP_AFTER: &str = "\
 Inputs in these examples:

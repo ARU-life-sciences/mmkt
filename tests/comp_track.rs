@@ -145,6 +145,14 @@ fn sample() -> (Vec<Vec<u8>>, Asm, Asm) {
 /// (r, a).
 type Pos = Option<(u32, u32)>;
 
+/// The model's values at a position with a k-mer: copies, ratio, missing
+/// bases, r and a.
+type Val = (f32, f32, f64, u32, u32);
+
+/// The pieces handed over, by assembly and sequence: its name, its length,
+/// and the values at its positions.
+type Got = HashMap<(usize, usize), (String, usize, Vec<u32>, Vec<u32>)>;
+
 fn positions(seq: &[u8], reads: &HashMap<u64, u32>, asms: &[HashMap<u64, u32>]) -> Vec<Pos> {
     kmers(seq)
         .into_iter()
@@ -161,8 +169,8 @@ fn segments(x: &[i64]) -> Vec<(usize, usize, i64)> {
     while let Some((from, to)) = todo.pop() {
         let mut best: Option<(i64, usize, usize)> = None;
         let (mut p, mut minp, mut mini) = (0i64, 0i64, from);
-        for b in from..to {
-            p += x[b];
+        for (b, &v) in x.iter().enumerate().take(to).skip(from) {
+            p += v;
             let s = p - minp;
             if s > 0 {
                 let better = match best {
@@ -226,7 +234,7 @@ fn model(asm: &Asm, reads: &HashMap<u64, u32>, tabs: &[HashMap<u64, u32>], depth
     for (name, seq) in asm {
         let pos = positions(seq, reads, tabs);
         // per position: copies, ratio, missing
-        let vals: Vec<Option<(f32, f32, f64, u32, u32)>> = pos
+        let vals: Vec<Option<Val>> = pos
             .iter()
             .map(|p| {
                 p.map(|(r, a)| {
@@ -359,14 +367,14 @@ fn run(name: &str, two: bool) {
             threads,
             batch,
             temp_dir: Some(d.join("tmp")),
-            copy: Some(CopyOptions { window, depth: Some(depth), min_score }),
+            copy: Some(CopyOptions { window, depth: Some(depth), min_score, batch }),
             header: Some(header.to_string()),
             ..Default::default()
         };
         let tag = format!("T{threads}w{window}");
         let out = d.join(&tag);
         // the pieces handed over: per assembly and sequence, in order
-        let mut got: HashMap<(usize, usize), (String, usize, Vec<u32>, Vec<u32>)> = HashMap::new();
+        let mut got: Got = HashMap::new();
         let comp = comp_files_with(
             &table,
             &hist,
@@ -437,7 +445,7 @@ fn run(name: &str, two: bool) {
         &hist,
         &files,
         d.join("final"),
-        &CompOptions { threads: 2, temp_dir: Some(d.join("tmp")), copy: Some(CopyOptions { window: 1000, depth: Some(depth), min_score: 500. }), ..Default::default() },
+        &CompOptions { threads: 2, temp_dir: Some(d.join("tmp")), copy: Some(CopyOptions { window: 1000, depth: Some(depth), min_score: 500., ..Default::default() }), ..Default::default() },
     )
     .unwrap()
     .copy
@@ -498,15 +506,43 @@ fn track_refuses_bad_options() {
     let (table, hist) = open_reads(d.join("r")).unwrap();
     let asm = [("a", d.join("a.fa"))];
     for (copy, what) in [
-        (CopyOptions { window: 0, depth: Some(10.), min_score: 1. }, "window"),
-        (CopyOptions { window: 10, depth: Some(-1.), min_score: 1. }, "depth"),
-        (CopyOptions { window: 10, depth: Some(f64::NAN), min_score: 1. }, "depth"),
+        (CopyOptions { window: 0, depth: Some(10.), min_score: 1., ..Default::default() }, "window"),
+        (CopyOptions { window: 10, depth: Some(-1.), min_score: 1., ..Default::default() }, "depth"),
+        (CopyOptions { window: 10, depth: Some(f64::NAN), min_score: 1., ..Default::default() }, "depth"),
         // a histogram without a peak
-        (CopyOptions { window: 10, depth: None, min_score: 1. }, "depth"),
+        (CopyOptions { window: 10, depth: None, min_score: 1., ..Default::default() }, "depth"),
     ] {
         let opts = CompOptions { threads: 1, temp_dir: Some(d.join("tmp")), copy: Some(copy), ..Default::default() };
         let e = comp_files(&table, &hist, &asm, d.join("o"), &opts).unwrap_err().to_string();
         assert!(e.contains(what), "{e}");
     }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn cli_writes_the_track_with_provenance() {
+    let d = dir("cli");
+    let g = Rng(7).seq(5000);
+    let c = Counter::new(K).unwrap().count_seqs(vec![&g; 10]).unwrap();
+    c.write_table(d.join("reads"), &TableOptions::default()).unwrap();
+    c.write_hist(d.join("reads")).unwrap();
+    fasta(&d.join("asm.fa"), &[("ctg", g.clone())]);
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_mmkt")).args(args).current_dir(&d).env("MM_LOG", "quiet").env_remove("MM_NO_PROVENANCE").output().unwrap()
+    };
+    let o = run(&["comp", "reads", "asm.fa", "-o", "out", "--windows", "1k", "--depth", "10", "-T", "1", "--tmp", "tmp"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    for f in ["out.asm.windows.tsv", "out.asm.copy.bed", "out.copy.stats"] {
+        let s = std::fs::read_to_string(d.join(f)).unwrap();
+        assert!(s.starts_with("#mm {"), "{f}: {s}");
+    }
+    // MerquryFK's files never have it
+    assert!(std::fs::read_to_string(d.join("out.qv")).unwrap().starts_with("Assembly\t"));
+    // 4,980 positions in windows of 1,000, each at one copy
+    let w = std::fs::read_to_string(d.join("out.asm.windows.tsv")).unwrap();
+    assert_eq!(w.lines().count(), 2 + 5, "{w}");
+    assert!(w.ends_with("ctg\t4000\t4980\t980\t0\t0\t1.00\t1.000\t0.0000\t0.0\n"), "{w}");
+    // --depth and --min-score need --windows
+    assert!(!run(&["comp", "reads", "asm.fa", "-o", "out2", "--depth", "10"]).status.success());
     let _ = std::fs::remove_dir_all(&d);
 }

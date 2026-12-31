@@ -402,24 +402,33 @@ pub fn comp_files_with<N: AsRef<str>, P: AsRef<Path>>(
         tabs.push(Table::open(t.prefix())?);
         temps.push(t);
     }
-    // the assemblies' k-mers with their read counts, for the track
-    let ar = if copy.is_some() || each.is_some() { Some(TempTable::new(&temp)?) } else { None };
+    // the assemblies' k-mers with their read counts, and those in two or
+    // more copies with their copies, for the track
+    let tables = if copy.is_some() || each.is_some() { Some((TempTable::new(&temp)?, TempTable::new(&temp)?)) } else { None };
     let names: Vec<String> = assemblies.iter().map(|(n, _)| n.as_ref().to_string()).collect();
     let paths: Vec<&Path> = assemblies.iter().map(|(_, p)| p.as_ref()).collect();
-    let track = Track { copy, ar: ar.as_ref().map(|t| t.prefix()), each };
+    // a batch's profiles take some 13 bytes a base
+    let batch = match copy {
+        Some((co, _)) if co.batch > 0 => co.batch,
+        _ => memory / 16,
+    };
+    let track = Track { copy, tables: tables.as_ref().map(|(r, c)| (r.prefix(), c.prefix())), batch, each };
     let c = with_code!(k, C => run::<C>(reads, &tabs, &names, &paths, prefix, (solid, solid_kmers), &pool, opts, track))?;
     drop(tabs);
     drop(temps);
-    drop(ar);
+    drop(tables);
     Ok(c)
 }
 
 /// What [`run`] makes of the copy-number track: the files, with their
-/// options and depth; the table of the assemblies' k-mers with their read
-/// counts to write (when there is a track); the caller's function.
+/// options and depth; the tables to write for it (when there is a track),
+/// of the assemblies' k-mers with their read counts and of those in two or
+/// more copies with their copies; the bases to profile at once; the
+/// caller's function.
 struct Track<'a, 'f> {
     copy: Option<(&'a CopyOptions, f64)>,
-    ar: Option<&'a Path>,
+    tables: Option<(&'a Path, &'a Path)>,
+    batch: usize,
     each: Option<TrackFn<'f>>,
 }
 
@@ -446,13 +455,17 @@ fn run<C: Code>(
     let asms: Vec<&FastkTable> = tabs.iter().map(|t| t.as_fastk()).collect();
     detail!("merging the reads' table with the assemblies'");
     let rounded = track.copy.map(|(_, d)| track::copies_rounded(d));
-    let mut ar = match track.ar {
-        Some(p) => Some(KtabStream::create(p, k, 1, 1, asms.iter().map(|t| t.len()).sum())?),
+    let mut streams = match track.tables {
+        Some((r, c)) => {
+            let guess: u64 = asms.iter().map(|t| t.len()).sum();
+            Some((KtabStream::create(r, k, 1, 1, guess)?, KtabStream::create(c, k, 1, 1, guess / 8)?))
+        }
         None => None,
     };
-    let m = pool.install(|| merge::<C>(reads.as_fastk(), &asms, solid, pool.current_num_threads(), ar.as_mut(), rounded.as_deref()))?;
-    if let Some(ar) = ar {
-        ar.finish()?;
+    let m = pool.install(|| merge::<C>(reads.as_fastk(), &asms, solid, pool.current_num_threads(), streams.as_mut().map(|(r, c)| (r, c)), rounded.as_deref()))?;
+    if let Some((r, c)) = streams {
+        r.finish()?;
+        c.finish()?;
     }
     let n = names.len();
     let mut out = Comp {
@@ -503,8 +516,8 @@ fn run<C: Code>(
         write_file(&with_suffix(prefix, ".spectra-cn.cni"), |w| out.write_spectra_cn(None, w))?;
     }
     write_file(&with_suffix(prefix, ".spectra-asm.asmi"), |w| out.write_spectra_asm(w))?;
-    if let Some(arp) = track.ar {
-        let ar = Table::open(arp)?;
+    if let Some((rp, cp)) = track.tables {
+        let (ar, ac) = (Table::open(rp)?, Table::open(cp)?);
         let mut summaries = Vec::with_capacity(n);
         for (i, name) in names.iter().enumerate() {
             detail!("the copy-number track of {name}");
@@ -514,13 +527,13 @@ fn run<C: Code>(
                 None => Ok(()),
             };
             let Some((co, depth)) = track.copy else {
-                track::walk(paths[i], k, &ar, tabs, opts.batch, pool, &mut hand)?;
+                track::walk(paths[i], k, (&ar, &ac), track.batch, pool, &mut hand)?;
                 continue;
             };
             let (wp, bp) = (with_suffix(prefix, &format!(".{name}.windows.tsv")), with_suffix(prefix, &format!(".{name}.copy.bed")));
             let (mut ww, mut bw) = (create(&wp)?, create(&bp)?);
             let mut cw = CopyWriter::new(name, k, depth, co, opts.header.as_deref(), (&mut ww, &wp), (&mut bw, &bp))?;
-            track::walk(paths[i], k, &ar, tabs, opts.batch, pool, &mut |p| {
+            track::walk(paths[i], k, (&ar, &ac), track.batch, pool, &mut |p| {
                 cw.piece(p)?;
                 hand(p)
             })?;
@@ -863,14 +876,16 @@ fn unit_bounds<C: Code>(fx: &[&FastkTable], units: usize) -> Vec<Vec<u64>> {
 /// The reads' table merged with the assemblies', in ranges of k-mer space
 /// on the current pool's threads, each reading its range in order with
 /// its own file descriptors and big blocks (the reads' table may be tens of
-/// GB on a network file system). With `ar`, writes the assemblies' k-mers
-/// in the reads there with their read counts, a wave of ranges at a time.
+/// GB on a network file system). With `out`, writes the assemblies' k-mers
+/// in the reads with their read counts to the first table, and those in two
+/// or more copies with their copies (summed) to the second, a wave of
+/// ranges at a time.
 fn merge<C: Code>(
     reads: &FastkTable,
     asms: &[&FastkTable],
     solid: u32,
     threads: usize,
-    mut ar: Option<&mut KtabStream>,
+    mut out: Option<(&mut KtabStream, &mut KtabStream)>,
     rounded: Option<&[u32]>,
 ) -> Result<Merged<C>> {
     let mut tabs = vec![reads];
@@ -878,46 +893,51 @@ fn merge<C: Code>(
     let biggest = tabs.iter().map(|t| t.len()).max().unwrap_or(0);
     // ranges of at least 4k entries, 16 per thread at most
     let mut units = ((biggest >> 12) as usize).clamp(1, 16 * threads.max(1));
-    if ar.is_some() {
-        // ... and of at most about 8M assembly k-mers, whose entries for
-        // `ar` are held until their wave (two ranges a thread) is written
+    if out.is_some() {
+        // ... and of at most about 4M assembly k-mers, whose entries for
+        // `out` are held until their wave (two ranges a thread) is written
         let held: u64 = asms.iter().map(|t| t.len()).sum();
-        units = units.max((held >> 23) as usize).min(1 << 16);
+        units = units.max((held >> 22) as usize).min(1 << 16);
     }
     let bounds = unit_bounds::<C>(&tabs, units);
     let nunits = bounds.len() - 1;
-    let wave = if ar.is_some() { 2 * threads.max(1) } else { nunits.max(1) };
-    let enc = ar.as_ref().map(|s| s.encoder());
+    let wave = if out.is_some() { 2 * threads.max(1) } else { nunits.max(1) };
+    let enc = out.as_ref().map(|(r, c)| (r.encoder(), c.encoder()));
     let eb = reads.entry_bytes() as u64;
     let progress = Progress::new("comparing", Some(reads.len() * eb), Unit::Bytes);
     let mut all = Merged::new(asms.len());
     for w in (0..nunits).step_by(wave) {
-        let parts: Vec<(Merged<C>, Chunk)> = (w..(w + wave).min(nunits))
+        let parts: Vec<(Merged<C>, Chunk, Chunk)> = (w..(w + wave).min(nunits))
             .into_par_iter()
             .map(|u| {
                 let (from, to) = (&bounds[u], &bounds[u + 1]);
                 let mut acc = Merged::new(asms.len());
-                let (mut bytes, mut runs) = (Vec::new(), Vec::new());
+                let (mut rb, mut rr, mut cb, mut cr) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
                 merge_range::<C>(&tabs, from, to, |x, cs| {
                     acc.add(x, cs, solid, rounded);
-                    if let Some(e) = &enc
-                        && cs[0] > 0
-                        && cs[1..].iter().any(|&a| a > 0)
-                    {
-                        e.put(x, cs[0], &mut bytes, &mut runs);
+                    if let Some((er, ec)) = &enc {
+                        let a: u32 = cs[1..].iter().map(|&a| a as u32).sum();
+                        if cs[0] > 0 && a > 0 {
+                            er.put(x, cs[0], &mut rb, &mut rr);
+                        }
+                        if a >= 2 {
+                            ec.put(x, a.min(MAX_COUNT as u32) as u16, &mut cb, &mut cr);
+                        }
                     }
                 });
                 progress.add((to[0] - from[0]) * eb);
-                (acc, (bytes, runs))
+                (acc, (rb, rr), (cb, cr))
             })
             .collect();
-        let mut chunks = Vec::with_capacity(parts.len());
-        for (p, c) in parts {
+        let (mut rs, mut cs) = (Vec::with_capacity(parts.len()), Vec::with_capacity(parts.len()));
+        for (p, r, c) in parts {
             all.absorb(p);
-            chunks.push(c);
+            rs.push(r);
+            cs.push(c);
         }
-        if let Some(s) = ar.as_deref_mut() {
-            s.append(&chunks)?;
+        if let Some((r, c)) = out.as_mut() {
+            r.append(&rs)?;
+            c.append(&cs)?;
         }
     }
     progress.finish();

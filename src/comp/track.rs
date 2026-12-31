@@ -38,7 +38,7 @@
 //! above its mean. It is *expanded* if `x <= 1 / t` (and the reads have
 //! it). Each position scores +1 if it is collapsed and -1 if not (a
 //! position with no k-mer, or none in the reads, included), and the maximal
-//! scoring segments ([`Segmenter`](super::segments::Segmenter)) scoring at
+//! scoring segments ([`Segmenter`]) scoring at
 //! least [`CopyOptions::min_score`] are the collapsed segments; the same
 //! for expanded. A segment `s..e` of k-mer positions covers bases
 //! `s..e + k - 1`.
@@ -78,9 +78,17 @@
 //! };
 //! // a genome with a 1 kb repeat in 4 copies; the assembly has one
 //! let rep = random(1000);
-//! let (a, b, c, d, e) = (random(4000), random(3000), random(3000), random(3000), random(4000));
-//! let genome = [&a, &rep, &b, &rep, &c, &rep, &d, &rep, &e].concat();
-//! let asm = [&a, &rep, &b, &c, &d, &e].concat();
+//! let (mut a, mut b, mut c, mut d, mut e) = (random(4000), random(3000), random(3000), random(3000), random(4000));
+//! // distinct bases on either side of the copies (else k-mers across the
+//! // repeat's ends are in several copies too)
+//! for (s, x) in [(&mut a, b'A'), (&mut b, b'C'), (&mut c, b'G'), (&mut d, b'T')] {
+//!     *s.last_mut().unwrap() = x;
+//! }
+//! for (s, x) in [(&mut b, b'A'), (&mut c, b'C'), (&mut d, b'G'), (&mut e, b'T')] {
+//!     s[0] = x;
+//! }
+//! let genome = [&a, &rep, &b, &rep, &c, &rep, &d, &rep, &e].map(|s| s.as_slice()).concat();
+//! let asm = [&a, &rep, &b, &c, &d, &e].map(|s| s.as_slice()).concat();
 //! let reads = Counter::new(21)?.threads(2).count_seqs(vec![&genome; 10])?;
 //! reads.write_table(dir.join("reads"), &TableOptions::default())?;
 //! reads.write_hist(dir.join("reads"))?;
@@ -139,7 +147,9 @@ pub struct TrackPiece<'a> {
 
 /// What the copy-number track is made with ([`CompOptions::copy`](super::CompOptions::copy)).
 /// The default: windows of 10,000 positions, the depth from the reads'
-/// histogram, segments scoring at least 1,000.
+/// histogram, segments scoring at least 1,000, a sixteenth of
+/// [`CompOptions::memory`](super::CompOptions::memory) in bases profiled
+/// at once.
 #[derive(Clone, Debug)]
 pub struct CopyOptions {
     /// Window length in k-mer positions (windows side by side, the last of
@@ -150,11 +160,16 @@ pub struct CopyOptions {
     /// The least score of a segment written: its positions past the
     /// cut-off, less the others.
     pub min_score: f64,
+    /// Bases of the assemblies looked up at once (0: a sixteenth of
+    /// [`CompOptions::memory`](super::CompOptions::memory), as they take
+    /// some 13 bytes each). Each batch reads the two temporary tables of
+    /// the assemblies' k-mers through once, so larger batches are faster.
+    pub batch: usize,
 }
 
 impl Default for CopyOptions {
     fn default() -> Self {
-        CopyOptions { window: 10_000, depth: None, min_score: 1000. }
+        CopyOptions { window: 10_000, depth: None, min_score: 1000., batch: 0 }
     }
 }
 
@@ -162,16 +177,16 @@ impl Default for CopyOptions {
 /// ([`Histogram::copy_depth`]): with two assemblies (both haplotypes) the
 /// depth of one haplotype's copy, with one the depth of all haplotypes
 /// together (the highest multiple with a peak at least a quarter as high as
-/// the highest, [`CopyDepth::highest_multiple`](crate::CopyDepth::highest_multiple)).
+/// the highest, [`CopyDepth::highest_multiple`](crate::peaks::CopyDepth::highest_multiple)).
 /// `None` if the histogram has no peak.
 ///
 /// ```
 /// use mmkt::comp::track::one_copy_depth;
 /// // a diploid: heterozygous k-mers at 15, homozygous at 30
-/// let mut counts = vec![(1, 5_000_000), (2, 400_000), (3, 50_000)];
-/// for c in 4..120u32 {
+/// let mut counts: Vec<(u64, u64)> = vec![(1, 5_000_000), (2, 400_000), (3, 50_000)];
+/// for c in 4..120u64 {
 ///     let p = |m: f64, s: f64, n: f64| n * (-((c as f64 - m) / s).powi(2) / 2.).exp();
-///     counts.push((c, (p(15., 4., 30_000.) + p(30., 5.5, 60_000.)) as i64 + 1));
+///     counts.push((c, (p(15., 4., 30_000.) + p(30., 5.5, 60_000.)) as u64 + 1));
 /// }
 /// let h = mmkt::Histogram::from_counts(21, counts)?;
 /// let (both, one) = (one_copy_depth(&h, 2).unwrap(), one_copy_depth(&h, 1).unwrap());
@@ -296,16 +311,15 @@ struct Piece {
 }
 
 /// Every sequence of the file at `path` as [`TrackPiece`]s, in order: the
-/// read counts from `ar` (the assemblies' k-mers with their read counts),
-/// the copies summed over the assemblies' tables `asms`. Profiles about
-/// `batch` bases at a time on `pool`; `each` runs on the calling thread.
-/// Returns the number of sequences.
-#[allow(clippy::too_many_arguments)]
+/// read counts from `ar` (the assemblies' k-mers in the reads, with their
+/// read counts), the copies from `ac` (those in two or more copies, with
+/// them; 1 for the others). Profiles about `batch` bases at a time on
+/// `pool`; `each` runs on the calling thread. Returns the number of
+/// sequences.
 pub(crate) fn walk(
     path: &Path,
     k: usize,
-    ar: &Table,
-    asms: &[Table],
+    (ar, ac): (&Table, &Table),
     batch: usize,
     pool: &rayon::ThreadPool,
     each: &mut dyn FnMut(&TrackPiece) -> Result<()>,
@@ -337,58 +351,67 @@ pub(crate) fn walk(
             seqs.push(&bases[off..off + len + k - 1]);
             off += len;
             if seqs.total_bases() >= batch {
-                run_batch(&seqs, &pieces, k, ar, asms, pool, &mut bufs, each)?;
+                run_batch(&seqs, &pieces, k, (ar, ac), pool, &mut bufs, each)?;
                 seqs = Sequences::new();
                 pieces.clear();
             }
         }
     }
     if !pieces.is_empty() {
-        run_batch(&seqs, &pieces, k, ar, asms, pool, &mut bufs, each)?;
+        run_batch(&seqs, &pieces, k, (ar, ac), pool, &mut bufs, each)?;
     }
     progress.finish();
     Ok(nseq as u64)
 }
 
-/// Profiles a batch against the tables and hands its pieces to `each`.
-#[allow(clippy::too_many_arguments)]
+/// Profiles a batch against the tables and hands its pieces to `each`, in
+/// pieces of at most 16M positions.
 fn run_batch(
     seqs: &Sequences,
     pieces: &[Piece],
     k: usize,
-    ar: &Table,
-    asms: &[Table],
+    (ar, ac): (&Table, &Table),
     pool: &rayon::ThreadPool,
     (reads, asm): &mut (Vec<u32>, Vec<u32>),
     each: &mut dyn FnMut(&TrackPiece) -> Result<()>,
 ) -> Result<()> {
     const SUB: usize = 1 << 18;
-    let (rp, ap) = pool.install(|| (profile_arena(ar, seqs), asms.iter().map(|t| profile_arena(t, seqs)).collect::<Vec<_>>()));
-    let (rp, ap): (&[u16], Vec<&[u16]>) = (&rp[..], ap.iter().map(|p| &p[..]).collect());
+    const MOST: usize = 1 << 24;
+    let (rp, cp) = pool.install(|| (profile_arena(ar, seqs), profile_arena(ac, seqs)));
+    let (rp, cp): (&[u16], &[u16]) = (&rp[..], &cp[..]);
     let arena = seqs.arena();
     for p in pieces {
-        reads.clear();
-        reads.resize(p.len, 0);
-        asm.clear();
-        asm.resize(p.len, 0);
-        let pat = p.at;
-        pool.install(|| {
-            reads.par_chunks_mut(SUB).zip(asm.par_chunks_mut(SUB)).enumerate().for_each(|(ci, (rs, xs))| {
-                let at = pat + ci * SUB;
-                // a k-mer at q: k a/c/g/t bases from q on
-                let mut run = arena[at..at + k - 1].iter().fold(0usize, |n, &b| if ACGT[b as usize] { n + 1 } else { 0 });
-                for (i, (r, x)) in rs.iter_mut().zip(xs.iter_mut()).enumerate() {
-                    run = if ACGT[arena[at + i + k - 1] as usize] { run + 1 } else { 0 };
-                    if run >= k {
-                        *r = rp[at + i] as u32;
-                        *x = ap.iter().map(|a| a[at + i] as u32).sum::<u32>().max(1);
-                    } else {
-                        (*r, *x) = (NO_KMER, NO_KMER);
+        // an empty piece for a sequence with no positions
+        let mut j = 0;
+        loop {
+            let len = (p.len - j).min(MOST);
+            reads.clear();
+            reads.resize(len, 0);
+            asm.clear();
+            asm.resize(len, 0);
+            let pat = p.at + j;
+            pool.install(|| {
+                reads.par_chunks_mut(SUB).zip(asm.par_chunks_mut(SUB)).enumerate().for_each(|(ci, (rs, xs))| {
+                    let at = pat + ci * SUB;
+                    // a k-mer at q: k a/c/g/t bases from q on
+                    let mut run = arena[at..at + k - 1].iter().fold(0usize, |n, &b| if ACGT[b as usize] { n + 1 } else { 0 });
+                    for (i, (r, x)) in rs.iter_mut().zip(xs.iter_mut()).enumerate() {
+                        run = if ACGT[arena[at + i + k - 1] as usize] { run + 1 } else { 0 };
+                        if run >= k {
+                            *r = rp[at + i] as u32;
+                            *x = (cp[at + i] as u32).max(1);
+                        } else {
+                            (*r, *x) = (NO_KMER, NO_KMER);
+                        }
                     }
-                }
-            })
-        });
-        each(&TrackPiece { seq: p.seq, name: &p.name, seq_len: p.seq_len, offset: p.off, reads, asm })?;
+                })
+            });
+            each(&TrackPiece { seq: p.seq, name: &p.name, seq_len: p.seq_len, offset: p.off + j, reads, asm })?;
+            j += len;
+            if j >= p.len {
+                break;
+            }
+        }
     }
     Ok(())
 }

@@ -244,8 +244,8 @@ mod tests {
         let mut best: Option<(f64, usize, usize)> = None;
         for a in from..to {
             let mut s = 0.;
-            for b in a..to {
-                s += x[b];
+            for (b, v) in x.iter().enumerate().take(to).skip(a) {
+                s += v;
                 let better = match best {
                     None => s > 0.,
                     Some((v, ba, bb)) => s > v + 1e-9 || ((s - v).abs() <= 1e-9 && b - a < bb - ba),

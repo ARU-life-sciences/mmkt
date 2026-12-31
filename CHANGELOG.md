@@ -13,6 +13,21 @@
   synthetic diploid data with errors, gaps, soft-masking, IUPAC bases, short, all-N and empty
   records, at k 21 and 31, with one and two assemblies (bench/validate/comp_golden.sh).
   Library: `mmkt::comp` (`comp_files`, `open_reads`, `solid_threshold`, `assembly_name`, `qv`).
+- `mmkt comp --windows LEN`: the copy-number track, to find collapsed and expanded regions.
+  At every k-mer position of the assemblies, the k-mer's read count r against its copies a in
+  the assemblies (both haplotypes judged together), as the ratio x = r / (c a) with c the read
+  count of one copy (`--depth`, else from the histogram's peaks): Merfin's K*. Per window of LEN
+  positions, `PREFIX.ASM.windows.tsv` gives the median copies and ratio, the share of positions
+  at x >= 2, the missing bases (Merfin's, adding up over the windows to the copies the
+  assemblies lack), and the positions not in the reads or at the count cap. `PREFIX.ASM.copy.bed`
+  gives the collapsed (x >= max(1.5, 1 + 2/sqrt(c))) and expanded segments as exact maximal
+  scoring segments (Ruzzo-Tompa, streamed), scoring at least `--min-score`; `PREFIX.copy.stats`
+  the totals, and the copies of read k-mers in no assembly. MerquryFK's files are unchanged; the
+  track's start with the provenance line. The merge writes two temporary tables of the
+  assemblies' k-mers (read counts; copies where two or more) that the assemblies are then looked
+  up in, `--mem` / 16 bases at a time. Checked against a naive model (tests/comp_track.rs).
+  Library: `comp::track`, `comp::segments` (`Segmenter`, streaming maximal scoring segments),
+  `comp_files_with` (the track handed over piece by piece).
 - Correction to 0.8.0's note on FK-34: the count of affected ToL tables came from the read sets
   their fastk.fofn lists, and most tables have no fofn. Opening all 7,094 ToL read tables finds
   1,063 with misplaced entries (6,438 in all), 701 of them with no fofn; none of those listing
