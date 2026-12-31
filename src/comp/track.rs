@@ -149,6 +149,10 @@ pub struct TrackPiece<'a> {
     /// At each position: the k-mer's count in each assembly (each at most
     /// 32,767), summed, at least 1; or [`NO_KMER`].
     pub asm: &'a [u32],
+    /// The piece's bases as read (case kept, any letter): the
+    /// `reads.len() + k - 1` from base `offset` on, so the next piece's
+    /// first `k - 1` again; none in an empty piece.
+    pub bases: &'a [u8],
 }
 
 /// What the copy-number track is made with ([`CompOptions::copy`](super::CompOptions::copy)).
@@ -472,7 +476,8 @@ fn run_batch(
                     }
                 })
             });
-            each(&TrackPiece { seq: p.seq, name: &p.name, seq_len: p.seq_len, offset: p.off + j, reads, asm })?;
+            let bases = if len == 0 { &arena[pat..pat] } else { &arena[pat..pat + len + k - 1] };
+            each(&TrackPiece { seq: p.seq, name: &p.name, seq_len: p.seq_len, offset: p.off + j, reads, asm, bases })?;
             j += len;
             if j >= p.len {
                 break;

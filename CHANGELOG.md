@@ -29,7 +29,7 @@
   assemblies' k-mers (read counts; copies where two or more) that the assemblies are then looked
   up in, `--mem` / 16 bases at a time. Checked against a naive model (tests/comp_track.rs).
   Library: `comp::track`, `comp::segments` (`Segmenter`, streaming maximal scoring segments),
-  `comp_files_with` (the track handed over piece by piece).
+  `comp_files_with` (the track handed over piece by piece, with its bases).
 - Correction to 0.8.0's note on FK-34: the count of affected ToL tables came from the read sets
   their fastk.fofn lists, and most tables have no fofn. Opening all 7,094 ToL read tables finds
   1,063 with misplaced entries (6,438 in all), 701 of them with no fofn; none of those listing

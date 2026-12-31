@@ -384,6 +384,8 @@ fn run(name: &str, two: bool) {
             Some(&mut |i, p| {
                 let e = got.entry((i, p.seq)).or_insert_with(|| (p.name.to_string(), p.seq_len, Vec::new(), Vec::new()));
                 assert_eq!(p.offset, e.2.len(), "{tag}: pieces of {} out of order", p.name);
+                let want: &[u8] = if p.reads.is_empty() { &[] } else { &asms[i][p.seq].1[p.offset..p.offset + p.reads.len() + K - 1] };
+                assert_eq!(p.bases, want, "{tag}: bases of {} at {}", p.name, p.offset);
                 e.2.extend_from_slice(p.reads);
                 e.3.extend_from_slice(p.asm);
                 Ok(())
