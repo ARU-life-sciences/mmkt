@@ -87,7 +87,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `enrich pair` | TSV: `kmer count_A count_B E saturated`; E is the log2 ratio of normalised counts |
 | `enrich matrix` | TSV: `kmer`, the log2 normalised count in each table, `saturated` |
 | `matrix` | TSV: `kmer`, then its count in each table or read set |
-| `comp` | MerquryFK's files, byte for byte: `PREFIX.qv`, `PREFIX.completeness.stats`, per-sequence QV, BED of k-mers not in the reads, spectra |
+| `comp` | MerquryFK's files, byte for byte: `PREFIX.qv`, `PREFIX.completeness.stats`, per-sequence QV, BED of k-mers not in the reads, spectra; with `--windows`, copy number per window and the collapsed and expanded segments (BED) |
 
 Text written to a file (not by `hist`, for GenomeScope) starts with a provenance line, `#mm {...}`; `--no-provenance` leaves it out. The run log goes to stderr (`-q`, `-v`, `--log FILE`): each step with its time, then the CPU and peak memory.
 
@@ -142,6 +142,7 @@ There is no paper: cite the repository and the version used.
 
 - [FastK](https://github.com/thegenemyers/FASTK) (Gene Myers): the k-mer counter mmkt reimplements.
 - [GeneScope.FK](https://github.com/thegenemyers/GENESCOPE.FK) and [MerquryFK](https://github.com/thegenemyers/MERQURY.FK) read mmkt's files; `mmkt comp` writes MerquryFK's. GenomeScope 2.0: Ranallo-Benavidez et al. (2020), *Nat Commun* 11:1432, [doi:10.1038/s41467-020-14998-3](https://doi.org/10.1038/s41467-020-14998-3). Merqury: Rhie et al. (2020), *Genome Biol* 21:245, [doi:10.1186/s13059-020-02134-9](https://doi.org/10.1186/s13059-020-02134-9).
+- Copy-number track (`mmkt comp --windows`): Merfin's K* and missing bases, Formenti et al. (2022), *Nat Methods* 19:696, [doi:10.1038/s41592-022-01445-y](https://doi.org/10.1038/s41592-022-01445-y); segments by Ruzzo & Tompa (1999), *ISMB* 7:234.
 - Mash distance (`mmkt shared`): Ondov et al. (2016), *Genome Biol* 17:132, [doi:10.1186/s13059-016-0997-x](https://doi.org/10.1186/s13059-016-0997-x).
 - [mmft](https://github.com/ARU-life-sciences/mmft) reads FASTA, FASTQ and GenBank; [mmst](https://github.com/ARU-life-sciences/mmst) reads SAM, BAM and CRAM; [mm-io](https://github.com/ARU-life-sciences/mmio) writes the provenance line and the run log.
 
