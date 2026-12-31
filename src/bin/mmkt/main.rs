@@ -769,13 +769,20 @@ fn open_named(l: &lists::Listed) -> anyhow::Result<Table> {
 
 /// Warns that a table's files hold entries out of order (FastK bug FK-34,
 /// in tables Fastmerge made from 2 or 3 tables), which are read in their
-/// places.
+/// places, or k-mers split over entries (FK-50, in tables FastK counted
+/// before April 2021), which are read as one.
 pub(crate) fn warn_mended(t: &Table) {
     if t.mended() > 0 {
         mmio::log::warn!(
             "table {} has {} entries out of order (FastK bug FK-34: Fastmerge of 2 or 3 tables); read in their places, counts of split k-mers added",
             t.name(),
             t.mended()
+        );
+    }
+    if t.split_kmers() {
+        mmio::log::warn!(
+            "table {} holds k-mers split over neighbouring entries (FastK bug FK-50: FastK before April 2021); each read as one, counts added",
+            t.name()
         );
     }
 }

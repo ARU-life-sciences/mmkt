@@ -33,7 +33,8 @@ Where FastK has a bug, mmkt gives the correct result. For example:
 - FastK drops the last record of a FASTA file that has no final newline;
 - it crashes on input with no k-mers;
 - 1.2 reads the line after an empty FASTA record's header as sequence, even when that line is the next header, so the two records become one (FK-48, fixed after 1.2; with `mmkt comp`, MerquryFK on 1.2 numbers the later records one lower, and its BED positions in the next record are too high by the header's length);
-- its Fastmerge writes k-mers out of order when given two or three inputs.
+- its Fastmerge writes k-mers out of order when given two or three inputs;
+- builds from before April 2021 wrote some k-mers into several consecutive table entries, each with part of the count (FK-50; fixed before 1.0, but such tables are still in use): mmkt reads them as one k-mer, the counts added, where FastK's tools find one part and count each part in the histogram. Such builds also counted a few low-complexity k-mers in the entry of the k-mer before them, which no reader can undo.
 
 [notes/fastk_review.md](../notes/fastk_review.md) lists every case, and [PLAN.md](../PLAN.md) ("Deliberate differences from FastK") says what mmkt does instead.
 

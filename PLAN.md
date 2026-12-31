@@ -921,6 +921,11 @@ otherwise identical. Regression tests: tests/regress.rs.
   sources' .hist files must all exist or all be missing (then the clipped
   instance count is low, with FastK's warning).
 - Tables whose parts split a prefix (Fastmerge `-#`) are read correctly.
+- Tables FastK counted before April 2021 (FK-50), which hold some k-mers in several
+  consecutive entries with their count split, and the k-mers Fastmerge splits in two
+  (FK-34), are read with one entry per k-mer, its counts added (capped at 32767), by
+  every reader; writing such a table out gives a sound one (but for the few low-complexity
+  k-mers FK-50 counted in a neighbour's entry, which are lost).
 - Damaged inputs are refused with the reason rather than read: a .ktab
   whose index decreases (FastK lists garbage), parts of the wrong size.
 - A Logex or merge output that is one of the input tables (same file) is

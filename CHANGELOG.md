@@ -16,9 +16,24 @@
 - Correction to 0.8.0's note on FK-34: the count of affected ToL tables came from the read sets
   their fastk.fofn lists, and most tables have no fofn. Opening all 7,094 ToL read tables finds
   1,063 with misplaced entries (6,438 in all), 701 of them with no fofn; none of those listing
-  one read set or four or more. Six others, all from 2021, are still refused: five hold one
-  k-mer in consecutive entries with its count split, which Fastmerge's misplacement does not
-  explain.
+  one read set or four or more. Six others, all from 2021, were refused: five are FK-50 tables,
+  read since (below); the sixth, fDanRer4, is one too but has a damaged index, and is refused.
+- Tables FastK counted before April 2021 are read (FastK bug FK-50, fixed in FastK 64572b9 before
+  1.0): its sort split some k-mers over consecutive entries, each with part of the count. Every
+  reader (streams over any range, lookups, `combine`, `merge`, `matrix`, `windows`, profiles) now
+  takes equal neighbouring entries as one k-mer, the counts added (capped at 32767); a k-mer is
+  read in the range holding its first entry. `Table::open` finds such tables from the first 4,096
+  entries of each part, warns and says so in the run log; `Table::split_kmers` tells. `len()`
+  still counts entries. Five ToL read tables, refused by 0.8.0, open now: 8 to 5,976,321 entries
+  merged each; their .hist files, which count each entry, have too many k-mers of count 1 (up to
+  6.7 million, ilPieNapi1). The same FastK also counted a few low-complexity k-mers in the entry
+  of the k-mer before them, which no reader can undo (0.02% of k-mers in a simulation).
+  FK-34's split k-mers are read the same way, and its mend now only moves the misplaced entry.
+  A table whose index runs ahead of its entries (fDanRer4, an FK-50 table with 144 entries of
+  zeros counted in the first prefix) is refused, saying so: open now also reads the end of each
+  part's first index prefix, where that lies past the entries read at the part's start. That
+  refuses one more ToL table, read by 0.8.0: ilCroElin1's PacBio table, its index 77 entries
+  ahead.
 - FastK bug FK-48: FastK 1.2 reads the line after an empty FASTA record's header as sequence,
   even when it is the next header, so the two records become one (fixed in FastK after 1.2, in
   commit 059ec64). mmkt reads an empty record as an empty sequence, as FastK now does. So on an
