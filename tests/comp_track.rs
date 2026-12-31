@@ -445,11 +445,14 @@ fn run(name: &str, two: bool) {
         &hist,
         &files,
         d.join("final"),
-        &CompOptions { threads: 2, temp_dir: Some(d.join("tmp")), copy: Some(CopyOptions { window: 1000, depth: Some(depth), min_score: 500., ..Default::default() }), ..Default::default() },
+        &CompOptions { threads: 2, temp_dir: Some(d.join("tmp")), copy: Some(CopyOptions { window: 1000, min_score: 500., ..Default::default() }), ..Default::default() },
     )
     .unwrap()
     .copy
     .unwrap();
+    // the depth from the histogram: of one haplotype for both, of both for one
+    assert_eq!(t.haplotypes, if two { 2 } else { 1 });
+    assert!((t.depth / depth - 1.).abs() < 0.1, "depth {} for {depth}", t.depth);
     let bed = |n: &str| std::fs::read_to_string(d.join(format!("final.{n}.copy.bed"))).unwrap();
     let rows = |n: &str| -> Vec<(usize, usize, String)> {
         bed(n)

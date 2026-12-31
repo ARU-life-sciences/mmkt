@@ -16,7 +16,9 @@
 - `mmkt comp --windows LEN`: the copy-number track, to find collapsed and expanded regions.
   At every k-mer position of the assemblies, the k-mer's read count r against its copies a in
   the assemblies (both haplotypes judged together), as the ratio x = r / (c a) with c the read
-  count of one copy (`--depth`, else from the histogram's peaks): Merfin's K*. Per window of LEN
+  count of one copy (`--depth`, else the histogram's peak, or half of one, nearest the read
+  k-mers' total count over the assemblies' k-mers: one haplotype's depth for both haplotypes, all
+  haplotypes' for one assembly or a primary with its haplotigs): Merfin's K*. Per window of LEN
   positions, `PREFIX.ASM.windows.tsv` gives the median copies and ratio, the share of positions
   at x >= 2, the missing bases (Merfin's, adding up over the windows to the copies the
   assemblies lack), and the positions not in the reads or at the count cap. `PREFIX.ASM.copy.bed`

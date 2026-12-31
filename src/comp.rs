@@ -368,25 +368,20 @@ pub fn comp_files_with<N: AsRef<str>, P: AsRef<Path>>(
     }
     let (solid, solid_kmers) = solid_threshold(hist);
     detail!("solid k-mers: read count {solid} or more, {solid_kmers} of them");
-    let copy = match &opts.copy {
-        None => None,
-        Some(co) => {
-            if co.window == 0 {
-                return Err(Error::Invalid("the window length must be positive".into()));
-            }
-            let depth = match co.depth {
-                Some(d) => d,
-                None => track::one_copy_depth(hist, assemblies.len()).ok_or_else(|| {
-                    Error::Invalid("Cannot find the depth of one copy in the reads' histogram (it has no peak): give it (--depth)".into())
-                })?,
-            };
-            if !(depth > 0. && depth.is_finite()) {
-                return Err(Error::Invalid(format!("the depth of one copy must be positive, not {depth}")));
-            }
-            detail!("one copy: read count {depth:.2}; collapsed at {:.2} times the copies assembled", track::collapse_cutoff(depth));
-            Some((co, depth))
+    if let Some(co) = &opts.copy {
+        if co.window == 0 {
+            return Err(Error::Invalid("the window length must be positive".into()));
         }
-    };
+        match co.depth {
+            Some(d) if !(d > 0. && d.is_finite()) => {
+                return Err(Error::Invalid(format!("the depth of one copy must be positive, not {d}")));
+            }
+            None if hist.copy_depth().is_none() => {
+                return Err(Error::Invalid("Cannot find the depth of one copy in the reads' histogram (it has no peak): give it (--depth)".into()));
+            }
+            _ => {}
+        }
+    }
 
     let pool = crate::util::pool(opts.threads)?;
     let threads = pool.current_num_threads();
@@ -402,6 +397,16 @@ pub fn comp_files_with<N: AsRef<str>, P: AsRef<Path>>(
         tabs.push(Table::open(t.prefix())?);
         temps.push(t);
     }
+    // the depth of one copy, once the assemblies' sizes say whether they
+    // are both haplotypes
+    let copy = opts.copy.as_ref().map(|co| {
+        let kmers: Vec<u64> = tabs.iter().map(|t| t.as_fastk().len()).collect();
+        let haps = track::haplotypes(&kmers);
+        let depth = co.depth.unwrap_or_else(|| track::one_copy_depth(hist, &kmers).unwrap_or(1.));
+        let what = if haps == 2 { "both haplotypes" } else if assemblies.len() == 2 { "a primary and its haplotigs, as one" } else { "one assembly" };
+        detail!("one copy: read count {depth:.2} ({what}); collapsed at {:.2} times the copies assembled", track::collapse_cutoff(depth));
+        (co, depth, haps)
+    });
     // the assemblies' k-mers with their read counts, and those in two or
     // more copies with their copies, for the track
     let tables = if copy.is_some() || each.is_some() { Some((TempTable::new(&temp)?, TempTable::new(&temp)?)) } else { None };
@@ -409,7 +414,7 @@ pub fn comp_files_with<N: AsRef<str>, P: AsRef<Path>>(
     let paths: Vec<&Path> = assemblies.iter().map(|(_, p)| p.as_ref()).collect();
     // a batch's profiles take some 13 bytes a base
     let batch = match copy {
-        Some((co, _)) if co.batch > 0 => co.batch,
+        Some((co, _, _)) if co.batch > 0 => co.batch,
         _ => memory / 16,
     };
     let track = Track { copy, tables: tables.as_ref().map(|(r, c)| (r.prefix(), c.prefix())), batch, each };
@@ -421,12 +426,12 @@ pub fn comp_files_with<N: AsRef<str>, P: AsRef<Path>>(
 }
 
 /// What [`run`] makes of the copy-number track: the files, with their
-/// options and depth; the tables to write for it (when there is a track),
+/// options, depth and complete haplotypes; the tables to write for it (when there is a track),
 /// of the assemblies' k-mers with their read counts and of those in two or
 /// more copies with their copies; the bases to profile at once; the
 /// caller's function.
 struct Track<'a, 'f> {
-    copy: Option<(&'a CopyOptions, f64)>,
+    copy: Option<(&'a CopyOptions, f64, usize)>,
     tables: Option<(&'a Path, &'a Path)>,
     batch: usize,
     each: Option<TrackFn<'f>>,
@@ -454,7 +459,7 @@ fn run<C: Code>(
     let k = reads.k();
     let asms: Vec<&FastkTable> = tabs.iter().map(|t| t.as_fastk()).collect();
     detail!("merging the reads' table with the assemblies'");
-    let rounded = track.copy.map(|(_, d)| track::copies_rounded(d));
+    let rounded = track.copy.map(|(_, d, _)| track::copies_rounded(d));
     let mut streams = match track.tables {
         Some((r, c)) => {
             let guess: u64 = asms.iter().map(|t| t.len()).sum();
@@ -526,7 +531,7 @@ fn run<C: Code>(
                 Some(f) => f(i, p),
                 None => Ok(()),
             };
-            let Some((co, depth)) = track.copy else {
+            let Some((co, depth, _)) = track.copy else {
                 track::walk(paths[i], k, (&ar, &ac), track.batch, pool, &mut hand)?;
                 continue;
             };
@@ -541,8 +546,8 @@ fn run<C: Code>(
             finish(ww, &wp)?;
             finish(bw, &bp)?;
         }
-        if let Some((_, depth)) = track.copy {
-            let t = CopyTrack { depth, cutoff: track::collapse_cutoff(depth), assemblies: summaries, assembled_missing: missing_in, unassembled };
+        if let Some((_, depth, haplotypes)) = track.copy {
+            let t = CopyTrack { depth, haplotypes, cutoff: track::collapse_cutoff(depth), assemblies: summaries, assembled_missing: missing_in, unassembled };
             write_file(&with_suffix(prefix, ".copy.stats"), |w| {
                 if let Some(h) = &opts.header {
                     writeln!(w, "{}", h.trim_end())?;

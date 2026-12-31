@@ -454,8 +454,8 @@ struct CompArgs {
     /// PREFIX.ASM.windows.tsv, PREFIX.ASM.copy.bed (collapsed and expanded segments), PREFIX.copy.stats
     #[arg(long, value_parser = parse_size, value_name = "LEN", help_heading = "Copy-number track")]
     windows: Option<usize>,
-    /// The read count of one copy [default: from READS.hist; with one assembly, the count of all its
-    /// haplotypes together]
+    /// The read count of one copy [default: the peak of READS.hist, or half of one, nearest the read
+    /// k-mers' total count over the assemblies' k-mers]
     #[arg(long, value_name = "C", requires = "windows", help_heading = "Copy-number track")]
     depth: Option<f64>,
     /// The least score of a segment: its collapsed (or expanded) positions less the others
@@ -865,7 +865,10 @@ fn comp(a: CompArgs) -> anyhow::Result<()> {
         step!("{}: QV {q}, {} of {} k-mers not in the reads; {pct:.2}% of the reads' solid k-mers", s.name, s.unsupported, s.kmers);
     }
     if let Some(t) = &c.copy {
-        for s in &t.assemblies {
+        // a primary's haplotigs hold mostly the second allele of
+        // heterozygous regions, at a ratio of about 0.5
+        let haplotigs = (t.haplotypes == 1 && t.assemblies.len() == 2).then(|| usize::from(t.assemblies[1].kmers < t.assemblies[0].kmers));
+        for (i, s) in t.assemblies.iter().enumerate() {
             let med = s.median_ratio.map_or("NA".to_string(), |m| format!("{m:.2}"));
             step!(
                 "{}: {} collapsed segments ({} bp), {} expanded ({} bp), {:.0} copies missing; median ratio {med}",
@@ -876,7 +879,7 @@ fn comp(a: CompArgs) -> anyhow::Result<()> {
                 s.expanded_bases,
                 s.missing
             );
-            if s.median_ratio.is_some_and(|m| !(0.75..=1.34).contains(&m)) {
+            if haplotigs != Some(i) && s.median_ratio.is_some_and(|m| !(0.75..=1.34).contains(&m)) {
                 mmio::log::warn!(
                     "{}: the median ratio of reads to copies is {med}, not about 1: the read count of one copy ({:.2}) looks wrong; give it with --depth",
                     s.name,
@@ -884,7 +887,8 @@ fn comp(a: CompArgs) -> anyhow::Result<()> {
                 );
             }
         }
-        step!("one copy: {:.2} reads; read k-mers in no assembly: {} copies", t.depth, t.unassembled);
+        let haps = if t.haplotypes == 2 { "one haplotype's" } else { "all haplotypes'" };
+        step!("one copy: {:.2} reads ({haps}); read k-mers in no assembly: {} copies", t.depth, t.unassembled);
     }
     Ok(())
 }

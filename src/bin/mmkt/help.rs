@@ -417,10 +417,12 @@ FastK 1.2 merges it with the next record, so MerquryFK on 1.2 numbers the later 
 lower, and its BED positions in the next record are too high by the header's length.
 
 With --windows LEN, comp also makes the copy-number track. With c the read count of one copy
-(--depth; by default from READS.hist, and with one assembly the count of all its haplotypes
-together), a k-mer seen r times in the reads is in about r/c copies; with a copies in the
-assemblies (both judged together: give both haplotypes), its ratio x = r/(c a) is about 1 where
-the assemblies hold it as often as the genome, 2 or more where they hold fewer copies
+(--depth; by default the peak of READS.hist, or half of one, nearest the read k-mers' total
+count over the assemblies' k-mers: one haplotype's depth for two assemblies the smaller of which
+has at least half the other's k-mers, all haplotypes' for one assembly or a primary with its
+haplotigs), a k-mer seen r times in the reads is in about r/c copies; with a copies in the
+assemblies (both judged together), its ratio x = r/(c a) is about 1
+where the assemblies hold it as often as the genome, 2 or more where they hold fewer copies
 (collapsed: rDNA, satellites, duplications assembled once) and about 0.5 where they hold more
 (expanded: a haplotype assembled twice). A position is collapsed if x >= t = max(1.5,
 1 + 2/sqrt(c)) and expanded if x <= 1/t; segments are the stretches where collapsed (or

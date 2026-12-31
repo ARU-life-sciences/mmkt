@@ -47,9 +47,15 @@
 //! k-mer on both haplotypes has `a = 2` and `r` about `2c`, one on one
 //! haplotype `a = 1` and `r` about `c`, and `x` is about 1 for both. With
 //! one assembly of a diploid, every k-mer the two haplotypes share would
-//! look collapsed by half, so the default depth for one assembly is that
-//! of all its haplotypes together ([`one_copy_depth`]), as Merfin
-//! advises, and its heterozygous k-mers then look expanded by half.
+//! look collapsed by half, so the depth for one assembly is that of all
+//! its haplotypes together, as Merfin advises, and its heterozygous k-mers
+//! then look expanded by half. A primary assembly with its haplotigs (the
+//! second assembly with less than half the first's k-mers,
+//! [`haplotypes`]) is judged as one assembly. The default depth
+//! ([`one_copy_depth`]) is the peak of the reads' histogram (or half of
+//! one) nearest the read k-mers' total count over the assemblies' k-mers,
+//! so a lone peak is taken for that of one haplotype or of both as the
+//! assemblies say.
 //!
 //! Counts in a FastK table stop at 32,767, so `r / c` is too low for
 //! k-mers past about 32,767 / c copies (some 1,000 at 30x): the `capped`
@@ -173,12 +179,20 @@ impl Default for CopyOptions {
     }
 }
 
-/// The depth of one copy from the reads' histogram
-/// ([`Histogram::copy_depth`]): with two assemblies (both haplotypes) the
-/// depth of one haplotype's copy, with one the depth of all haplotypes
-/// together (the highest multiple with a peak at least a quarter as high as
-/// the highest, [`CopyDepth::highest_multiple`](crate::peaks::CopyDepth::highest_multiple)).
-/// `None` if the histogram has no peak.
+/// The depth of one copy for assemblies of `kmers` distinct k-mers each
+/// (as many as [`haplotypes`] says they hold): of one haplotype's copy for
+/// both haplotypes of a diploid, of all haplotypes together for one
+/// assembly.
+///
+/// The candidates are the depths of the histogram's peaks
+/// ([`Histogram::copy_depth`]) and their halves; the one chosen is the
+/// nearest (on a log scale) to the read k-mers' total count (those past
+/// the error valley and up to 2.5 times the highest peak, which leaves
+/// out organelles and high-copy repeats) over the k-mers the haplotypes
+/// hold (the sum for two, the larger's for one). In a diploid with both
+/// haplotypes and a lone peak, that tells a homozygous peak (the depth is
+/// half of it) from a heterozygous one (its homozygous peak too low to be
+/// found). `None` if the histogram has no peak.
 ///
 /// ```
 /// use mmkt::comp::track::one_copy_depth;
@@ -189,13 +203,46 @@ impl Default for CopyOptions {
 ///     counts.push((c, (p(15., 4., 30_000.) + p(30., 5.5, 60_000.)) as u64 + 1));
 /// }
 /// let h = mmkt::Histogram::from_counts(21, counts)?;
-/// let (both, one) = (one_copy_depth(&h, 2).unwrap(), one_copy_depth(&h, 1).unwrap());
-/// assert!((14.0..16.5).contains(&both) && (one / both - 2.).abs() < 1e-9, "{both} {one}");
+/// // each haplotype: the homozygous k-mers and half the heterozygous ones
+/// let hap = 830_000 + 150_000;
+/// let (both, one) = (one_copy_depth(&h, &[hap, hap]).unwrap(), one_copy_depth(&h, &[hap]).unwrap());
+/// assert!((14.0..16.5).contains(&both) && (one / both - 2.).abs() < 0.05, "{both} {one}");
 /// # Ok::<(), mmkt::Error>(())
 /// ```
-pub fn one_copy_depth(hist: &Histogram, assemblies: usize) -> Option<f64> {
+pub fn one_copy_depth(hist: &Histogram, kmers: &[u64]) -> Option<f64> {
     let cd = hist.copy_depth()?;
-    Some(if assemblies >= 2 { cd.depth } else { cd.depth * cd.highest_multiple(0.25) as f64 })
+    let mut cands: Vec<f64> = cd.peaks.iter().filter_map(|&(_, m)| m).chain([1]).map(|m| cd.depth * m as f64).collect();
+    let top = cands.iter().copied().fold(cd.depth, f64::max);
+    cands.extend(cands.clone().into_iter().map(|c| c / 2.));
+    let held = if haplotypes(kmers) == 2 { kmers.iter().sum() } else { kmers.iter().copied().max().unwrap_or(0) };
+    let mut u = hist.clone();
+    u.set_unique(true);
+    let (solid, _) = super::solid_threshold(hist);
+    let upper = 2.5 * top;
+    let mass: f64 = u.iter().filter(|&(f, _)| f >= solid && f < u.high() && f as f64 <= upper).map(|(f, n)| f as f64 * n.max(0) as f64).sum();
+    if held == 0 || mass <= 0. {
+        return Some(cd.depth * cd.highest_multiple(0.25) as f64 / haplotypes(kmers) as f64);
+    }
+    let want = mass / held as f64;
+    cands.into_iter().min_by(|a, b| (a / want).ln().abs().total_cmp(&(b / want).ln().abs()))
+}
+
+/// The complete haplotypes in assemblies of `kmers` distinct k-mers each:
+/// 2 for two of which the smaller has at least half the larger's k-mers
+/// (both haplotypes of a diploid), else 1 (one assembly, or a primary with
+/// its haplotigs).
+///
+/// ```
+/// use mmkt::comp::track::haplotypes;
+/// assert_eq!(haplotypes(&[3_100, 2_900]), 2);
+/// assert_eq!(haplotypes(&[600, 70]), 1);
+/// assert_eq!(haplotypes(&[600]), 1);
+/// ```
+pub fn haplotypes(kmers: &[u64]) -> usize {
+    match kmers {
+        [a, b] if 2 * (*a).min(*b) >= (*a).max(*b) && *a > 0 => 2,
+        _ => 1,
+    }
 }
 
 /// The collapse cut-off on the ratio `x` at depth `c`: `max(1.5, 1 + 2 /
@@ -243,6 +290,9 @@ pub struct CopySummary {
 pub struct CopyTrack {
     /// The depth of one copy used, `c`.
     pub depth: f64,
+    /// The complete haplotypes the assemblies were judged to hold
+    /// ([`haplotypes`]); `depth` is that of one of them.
+    pub haplotypes: usize,
     /// The collapse cut-off on the ratio ([`collapse_cutoff`]).
     pub cutoff: f64,
     /// One per assembly.
