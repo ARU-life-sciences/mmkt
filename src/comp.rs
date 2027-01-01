@@ -1102,8 +1102,21 @@ fn true_counts<C: Code>(reads: &Table, capped: &[(C, u32)], check: &[(C, u16)], 
     });
     if let Some((x, r, cap)) = bad.next() {
         let more = bad.count();
+        // how far off: the files' counts over the table's, below the cap
+        let mut ratios: Vec<f64> = check.iter().map(|&(x, r)| at(x) as f64 / r as f64).collect();
+        ratios.sort_unstable_by(f64::total_cmp);
+        let near = ratios.iter().filter(|q| (*q - 1.).abs() <= 0.01).count();
+        let off = if ratios.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; below the cap the files' counts are {:.4} times the table's at the median, {:.1}% of them within 1%",
+                ratios[(ratios.len() - 1) / 2],
+                100. * near as f64 / ratios.len() as f64
+            )
+        };
         return Err(Error::Invalid(format!(
-            "the --recount files are not the reads the table was made from: {} of the {} k-mers checked have other counts in them (e.g. {}: {}{r} in the table, {} in the files)",
+            "the --recount files are not the reads the table was made from: {} of the {} k-mers checked have other counts in them (e.g. {}: {}{r} in the table, {} in the files){off}",
             more + 1,
             check.len() + capped.len(),
             Kmer::of_code(x, k),

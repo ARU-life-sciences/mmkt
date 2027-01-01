@@ -437,7 +437,8 @@ are collapsed or expanded, as at a wrong depth.
   PREFIX.ASM.windows.tsv     one line per window of LEN k-mer positions (as 'mmkt windows'):
                              seq, start, end, kmers (positions with a k-mer), unsupported
                              (not in the reads), capped (read count at the cap of 32767, so
-                             copies too low), copies (median r/c), ratio (median x), ge2
+                             copies too low; 0 with true counts), copies (median r/c), ratio
+                             (median x), ge2
                              (share of positions with x >= 2), missing (bases: per position
                              (round(r/c) - a)/a where positive, Merfin's K*)
   PREFIX.ASM.copy.bed        collapsed and expanded segments, 0-based, in bases: seq, start,
@@ -447,6 +448,14 @@ are collapsed or expanded, as at a wrong depth.
                              and their bases, missing bases; then the copies of the read
                              k-mers in no assembly
 These files start with the provenance line ('#mm ...'); MerquryFK's never do.
+
+FastK's counts stop at 32767, a least value for the deepest k-mers (rDNA, satellites, organelle
+DNA). With --recount FILES, the read files the reads' table was made from, comp counts the
+reads' k-mers at the cap again in them, one more pass over the reads for a few thousand k-mers,
+and the track and the organelle scan use their true counts: no position is then capped, and
+the missing copies count them. Some 2,000 solid k-mers below the cap are counted with them and
+must get the table's counts, else the files are refused as not the table's reads. Without
+--recount, the true counts come from the table's side file (.ROOT.ktab.over) if it has one.
 
 With --organelle (or --organelle-seqs), comp also finds organelle DNA by read depth, with no
 homology search, for NUMT/NUPT checks and chimeric-contig flags. A position is at organelle
@@ -470,7 +479,8 @@ join no molecule has), deep if their median count is at organelle level, else su
                              other no_join; no_join; unclear), kmers, level (share of positions
                              at organelle level), mean_count, copies, then per end (left,
                              right) its call, median count and missing/crossing k-mers
-Both start with the provenance line. Counts stop at 32767, so plastid copies are lower bounds.
+Both start with the provenance line. Without true counts (--recount) counts stop at 32767, so
+plastid copies may be lower bounds.
 
 The reads' table is read once, in order, never held in memory. Memory is that of counting an
 assembly (--mem), or --batch bases and 8 bytes per assembly k-mer not in the reads. With
