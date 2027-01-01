@@ -4,18 +4,32 @@
 //! A FastK table holds a count in 16 bits, so a k-mer seen 32,767 times or
 //! more is stored with 32,767: rDNA, satellites, telomeres and organelles
 //! in deep read sets. [`Overflow`] holds such k-mers with their true counts.
-//! It comes from a side file beside the table, `.ROOT.ktab.over` (hidden
+//!
+//! Every count that writes a table writes their true counts too, when the
+//! table holds any, in a side file beside it, `.ROOT.ktab.over` (hidden
 //! like the table's parts, which are all FastK opens, so FastK and
-//! MerquryFK read the table as before), read with [`Table::overflow`], or
-//! from counting the k-mers at the cap again in the reads
-//! ([`Counter::count_set_exact`](crate::Counter::count_set_exact)).
+//! MerquryFK read the table as before): `mmkt count -t` and
+//! `mmkt compat count -t`,
+//! [`Counts::write_table`](crate::Counts::write_table),
+//! [`Counter::count_files_to`](crate::Counter::count_files_to) and
+//! [`Counter::count_files_profiled_to`](crate::Counter::count_files_profiled_to).
+//! `mmkt comp` uses it for the reads' counts past the cap; read it with
+//! [`Table::overflow`]. A table with no k-mer at the cap has no side file.
+//! Tables made otherwise (by `mmkt merge`, `combine`, `list` or `build`,
+//! or by FastK) have none either, and their inputs' side files are not
+//! carried over: for those, count the k-mers at the cap again in the reads
+//! the table was made from
+//! ([`Counter::count_set_exact`](crate::Counter::count_set_exact)), as
+//! `mmkt comp --recount` does. True counts of `u32::MAX` (4.3 billion) or
+//! more may be given as less.
 //!
 //! The side file is little-endian: the 8 bytes `MMKTOVER`, the version
 //! (`u32`, 1), k (`u32`), the number of entries of the table it was written
 //! for (`u64`) and its own number of k-mers (`u64`), then each k-mer's
 //! canonical 2-bit code ([`Kmer::bits`], `u128`) and true count (`u64`),
 //! in table order. A table written to the same path again takes the side
-//! file away; one whose entry count differs from the file's is refused.
+//! file away (and a count puts its own there); one whose entry count
+//! differs from the file's is refused.
 //!
 //! ```
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -41,10 +55,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::IoContext;
 use crate::fastk::split_name;
-use crate::{Error, Kmer, Result, Table, MAX_K};
-
-#[cfg(doc)]
-use crate::MAX_COUNT;
+use crate::{Error, Kmer, Result, Table, MAX_COUNT, MAX_K};
 
 /// The side file's first bytes.
 const MAGIC: &[u8; 8] = b"MMKTOVER";
@@ -164,6 +175,17 @@ impl Overflow {
             b.extend_from_slice(&n.to_le_bytes());
         }
         crate::fastk::write_atomic(path, &b)
+    }
+
+    /// Writes the side file beside the table a count has just written at
+    /// `prefix` (`entries` entries, of the k-mers seen at least `min_count`
+    /// times), unless it holds no k-mer or `min_count` leaves its k-mers out
+    /// of the table (above [`MAX_COUNT`]).
+    pub(crate) fn write_beside(&self, prefix: &Path, min_count: u16, entries: u64) -> Result<()> {
+        if self.is_empty() || min_count > MAX_COUNT {
+            return Ok(());
+        }
+        self.write_at(&side_path(prefix), entries)
     }
 
     /// Reads the side file `path`, written for a table of `k` and `entries`

@@ -47,12 +47,17 @@ use spill::Spill;
 use crate::fastk::ktab::{write_ktab, Chunk, Keys, KtabStream, Piece};
 use crate::hist::{Histogram, MAX_COUNT};
 use crate::kmer::{check_k, for_each_canonical, with_code, Code, Kmer};
+use crate::over::Overflow;
 use crate::radix::{leaf_sort, low, msd_sort, split_into, Word, LEAF_MAX};
 use crate::scatter::{env_bits, plan, Combiner, Phases, Seg};
 use crate::util::{default_threads, prefetch, Buf, SyncPtr};
 use crate::profile::ProfileOptions;
 use crate::seqs::Batcher;
 use crate::{Error, Result, Sequences};
+
+/// K-mers clipped at [`MAX_COUNT`], as their canonical codes, with their
+/// true counts: what a table's side file holds ([`Overflow`]).
+type Capped = Vec<(u128, u64)>;
 
 /// The most memory a count takes by default (12 GiB, as FastK's `-M12`;
 /// see [`Counter::memory`] and [`default_memory`]).
@@ -393,8 +398,10 @@ impl Counter {
     /// [`count_files`](Counter::count_files), and writes their histogram
     /// as `<prefix>.hist` and, given `table`, their table as
     /// `<prefix>.ktab` (as [`Counts::write_hist`] and
-    /// [`Counts::write_table`]; `table.threads` is the counter's). Returns
-    /// the histogram. Once the input is bigger than the
+    /// [`Counts::write_table`]; `table.threads` is the counter's), with the
+    /// table's side file of true counts when it holds k-mers at
+    /// [`MAX_COUNT`] ([`over`](crate::over)). Returns the histogram. Once
+    /// the input is bigger than the
     /// [`memory`](Counter::memory) budget's first batch, the table is
     /// written as the counts are merged, so it is never held in memory:
     /// the count takes about its budget however big the table.
@@ -577,7 +584,11 @@ impl Counter {
                 crate::profile::write_profiles_files(&t, paths, &read, prefix, opts.parts, Some(tally), batch, &pool)?;
                 if let (Some(want), Some(_)) = (&table, &temp) {
                     let kept = h.iter().filter(|&(f, _)| f >= want.min_count as u32).map(|(_, n)| n as u64).sum();
-                    pool.install(|| crate::fastk::ktab::write_kept(t.as_fastk(), prefix, want.min_count, want.parts, kept))?;
+                    let entries = pool.install(|| crate::fastk::ktab::write_kept(t.as_fastk(), prefix, want.min_count, want.parts, kept))?;
+                    // the true counts past the cap, beside the table cut
+                    if let Some(o) = t.overflow()? {
+                        o.write_beside(prefix, want.min_count, entries)?;
+                    }
                 }
                 drop(t);
                 drop(temp);
@@ -746,7 +757,8 @@ fn find<W: Word>(ks: &[W], x: W) -> Option<usize> {
 }
 
 /// The counted k-mers of a data set: every distinct canonical k-mer with its
-/// count (clipped at 32,767), in sorted order, and the histogram. Held in
+/// count (clipped at 32,767), in sorted order, the histogram, and the true
+/// counts of the k-mers clipped ([`overflow`](Counts::overflow)). Held in
 /// memory; write it out with [`write_hist`](Counts::write_hist),
 /// [`write_table`](Counts::write_table) and
 /// [`write_profiles`](Counts::write_profiles).
@@ -784,6 +796,8 @@ pub struct Counts {
     ibits: u32,
     ends: Vec<u32>,
     distinct: usize,
+    /// The true counts of the k-mers clipped at [`MAX_COUNT`].
+    over: Overflow,
 }
 
 impl std::fmt::Debug for Counts {
@@ -801,6 +815,25 @@ impl Counts {
     /// The count histogram (what FastK writes as `.hist`).
     pub fn histogram(&self) -> &Histogram {
         &self.hist
+    }
+
+    /// The true counts of the k-mers whose counts stop at [`MAX_COUNT`]
+    /// (those seen 32,767 times or more), which
+    /// [`write_table`](Counts::write_table) writes beside the table (see
+    /// [`over`](crate::over)); empty if there are none.
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use mmkt::{Counter, MAX_COUNT};
+    /// let poly_a = vec![b'A'; 40_004]; // aaaaa 40,000 times
+    /// let counts = Counter::new(5)?.threads(2).count_seqs([poly_a.as_slice(), b"ACGTACGTAC".as_slice()])?;
+    /// assert_eq!(counts.get("aaaaa".parse()?), Some(MAX_COUNT));
+    /// assert_eq!(counts.overflow().get("ttttt".parse()?), Some(40_000)); // = aaaaa
+    /// assert_eq!(counts.overflow().len(), 1);
+    /// # Ok(()) }
+    /// ```
+    pub fn overflow(&self) -> &Overflow {
+        &self.over
     }
 
     /// Number of distinct canonical k-mers.
@@ -918,7 +951,12 @@ impl Counts {
 
     /// Writes the k-mers as a FastK table (FastK's `-t`; see
     /// [`TableOptions`]): `<prefix>.ktab` plus hidden part files
-    /// `.<root>.ktab.N`. Returns the stub's path.
+    /// `.<root>.ktab.N`. Returns the stub's path. If the table holds k-mers
+    /// at [`MAX_COUNT`], their true counts ([`overflow`](Counts::overflow))
+    /// go to the side file `.<root>.ktab.over` beside it (see
+    /// [`over`](crate::over)), which FastK ignores and
+    /// [`Table::overflow`](crate::Table::overflow) reads. An older side file
+    /// there is removed either way.
     ///
     /// ```
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -938,12 +976,20 @@ impl Counts {
     /// # std::fs::remove_dir_all(&dir)?;
     /// # Ok(()) }
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// If the table's files cannot be written.
     pub fn write_table(&self, prefix: impl AsRef<Path>, opts: &TableOptions) -> Result<PathBuf> {
         let prefix = prefix.as_ref();
+        let min_count = opts.min_count.max(1);
         with_code!(self.k, C => {
             let pieces = self.pieces::<C>();
-            crate::util::with_threads(opts.threads, || write_ktab(prefix, self.k, &pieces, opts.min_count.max(1), opts.parts))??;
+            crate::util::with_threads(opts.threads, || write_ktab(prefix, self.k, &pieces, min_count, opts.parts))??;
         });
+        // the table's entries: the k-mers seen at least min_count times
+        let entries = self.hist.iter().filter(|&(f, _)| f >= min_count as u32).map(|(_, n)| n as u64).sum();
+        self.over.write_beside(prefix, min_count, entries)?;
         Ok(crate::fastk::ktab_paths(prefix, 1).0)
     }
 }
@@ -958,6 +1004,8 @@ impl Counts {
 #[derive(Clone, Debug)]
 pub struct TableOptions {
     /// Leave out k-mers seen fewer times (FastK's `-t<N>`). Default 1.
+    /// The side file of true counts past [`MAX_COUNT`] ([`over`](crate::over))
+    /// holds only k-mers the table keeps.
     pub min_count: u16,
     /// Number of hidden part files `.<root>.ktab.N`. FastK writes one per
     /// thread; mmkt's default of 1 keeps the file count low, and any number
@@ -1354,9 +1402,10 @@ impl Layout {
     /// Sorts and counts the scattered buckets of a round (`starts` as from
     /// `scatter`): each bucket's distinct k-mers go to the front of its
     /// region of `buf`, their counts to the same offsets of `cs`, its slot
-    /// ends to its `per_bucket` entries of `ends`. Returns the distinct
-    /// k-mers per bucket and the true total of the clipped counts.
-    fn sort<W: Word>(&self, buf: &mut [W], cs: &mut [u16], ends: &mut [u32], starts: &[usize], scratch: &[Mutex<Vec<W>>]) -> (Vec<usize>, u64) {
+    /// ends to its `per_bucket` entries of `ends`. The buckets are bucket
+    /// `b0` onwards. Returns the distinct k-mers per bucket and the k-mers
+    /// clipped at [`MAX_COUNT`] (codes, with their true counts), in order.
+    fn sort<W: Word>(&self, buf: &mut [W], cs: &mut [u16], ends: &mut [u32], starts: &[usize], b0: usize, scratch: &[Mutex<Vec<W>>]) -> (Vec<usize>, Capped) {
         let nr = starts.len() - 1;
         let per_bucket = self.per_bucket();
         let mut work = Vec::with_capacity(nr);
@@ -1374,7 +1423,7 @@ impl Layout {
             }
         }
         let (shift, islot_shift) = (self.shift, self.kbits - self.ibits);
-        let out: Vec<(usize, u64)> = work
+        let out: Vec<(usize, Vec<(W, u64)>)> = work
             .into_par_iter()
             .with_max_len(1)
             .map(|(ks, c, e)| {
@@ -1386,7 +1435,8 @@ impl Layout {
                 sort_count_bucket(ks, c, e, &mut tmp[..ks.len()], shift, islot_shift)
             })
             .collect();
-        (out.iter().map(|x| x.0).collect(), out.iter().map(|x| x.1).sum())
+        let over = out.iter().enumerate().flat_map(|(j, (_, o))| o.iter().map(move |&(w, n)| ((((b0 + j) as u128) << shift) | w.to_u128(), n))).collect();
+        (out.into_iter().map(|x| x.0).collect(), over)
     }
 
     /// Adds each bucket of a fill (`starts` as from [`Layout::scatter_fill`])
@@ -2694,7 +2744,7 @@ fn engine<C: Code, W: Storable, const N: usize>(k: usize, threads: usize, seqs: 
     let scratch: Vec<Mutex<Vec<W>>> = (0..rayon::current_num_threads().max(1)).map(|_| Mutex::new(Vec::new())).collect();
     let mut start = vec![0usize; nb];
     let mut len = vec![0usize; nb];
-    let mut clipped = 0u64;
+    let mut over: Capped = Vec::new();
     let mut ibits = lay.ibits;
     // More k-mers than the memory holds: by default the input is read once,
     // in fills of consecutive chunks (a bucket may span fills), each fill's
@@ -2715,7 +2765,7 @@ fn engine<C: Code, W: Storable, const N: usize>(k: usize, threads: usize, seqs: 
             }
         }
         ph.mark("scatter");
-        let (l, c) = lay.sort(&mut buf, &mut cs, &mut ends, &st, &scratch);
+        let (l, o) = lay.sort(&mut buf, &mut cs, &mut ends, &st, 0, &scratch);
         // each bucket's distinct k-mers stay at its start; the rest of the
         // bucket, written by the scatter, is not needed again
         let gaps: Vec<_> = (0..nb).map(|b| st[b] + l[b]..st[b + 1]).collect();
@@ -2723,7 +2773,7 @@ fn engine<C: Code, W: Storable, const N: usize>(k: usize, threads: usize, seqs: 
         ph.mark("sort");
         start.copy_from_slice(&st[..nb]);
         len = l;
-        clipped = c;
+        over = o;
         (buf, cs)
     } else if fills {
         let mut f = Filler::<C, W>::new(&lay, budget, 0, temp, mode.hash);
@@ -2742,7 +2792,7 @@ fn engine<C: Code, W: Storable, const N: usize>(k: usize, threads: usize, seqs: 
             f.count(&lay, &mut ph)?;
         }
         let g = f.gather(&mut ph)?;
-        (start, len, ends, ibits, clipped) = (g.start, g.len, g.ends, g.ibits, g.clipped);
+        (start, len, ends, ibits, over) = (g.start, g.len, g.ends, g.ibits, g.over);
         (g.kmers, g.counts)
     } else {
         // Rounds: count in one reused buffer, copy each round out compactly.
@@ -2756,8 +2806,8 @@ fn engine<C: Code, W: Storable, const N: usize>(k: usize, threads: usize, seqs: 
         for &(b0, b1, _) in &rounds {
             let st = lay.scatter::<C, W, N>(seqs.as_ref().unwrap().get().arena(), b0, b1, &mut buf);
             ph.mark("scatter");
-            let (l, c) = lay.sort(&mut buf, &mut rcs, &mut ends[b0 * per_bucket..b1 * per_bucket], &st, &scratch);
-            clipped += c;
+            let (l, o) = lay.sort(&mut buf, &mut rcs, &mut ends[b0 * per_bucket..b1 * per_bucket], &st, b0, &scratch);
+            over.extend(o);
             let mut dst = Vec::with_capacity(b1 - b0);
             for (j, &lj) in l.iter().enumerate() {
                 start[b0 + j] = cursor;
@@ -2781,7 +2831,7 @@ fn engine<C: Code, W: Storable, const N: usize>(k: usize, threads: usize, seqs: 
         drop_later(rcs);
         (out_k, out_c)
     };
-    let g = Gathered { kmers, counts, start, len, ends, ibits, clipped };
+    let g = Gathered { kmers, counts, start, len, ends, ibits, over };
     Ok(g.into_counts(k, lay.bbits, &mut ph))
 }
 
@@ -2793,13 +2843,16 @@ struct Gathered<W: Copy> {
     len: Vec<usize>,
     ends: Vec<u32>,
     ibits: u32,
-    clipped: u64,
+    /// The k-mers clipped at [`MAX_COUNT`]: codes and true counts, in
+    /// order.
+    over: Capped,
 }
 
 impl<W: Storable> Gathered<W> {
-    /// Adds the histogram.
+    /// Adds the histogram and the true counts of the k-mers clipped.
     fn into_counts(self, k: usize, bbits: u32, ph: &mut Phases) -> Counts {
-        let Gathered { kmers, counts, start, len, ends, ibits, clipped } = self;
+        let Gathered { kmers, counts, start, len, ends, ibits, over } = self;
+        let clipped = over.iter().map(|&(_, n)| n).sum();
         let distinct: usize = len.iter().sum();
         let cs: &[u16] = &counts;
         let unique = (0..start.len())
@@ -2822,7 +2875,7 @@ impl<W: Storable> Gathered<W> {
                 },
             );
         ph.mark("hist");
-        Counts { k, hist: Histogram::from_unique(k, &unique, clipped), kmers: W::wrap(kmers), counts, start, len, bbits, ibits, ends, distinct }
+        Counts { k, hist: Histogram::from_unique(k, &unique, clipped), kmers: W::wrap(kmers), counts, start, len, bbits, ibits, ends, distinct, over: Overflow::from_pairs(k, over) }
     }
 }
 
@@ -3229,11 +3282,11 @@ impl<C: Code, W: Storable> Filler<C, W> {
         let mut out_c: Buf<u16> = Buf::zeroed(cursor);
         let (ok, oc) = (SyncPtr(out_k.as_mut_ptr()), SyncPtr(out_c.as_mut_ptr()));
         let st = &start;
-        let clipped = acc
+        let over: Capped = acc
             .into_par_iter()
             .zip(ends.par_chunks_mut(per_bucket))
             .enumerate()
-            .map(|(b, (a, es))| {
+            .flat_map_iter(|(b, (a, es))| {
                 let (ok, oc) = (ok, oc);
                 let s = st[b];
                 let (aks, acs) = a.into_sorted(shift);
@@ -3241,18 +3294,20 @@ impl<C: Code, W: Storable> Filler<C, W> {
                 // start[b]..start[b] + len[b] of the outputs.
                 let (dk, dc) = unsafe { (std::slice::from_raw_parts_mut(ok.0.add(s), aks.len()), std::slice::from_raw_parts_mut(oc.0.add(s), aks.len())) };
                 dk.copy_from_slice(&aks);
-                let mut cl = 0u64;
-                for (d, &c) in dc.iter_mut().zip(&acs) {
-                    let (v, x) = u16::tally(c as usize);
+                let mut over = Vec::new();
+                for ((d, &c), &x) in dc.iter_mut().zip(&acs).zip(&aks) {
+                    let (v, n) = u16::tally(c as usize);
                     *d = v;
-                    cl += x;
+                    if n > 0 {
+                        over.push((((b as u128) << shift) | x.to_u128(), n));
+                    }
                 }
                 slot_ends(&aks, es, islot_shift);
-                cl
+                over
             })
-            .sum();
+            .collect();
         ph.mark("gather");
-        Ok(Gathered { kmers: out_k, counts: out_c, start, len, ends, ibits, clipped })
+        Ok(Gathered { kmers: out_k, counts: out_c, start, len, ends, ibits, over })
     }
 
     /// Ends the count as [`Filler::gather`] does, but into the histogram
@@ -3306,6 +3361,8 @@ impl<C: Code, W: Storable> Filler<C, W> {
         let (mut found, mut seen, mut took) = (0f64, 0f64, 0f64);
         let first = least.iter().sum::<usize>() as f64 / room.iter().sum::<usize>().max(1) as f64;
         let mut clipped = 0u64;
+        // the k-mers clipped and written, with their true counts
+        let mut over: Capped = Vec::new();
         let mut accs = acc.into_iter();
         let (mut b0, mut written) = (0, Vec::new());
         while b0 < nb || !written.is_empty() {
@@ -3343,7 +3400,7 @@ impl<C: Code, W: Storable> Filler<C, W> {
                     drop(last);
                     Ok(())
                 },
-                || -> Vec<Result<(Chunk, usize, u64)>> {
+                || -> Vec<Result<(Chunk, usize, u64, Capped)>> {
                     win.into_par_iter()
                         .enumerate()
                         .with_max_len(1)
@@ -3367,7 +3424,7 @@ impl<C: Code, W: Storable> Filler<C, W> {
                                 None => Vec::new(),
                             };
                             let base = C::from_u64(b as u64) << shift;
-                            let (mut u, mut cl) = (0usize, 0u64);
+                            let (mut u, mut cl, mut capped) = (0usize, 0u64, Vec::new());
                             let (mut bytes, mut pr) = (Vec::new(), Vec::new());
                             bytes.reserve((rm[b] as f64 * ratio * eb * 1.05) as usize);
                             ks.clear();
@@ -3376,6 +3433,9 @@ impl<C: Code, W: Storable> Filler<C, W> {
                                 let (v, x) = u16::tally(c as usize);
                                 h[v as usize] += 1;
                                 cl += x;
+                                if x > 0 && enc.is_some() {
+                                    capped.push(((base | C::of_word(m)).to_u128(), x));
+                                }
                                 u += 1;
                                 if let Some(e) = &enc {
                                     // encoded a group at a time, in bulk
@@ -3400,7 +3460,7 @@ impl<C: Code, W: Storable> Filler<C, W> {
                             drop(a);
                             match err {
                                 Some(e) => Err(e),
-                                None => Ok(((bytes, pr), u, cl)),
+                                None => Ok(((bytes, pr), u, cl, capped)),
                             }
                         })
                         .collect()
@@ -3408,11 +3468,12 @@ impl<C: Code, W: Storable> Filler<C, W> {
             );
             w?;
             for (j, m) in merged.into_iter().enumerate() {
-                let (chunk, u, cl) = m?;
+                let (chunk, u, cl, capped) = m?;
                 found += u as f64;
                 took += (chunk.0.capacity() + chunk.1.capacity() * std::mem::size_of::<crate::fastk::ktab::Run>()) as f64;
                 seen += room[b0 + j] as f64;
                 clipped += cl;
+                over.extend(capped);
                 left -= abytes[b0 + j];
                 written.push(chunk);
             }
@@ -3436,7 +3497,11 @@ impl<C: Code, W: Storable> Filler<C, W> {
         }
         crate::util::trim_heap();
         if let Some(o) = out {
-            o.finish()?;
+            let entries = o.finish()?;
+            // the true counts of the k-mers clipped, beside the table
+            if let Some((prefix, t)) = table {
+                Overflow::from_pairs(k, over).write_beside(prefix, t.min_count, entries)?;
+            }
             ph.mark("w:table");
         }
         Ok(Histogram::from_unique(k, &unique, clipped))
@@ -3492,24 +3557,24 @@ fn merge_spilled<W: Storable>(acc: Vec<Acc<W>>, spill: Spill, (nb, bbits, kbits,
     let mut out_c: Buf<u16> = Buf::zeroed(cursor);
     let (ok, oc) = (SyncPtr(out_k.as_mut_ptr()), SyncPtr(out_c.as_mut_ptr()));
     let (st, rm, sp, fd, dn) = (&start, &room, &spill, &found, &done);
-    let merged: Vec<Result<(usize, u64)>> = acc
+    let merged: Vec<Result<(usize, Capped)>> = acc
         .into_par_iter()
         .enumerate()
         .with_max_len(1)
         .map(|(b, a)| {
             let (ok, oc) = (ok, oc);
             if fd.load(std::sync::atomic::Ordering::Relaxed) > fit {
-                return Ok((0, 0)); // the error is reported below
+                return Ok((0, Vec::new())); // the error is reported below
             }
             let (aks, acs) = a.into_sorted(shift);
             let runs = read_runs(sp, b)?;
             // SAFETY: bucket b's k-mers go to their own range
             // start[b]..start[b] + room[b] of the outputs.
             let (dk, dc) = unsafe { (std::slice::from_raw_parts_mut(ok.0.add(st[b]), rm[b]), std::slice::from_raw_parts_mut(oc.0.add(st[b]), rm[b])) };
-            let (u, cl) = spill::merge(&aks, &acs, &runs, dk, dc, u16::tally);
+            let (u, over) = spill::merge(&aks, &acs, &runs, dk, dc, u16::tally);
             fd.fetch_add(u, std::sync::atomic::Ordering::Relaxed);
             dn.fetch_add(rm[b], std::sync::atomic::Ordering::Relaxed);
-            Ok((u, cl))
+            Ok((u, over.into_iter().map(|(w, n)| (((b as u128) << shift) | w.to_u128(), n)).collect()))
         })
         .collect();
     let n = found.into_inner();
@@ -3519,11 +3584,11 @@ fn merge_spilled<W: Storable>(acc: Vec<Acc<W>>, spill: Spill, (nb, bbits, kbits,
         return Err(too_big(est, "about ", est * w, r));
     }
     let mut len = vec![0usize; nb];
-    let mut clipped = 0u64;
+    let mut over = Vec::new();
     for (b, m) in merged.into_iter().enumerate() {
-        let (u, cl) = m?;
+        let (u, o) = m?;
         len[b] = u;
-        clipped += cl;
+        over.extend(o);
     }
     // the lookup index, sized for the merged k-mers
     let ibits = index_bits(len.iter().sum::<usize>() as u64, INDEX_PER, bbits, kbits);
@@ -3532,7 +3597,7 @@ fn merge_spilled<W: Storable>(acc: Vec<Acc<W>>, spill: Spill, (nb, bbits, kbits,
     let ks: &[W] = &out_k;
     ends.par_chunks_mut(per_bucket).enumerate().for_each(|(b, es)| slot_ends(&ks[start[b]..start[b] + len[b]], es, kbits - ibits));
     ph.mark("merge");
-    Ok(Gathered { kmers: out_k, counts: out_c, start, len, ends, ibits, clipped })
+    Ok(Gathered { kmers: out_k, counts: out_c, start, len, ends, ibits, over })
 }
 
 /// Bucket `b` of every run of `spill`, encoded.
@@ -3550,9 +3615,10 @@ fn read_runs(spill: &Spill, b: usize) -> Result<Vec<Vec<u8>>> {
 /// Sorts one bucket's k-mers (`ks`, as their low `bits` bits), moves its
 /// distinct k-mers to the front with their clipped counts in `cs`, and
 /// fills its lookup-slot ends `es` (slot = bits above `islot_shift`).
-/// Returns the number of distinct k-mers and the true total count of the
-/// clipped ones. `tmp` is scratch of the same length.
-fn sort_count_bucket<W: Word, T: Tally>(ks: &mut [W], cs: &mut [T], es: &mut [u32], tmp: &mut [W], bits: u32, islot_shift: u32) -> (usize, u64) {
+/// Returns the number of distinct k-mers and those clipped at
+/// [`MAX_COUNT`] (as their low bits) with their true counts, in order.
+/// `tmp` is scratch of the same length.
+fn sort_count_bucket<W: Word, T: Tally>(ks: &mut [W], cs: &mut [T], es: &mut [u32], tmp: &mut [W], bits: u32, islot_shift: u32) -> (usize, Vec<(W, u64)>) {
     let n = ks.len();
     let mut run = Runs::<W>::new(es.len());
     if n <= LEAF_MAX {
@@ -3588,8 +3654,8 @@ fn sort_count_bucket<W: Word, T: Tally>(ks: &mut [W], cs: &mut [T], es: &mut [u3
 /// A count as stored by a sort: `u16` clipped at [`MAX_COUNT`] (the
 /// table's counts), or exact `u32` (counts of a fill, to be summed).
 trait Tally: Copy + Default + Send + Sync {
-    /// The stored value of a run of `n`, and what it adds to the true
-    /// total of clipped counts.
+    /// The stored value of a run of `n`, and its true count if that is
+    /// clipped (else 0).
     fn tally(n: usize) -> (Self, u64);
 }
 
@@ -3613,7 +3679,8 @@ struct Runs<W> {
     u: usize,
     last: W,
     len: usize,
-    clipped: u64,
+    /// the keys clipped, with their true counts
+    over: Vec<(W, u64)>,
     slot: usize,
     mask: usize,
     ends: Vec<u32>,
@@ -3621,16 +3688,18 @@ struct Runs<W> {
 
 impl<W: Word> Runs<W> {
     fn new(slots: usize) -> Runs<W> {
-        Runs { u: 0, last: W::default(), len: 0, clipped: 0, slot: 0, mask: slots - 1, ends: Vec::with_capacity(slots) }
+        Runs { u: 0, last: W::default(), len: 0, over: Vec::new(), slot: 0, mask: slots - 1, ends: Vec::with_capacity(slots) }
     }
 
     #[inline]
     fn emit<T: Tally>(&mut self, ks: &mut [W], cs: &mut [T], islot_shift: u32) {
         let x = self.last;
         ks[self.u] = x;
-        let (c, clipped) = T::tally(self.len);
+        let (c, n) = T::tally(self.len);
         cs[self.u] = c;
-        self.clipped += clipped;
+        if n > 0 {
+            self.over.push((x, n));
+        }
         let slot = x.digit(islot_shift) as usize & self.mask;
         while self.slot < slot {
             self.ends.push(self.u as u32);
@@ -3655,7 +3724,7 @@ impl<W: Word> Runs<W> {
         }
     }
 
-    fn finish<T: Tally>(mut self, ks: &mut [W], cs: &mut [T], es: &mut [u32], islot_shift: u32) -> (usize, u64) {
+    fn finish<T: Tally>(mut self, ks: &mut [W], cs: &mut [T], es: &mut [u32], islot_shift: u32) -> (usize, Vec<(W, u64)>) {
         if self.len > 0 {
             self.emit(ks, cs, islot_shift);
         }
@@ -3664,7 +3733,7 @@ impl<W: Word> Runs<W> {
             self.slot += 1;
         }
         es.copy_from_slice(&self.ends);
-        (self.u, self.clipped)
+        (self.u, self.over)
     }
 }
 
@@ -3698,6 +3767,16 @@ mod tests {
 
     fn got(c: &Counts) -> Vec<(u128, usize)> {
         c.iter().map(|(x, n)| (x.bits(), n as usize)).collect()
+    }
+
+    /// The k-mers of `seqs` seen [`MAX_COUNT`] times or more, with their
+    /// true counts: what [`Counts::overflow`] must hold.
+    fn over_of(seqs: &[&[u8]], k: usize) -> Vec<(u128, u64)> {
+        naive(seqs, k).into_iter().filter(|&(_, n)| n >= MAX_COUNT as usize).map(|(x, n)| (x, n as u64)).collect()
+    }
+
+    fn over_got(o: &Overflow) -> Vec<(u128, u64)> {
+        o.iter().map(|(x, n)| (x.bits(), n)).collect()
     }
 
     fn lcg_seq(n: usize, seed: &mut u64) -> Vec<u8> {
@@ -3867,6 +3946,7 @@ mod tests {
             let total: usize = want.values().sum();
             assert_eq!(want.values().filter(|&&n| n >= 32767).count(), 1);
             let w: Vec<(u128, usize)> = want.iter().map(|(&x, &n)| (x, n.min(32767))).collect();
+            let over = over_of(&refs, k);
             for (rescan, hash) in [(false, None), (false, Some(true)), (true, None)] {
                 let mode = Mode { rescan, hash };
                 let words = if k <= 32 { WordSize::W64 } else { WordSize::W128 };
@@ -3874,6 +3954,7 @@ mod tests {
                 assert!(got(&c) == w, "k={k} rescan={rescan} hash={hash:?}");
                 assert_eq!(c.histogram().get(32767), 1);
                 assert_eq!(c.histogram().instances() as usize, total);
+                assert_eq!(over_got(c.overflow()), over, "k={k} rescan={rescan} hash={hash:?}: true counts");
             }
         }
     }
@@ -4245,6 +4326,8 @@ mod tests {
             let (stub, hidden) = crate::fastk::ktab_paths(p, parts);
             let mut v = vec![std::fs::read(stub).unwrap(), std::fs::read(p.with_extension("hist")).unwrap()];
             v.extend(hidden.iter().map(|h| std::fs::read(h).unwrap()));
+            // the side file of true counts (the poly-A k-mer's)
+            v.push(std::fs::read(crate::over::side_path(p)).unwrap());
             v
         };
         // (k 40, 45 and 64 in 16-byte packed slots, but k64 in wide ones at
@@ -4258,6 +4341,7 @@ mod tests {
                     Ended::Counts(_) => panic!("k={k} mem={mem}: counted in one batch"),
                 };
                 let c = run(Ending::Counts).counts();
+                assert_eq!(c.overflow().get(Kmer::from_bits(0, k)), Some(40 * (1005 - k as u64)), "k={k} mem={mem} hash={hash:?}: poly-A");
                 assert_eq!(&disk(Ending::Disk(None)), c.histogram(), "k={k} mem={mem} hash={hash:?}: no table");
                 for (min_count, parts) in [(1u16, 1usize), (2, 3), (1, 4)] {
                     let tag = format!("k={k} mem={mem} hash={hash:?} -t{min_count} parts={parts}");
@@ -4269,6 +4353,8 @@ mod tests {
                     h.write(&b).unwrap();
                     assert_eq!(&h, c.histogram(), "{tag}");
                     assert!(files(&a, parts) == files(&b, parts), "{tag}");
+                    let tb = crate::Table::open(&b).unwrap();
+                    assert_eq!(tb.overflow().unwrap().as_ref(), Some(c.overflow()), "{tag}: side file");
                 }
             }
         }
@@ -4291,6 +4377,7 @@ mod tests {
         for k in [21usize, 31, 36, 40, 45, 48, 64] {
             let want = clipped(&refs, k);
             let total: usize = naive(&refs, k).values().sum();
+            let over = over_of(&refs, k);
             let w = word_size(k);
             for (mem, hash) in [(64 << 10, None), (64 << 10, Some(true)), (64 << 10, Some(false)), (1 << 20, None)] {
                 let mode = Mode { rescan: false, hash };
@@ -4310,6 +4397,7 @@ mod tests {
                 assert_eq!(c.histogram().distinct() as usize, c.len(), "{tag}");
                 assert_eq!(c.histogram().get(32767), 1, "{tag}");
                 assert_eq!(c.histogram().instances() as usize, total, "{tag}");
+                assert_eq!(over_got(c.overflow()), over, "{tag}: true counts");
                 for &(x, n) in want.iter().step_by(17) {
                     assert_eq!(c.lookup(x) as usize, n, "{tag}");
                     assert_eq!(c.lookup(x ^ 2), want.binary_search_by_key(&(x ^ 2), |p| p.0).map_or(0, |i| want[i].1 as u16), "{tag}");
@@ -4334,6 +4422,7 @@ mod tests {
             assert_eq!(c.iter().next().unwrap().1, 32767);
             assert_eq!(c.histogram().get(32767), 1);
             assert_eq!(c.histogram().instances(), 40000 - k as i64 + 1);
+            assert_eq!(over_got(c.overflow()), [(0u128, 40000 - k as u64 + 1)]);
         }
     }
 }

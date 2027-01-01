@@ -206,7 +206,9 @@ impl KmerList {
 
     /// Writes the list as the table `<prefix>.ktab` (FastK's layout, with
     /// `opts.parts` hidden part files), keeping the k-mers with counts of
-    /// at least `opts.min_count`. Returns the stub's path.
+    /// at least `opts.min_count`. Returns the stub's path. The table has no
+    /// side file of true counts past the cap ([`over`](crate::over)): a
+    /// list read from a table does not carry its side file over.
     pub fn write_table(&self, prefix: impl AsRef<Path>, opts: &TableOptions) -> Result<PathBuf> {
         let prefix = prefix.as_ref();
         with_code!(self.k, C => {

@@ -1076,7 +1076,9 @@ impl OutCtx<'_> {
 /// Every table must be referred to by some expression. Existing outputs
 /// are replaced; an output that is one of the input tables is refused.
 /// The output tables' stubs record the smallest count each expression can
-/// give (Logex does the same). See the [module docs](self) for an example.
+/// give (Logex does the same). The tables' side files of true counts past
+/// the cap ([`over`](crate::over)) are not carried over: the outputs have
+/// none. See the [module docs](self) for an example.
 pub fn combine(assignments: &[Assignment], tables: &[Table], opts: &CombineOptions) -> Result<Vec<Option<Histogram>>> {
     let threads = crate::util::threads_or_default(opts.threads);
     // k-mers decoded as codes of the first table's k (checked to be every

@@ -75,7 +75,9 @@ pub const COUNT: &str = "\
 Counts the k-mers of the input files, together, and writes in FastK's layout:
   PREFIX.hist        the histogram: how many distinct k-mers were seen 1, 2, ... times
   PREFIX.ktab        with --table: every k-mer (seen at least N times) and its count, in
-                     k-mer order, in the hidden part files .PREFIX.ktab.1, ...
+                     k-mer order, in the hidden part files .PREFIX.ktab.1, ...; counts stop at
+                     32767, and the true counts of the k-mers there go to .PREFIX.ktab.over,
+                     which FastK ignores and 'mmkt comp' uses
   PREFIX.prof        with --profile: each input sequence's profile, the count of the k-mer at
                      each of its positions, in .PREFIX.pidx.1, .PREFIX.prof.1, ...
 PREFIX is --out, or else the first input's path without its extension (reads.fq.gz -> reads).

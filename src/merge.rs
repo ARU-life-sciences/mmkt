@@ -128,6 +128,8 @@ pub struct Merged {
 /// its parts and/or `<target>.hist` as `opts` says. For the histogram, the
 /// `.hist` next to each source is read for the instances of k-mers it
 /// clipped: all must have one, or none. Existing outputs are replaced.
+/// The sources' side files of true counts past the cap
+/// ([`over`](crate::over)) are not carried over: the merged table has none.
 pub fn merge(target: impl AsRef<Path>, sources: &[Table], opts: &MergeOptions) -> Result<Merged> {
     let threads = crate::util::threads_or_default(opts.threads);
     let target = target.as_ref();

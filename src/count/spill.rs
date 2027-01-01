@@ -425,8 +425,8 @@ pub(super) fn merge_streams<W: Word>(mut mem: impl Iterator<Item = (W, u64)>, ru
 /// Merges a bucket's k-mers still in memory (`ks`, `cs`, sorted) with its
 /// runs (`runs`, encoded) into `out_k` and `out_c`, summing the counts of a
 /// k-mer and clipping them as `tally` does. Returns the distinct k-mers and
-/// the true total of the clipped counts. `out_k` and `out_c` have room for
-/// every k-mer of every source.
+/// those clipped (`tally` gave a true count) with their true counts, in
+/// order. `out_k` and `out_c` have room for every k-mer of every source.
 pub(super) fn merge<W: Word, T: Copy>(
     ks: &[W],
     cs: &[u32],
@@ -434,13 +434,15 @@ pub(super) fn merge<W: Word, T: Copy>(
     out_k: &mut [W],
     out_c: &mut [T],
     tally: impl Fn(usize) -> (T, u64),
-) -> (usize, u64) {
-    let (mut u, mut clipped) = (0usize, 0u64);
+) -> (usize, Vec<(W, u64)>) {
+    let (mut u, mut clipped) = (0usize, Vec::new());
     merge_with(ks, cs, runs, |m, c| {
         out_k[u] = m;
         let (v, x) = tally(c.min(usize::MAX as u64) as usize);
         out_c[u] = v;
-        clipped += x;
+        if x > 0 {
+            clipped.push((m, x));
+        }
         u += 1;
     });
     (u, clipped)

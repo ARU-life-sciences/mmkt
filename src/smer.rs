@@ -1248,6 +1248,12 @@ impl<C: Code> Scratch<C> {
                 distinct += 1;
                 if c == MAX_COUNT {
                     self.clipped += n;
+                    // its true count, if the table keeps it
+                    if let Some((s, least)) = &mut out
+                        && c >= *least
+                    {
+                        s.over.push((x.to_u128(), n));
+                    }
                 }
                 if let Some((s, least)) = &mut out {
                     if c >= *least {
@@ -1424,11 +1430,13 @@ struct Sorted<C> {
     distinct: u64,
     /// those under it, by first byte (the table's parts are split by all)
     dropped: Vec<u64>,
+    /// the k-mers kept at [`MAX_COUNT`] (codes), with their true counts
+    over: Vec<(u128, u64)>,
 }
 
 impl<C: Code> Sorted<C> {
     fn new() -> Sorted<C> {
-        Sorted { keys: Vec::new(), counts: Vec::new(), bounds: Vec::new(), distinct: 0, dropped: vec![0; 256] }
+        Sorted { keys: Vec::new(), counts: Vec::new(), bounds: Vec::new(), distinct: 0, dropped: vec![0; 256], over: Vec::new() }
     }
 
     /// Emptied, keeping its memory for the next bin (every group's vectors
@@ -1441,6 +1449,7 @@ impl<C: Code> Sorted<C> {
         self.bounds.clear();
         self.distinct = 0;
         self.dropped.iter_mut().for_each(|d| *d = 0);
+        self.over.clear();
     }
 
     /// Notes where the windows of `tb` bits start, the counts all in.
@@ -1782,6 +1791,9 @@ struct TableOut<C> {
     /// the last group's bins' counts' vectors, once in runs, for the next
     /// group's bins
     spare_sorted: std::sync::Arc<Mutex<Vec<Sorted<C>>>>,
+    /// the true counts of the k-mers kept at [`MAX_COUNT`], from the groups
+    /// so far (codes, in no order), for the side file
+    over: Vec<(u128, u64)>,
 }
 
 /// A group's runs, where they go and their pieces in order.
@@ -1919,6 +1931,7 @@ impl<C: Code> TableOut<C> {
             writer: None,
             pending: 0,
             spare_sorted: Default::default(),
+            over: Vec::new(),
         }
     }
 
@@ -1993,7 +2006,7 @@ impl<C: Code> TableOut<C> {
     /// Takes a group of bins' counts, sorted: with `whole` (one group)
     /// written to the table at once, else as a run, window after window
     /// (each window's k-mers in any order).
-    fn add_group(&mut self, sorted: Vec<Sorted<C>>, whole: bool, prefix: &Path) -> Result<()> {
+    fn add_group(&mut self, mut sorted: Vec<Sorted<C>>, whole: bool, prefix: &Path) -> Result<()> {
         let nw = self.windows();
         // where each window starts
         let mut start = vec![0usize; nw + 1];
@@ -2009,10 +2022,11 @@ impl<C: Code> TableOut<C> {
         // k-mer by k-mer does)
         let distinct: u64 = sorted.iter().map(|s| s.distinct).sum();
         self.n += distinct;
-        for s in &sorted {
+        for s in &mut sorted {
             for (t, &x) in self.dropped.iter_mut().zip(&s.dropped) {
                 *t += x;
             }
+            self.over.append(&mut s.over);
         }
         let t0 = std::time::Instant::now();
         let ranges = window_ranges(&start, 4 * rayon::current_num_threads());
@@ -2126,7 +2140,8 @@ impl<C: Code> TableOut<C> {
             .collect();
         let t0 = tick(Ck::AddEncode, t0);
         out.append(&chunks)?;
-        out.finish()?;
+        let entries = out.finish()?;
+        crate::over::Overflow::from_pairs(self.k, std::mem::take(&mut self.over)).write_beside(prefix, self.min_count, entries)?;
         tick(Ck::AddWrite, t0);
         Ok(())
     }
@@ -2275,7 +2290,9 @@ impl<C: Code> TableOut<C> {
         })?;
         let closing = self.runs.take().map(Temp::close_later);
         let t0 = std::time::Instant::now();
-        out.finish()?;
+        let entries = out.finish()?;
+        // the true counts of the k-mers kept at the cap, beside the table
+        crate::over::Overflow::from_pairs(self.k, std::mem::take(&mut self.over)).write_beside(prefix, self.min_count, entries)?;
         tick(Ck::FinFinish, t0);
         Ok(closing)
     }
@@ -2690,7 +2707,8 @@ mod tests {
                 .iter()
                 .enumerate()
         {
-            let fa = reads(&mut seed);
+            // (and a k-mer past the cap, for the side file of true counts)
+            let fa = reads(&mut seed) + &format!(">big\n{}\n", "A".repeat(40_000));
             let (a, b) = (base.join(format!("a{case}")), base.join(format!("b{case}")));
             for d in [&a, &b] {
                 std::fs::create_dir_all(d).unwrap();
@@ -2710,6 +2728,7 @@ mod tests {
             for (x, y) in fa_.iter().zip(&fb) {
                 assert!(x.1 == y.1, "k {k}: {} differs", x.0);
             }
+            assert!(fb.iter().any(|f| f.0 == ".r.ktab.over"), "k {k}: no side file");
             // without a table: the histogram and profiles alone
             let c = base.join(format!("c{case}"));
             std::fs::create_dir_all(&c).unwrap();
