@@ -158,7 +158,7 @@ impl KmerList {
     }
 
     /// Sorts canonical codes and adds up the counts of repeats.
-    fn from_codes(k: usize, mut pairs: Vec<(u128, u16)>) -> KmerList {
+    pub(crate) fn from_codes(k: usize, mut pairs: Vec<(u128, u16)>) -> KmerList {
         pairs.par_sort_unstable_by_key(|p| p.0);
         let (mut codes, mut counts) = (Vec::with_capacity(pairs.len()), Vec::with_capacity(pairs.len()));
         for (x, c) in pairs {

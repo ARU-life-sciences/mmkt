@@ -6,15 +6,20 @@
 //! haplotypes, a haplotype region assembled twice, heterozygous sites, an
 //! N gap, a satellite past the count cap, an empty record and one shorter
 //! than k; judged as two assemblies and as one, on 1 and 3 threads, in one
-//! batch and in pieces. Also: the phase-1 files are the same with and
-//! without the track, and `comp_files_with` hands over the same values.
+//! batch and in pieces; with the counts stopping at the cap and with the
+//! true counts of the k-mers at it (`--recount`, and the table's side
+//! file). Also: the phase-1 files are the same with and without the track,
+//! and `comp_files_with` hands over the same values.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use mmkt::comp::track::{collapse_cutoff, CopyOptions, NO_KMER};
 use mmkt::comp::{comp_files, comp_files_with, open_reads, CompOptions};
-use mmkt::{Counter, TableOptions};
+use mmkt::list::KmerList;
+use mmkt::matrix::KmerSet;
+use mmkt::over::Overflow;
+use mmkt::{Counter, Table, TableOptions};
 
 const K: usize = 21;
 const CAP: u32 = 32767;
@@ -74,14 +79,26 @@ fn kmers(s: &[u8]) -> Vec<Option<u64>> {
 }
 
 fn counts<S: AsRef<[u8]>>(seqs: &[S]) -> HashMap<u64, u32> {
+    counts_to(seqs, CAP)
+}
+
+/// The counts, stopping at `cap`.
+fn counts_to<S: AsRef<[u8]>>(seqs: &[S], cap: u32) -> HashMap<u64, u32> {
     let mut m = HashMap::new();
     for s in seqs {
         for x in kmers(s.as_ref()).into_iter().flatten() {
             *m.entry(x).or_insert(0) += 1;
         }
     }
-    m.values_mut().for_each(|c| *c = (*c).min(CAP));
+    m.values_mut().for_each(|c| *c = (*c).min(cap));
     m
+}
+
+/// `seqs` as a FASTA file of records r0, r1, ...
+fn reads_fasta(path: &Path, seqs: &[Vec<u8>]) {
+    let recs: Vec<(String, Vec<u8>)> = seqs.iter().enumerate().map(|(i, s)| (format!("r{i}"), s.clone())).collect();
+    let recs: Vec<(&str, Vec<u8>)> = recs.iter().map(|(n, s)| (n.as_str(), s.clone())).collect();
+    fasta(path, &recs);
 }
 
 fn fasta(path: &Path, recs: &[(&str, Vec<u8>)]) {
@@ -218,7 +235,10 @@ struct Model {
 }
 
 /// One assembly's windows and segments, as the track defines them.
-fn model(asm: &Asm, reads: &HashMap<u64, u32>, tabs: &[HashMap<u64, u32>], depth: f64, window: usize, min_score: f64, header: &str) -> Model {
+/// The model of the track; `exact` if `reads` holds true counts (none
+/// stops at the cap).
+#[allow(clippy::too_many_arguments)]
+fn model(asm: &Asm, reads: &HashMap<u64, u32>, tabs: &[HashMap<u64, u32>], depth: f64, window: usize, min_score: f64, header: &str, exact: bool) -> Model {
     let t = collapse_cutoff(depth) as f32;
     let mut m = Model {
         windows: format!("{header}\n#seq\tstart\tend\tkmers\tunsupported\tcapped\tcopies\tratio\tge2\tmissing\n"),
@@ -250,7 +270,7 @@ fn model(asm: &Asm, reads: &HashMap<u64, u32>, tabs: &[HashMap<u64, u32>], depth
             for &(copies, ratio, mi, r, _) in chunk.iter().flatten() {
                 n += 1;
                 un += (r == 0) as u64;
-                cap += (r >= CAP) as u64;
+                cap += (!exact && r >= CAP) as u64;
                 twice += (ratio >= 2.) as u64;
                 miss += mi;
                 cs.push(copies);
@@ -275,7 +295,7 @@ fn model(asm: &Asm, reads: &HashMap<u64, u32>, tabs: &[HashMap<u64, u32>], depth
             let score: Vec<i64> = vals
                 .iter()
                 .map(|v| match v {
-                    Some((_, ratio, _, r, a)) if *r > 0 && (if kind == "collapsed" { *ratio >= t } else { *ratio <= 1. / t && *r < CAP && *a >= 2 }) => 1,
+                    Some((_, ratio, _, r, a)) if *r > 0 && (if kind == "collapsed" { *ratio >= t } else { *ratio <= 1. / t && (exact || *r < CAP) && *a >= 2 }) => 1,
                     _ => -1,
                 })
                 .collect();
@@ -321,7 +341,9 @@ fn binned_median(ratios: &[f32]) -> Option<f64> {
     None
 }
 
-fn run(name: &str, two: bool) {
+/// With `truth`, the true counts of the reads' k-mers at the cap, counted
+/// again in the reads (`recount`).
+fn run(name: &str, two: bool, truth: bool) {
     let d = dir(name);
     let (reads, asm1, asm2) = sample();
     let c = Counter::new(K).unwrap().threads(2).count_seqs(&reads).unwrap();
@@ -329,8 +351,16 @@ fn run(name: &str, two: bool) {
     c.write_hist(d.join("reads")).unwrap();
     fasta(&d.join("hap1.fa"), &asm1);
     fasta(&d.join("hap2.fa"), &asm2);
+    let recount = if truth {
+        reads_fasta(&d.join("reads.fa"), &reads);
+        vec![d.join("reads.fa")]
+    } else {
+        Vec::new()
+    };
     let (table, hist) = open_reads(d.join("reads")).unwrap();
-    let rmap = counts(&reads);
+    let at_cap = counts(&reads).values().filter(|&&r| r == CAP).count() as u64;
+    assert!(at_cap > 0);
+    let rmap = if truth { counts_to(&reads, u32::MAX) } else { counts(&reads) };
     let asms: Vec<&Asm> = if two { vec![&asm1, &asm2] } else { vec![&asm1] };
     let tabs: Vec<HashMap<u64, u32>> = asms.iter().map(|a| counts(&a.iter().map(|r| r.1.clone()).collect::<Vec<_>>())).collect();
     let names = ["hap1", "hap2"];
@@ -362,13 +392,14 @@ fn run(name: &str, two: bool) {
     let plain = CompOptions { threads: 2, temp_dir: Some(d.join("tmp")), ..Default::default() };
     comp_files(&table, &hist, &files, d.join("plain"), &plain).unwrap();
     for (threads, batch, window, min_score) in [(1, 1 << 26, 1000, 100.), (3, 1 << 16, 4096, 50.)] {
-        let models: Vec<Model> = asms.iter().map(|a| model(a, &rmap, &tabs, depth, window, min_score, header)).collect();
+        let models: Vec<Model> = asms.iter().map(|a| model(a, &rmap, &tabs, depth, window, min_score, header, truth)).collect();
         let opts = CompOptions {
             threads,
             batch,
             temp_dir: Some(d.join("tmp")),
             copy: Some(CopyOptions { window, depth: Some(depth), min_score, batch }),
             header: Some(header.to_string()),
+            recount: recount.clone(),
             ..Default::default()
         };
         let tag = format!("T{threads}w{window}");
@@ -383,7 +414,7 @@ fn run(name: &str, two: bool) {
             &opts,
             Some(&mut |info, p| {
                 let i = info.assembly;
-                assert_eq!(info.depth, Some(depth), "{tag}: the depth handed over");
+                assert_eq!((info.depth, info.true_counts), (Some(depth), truth), "{tag}: the depth handed over");
                 let e = got.entry((i, p.seq)).or_insert_with(|| (p.name.to_string(), p.seq_len, Vec::new(), Vec::new()));
                 assert_eq!(p.offset, e.2.len(), "{tag}: pieces of {} out of order", p.name);
                 let want: &[u8] = if p.reads.is_empty() { &[] } else { &asms[i][p.seq].1[p.offset..p.offset + p.reads.len() + K - 1] };
@@ -419,6 +450,7 @@ fn run(name: &str, two: bool) {
         // windows, segments, totals
         let t = comp.copy.expect("a track");
         assert_eq!((t.depth, t.cutoff, t.assembled_missing, t.unassembled), (depth, collapse_cutoff(depth), missing_in, unassembled), "{tag}");
+        assert_eq!((t.at_cap, t.true_counts), (at_cap, truth), "{tag}");
         let mut sum_missing = 0.;
         for (i, (n, _)) in files.iter().enumerate() {
             let m = &models[i];
@@ -500,12 +532,17 @@ fn first_diff(a: &str, b: &str) -> String {
 
 #[test]
 fn track_matches_the_model_two_haplotypes() {
-    run("two", true);
+    run("two", true, false);
 }
 
 #[test]
 fn track_matches_the_model_one_assembly() {
-    run("one", false);
+    run("one", false, false);
+}
+
+#[test]
+fn track_matches_the_model_with_true_counts() {
+    run("truth", true, true);
 }
 
 #[test]
@@ -528,6 +565,82 @@ fn capped_counts_are_never_expanded() {
     let s = &t.assemblies[0];
     assert!(s.capped > 90_000, "{s:?}");
     assert_eq!((s.expanded, s.collapsed), (0, 0), "{s:?}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn true_counts_from_recount_and_side_file() {
+    // the 50 bp unit 2,000 times, read 30 times: its k-mers' true counts
+    // are about 60,000, where the table keeps 32,767
+    let d = dir("truth");
+    let mut rng = Rng(5);
+    let (unit, left, right) = (rng.seq(50), rng.seq(2000), rng.seq(2000));
+    let genome = [left, unit.repeat(2000), right].concat();
+    let reads = vec![genome.clone(); 30];
+    let c = Counter::new(K).unwrap().count_seqs(&reads).unwrap();
+    c.write_table(d.join("reads"), &TableOptions::default()).unwrap();
+    c.write_hist(d.join("reads")).unwrap();
+    reads_fasta(&d.join("reads.fa"), &reads);
+    reads_fasta(&d.join("fewer.fa"), &reads[1..]);
+    fasta(&d.join("asm.fa"), &[("ctg", genome.clone())]);
+    let (table, hist) = open_reads(d.join("reads")).unwrap();
+    let asm = [("asm", d.join("asm.fa"))];
+    let copy = CopyOptions { window: 10_000, depth: Some(30.), min_score: 1000., ..Default::default() };
+    let opts = |recount: Vec<PathBuf>| CompOptions { threads: 2, temp_dir: Some(d.join("tmp")), copy: Some(copy.clone()), recount, ..Default::default() };
+    let read = |p: &str| std::fs::read_to_string(d.join(p)).unwrap();
+
+    // counts at the cap: the array's copies are least values
+    let t = comp_files(&table, &hist, &asm, d.join("capped"), &opts(Vec::new())).unwrap().copy.unwrap();
+    assert!(t.at_cap == 50 && !t.true_counts && t.assemblies[0].capped > 90_000, "{t:?}");
+
+    // counted again in the reads: every position at one copy, none capped
+    let t = comp_files(&table, &hist, &asm, d.join("recount"), &opts(vec![d.join("reads.fa")])).unwrap().copy.unwrap();
+    let s = &t.assemblies[0];
+    assert!(t.at_cap == 50 && t.true_counts && s.capped == 0, "{t:?}");
+    assert_eq!((s.collapsed, s.expanded, s.median_ratio), (0, 0, Some(1.)), "{s:?}");
+    assert!(s.missing < 100., "{s:?}");
+    // the array's windows: 1,999 or 2,000 copies a k-mer, none capped
+    let w = read("recount.asm.windows.tsv");
+    let row: Vec<&str> = w.lines().find(|l| l.starts_with("ctg\t10000\t20000\t")).unwrap().split('\t').collect();
+    let copies: f64 = row[6].parse().unwrap();
+    assert!(row[5] == "0" && (1999.0..=2000.0).contains(&copies), "{w}");
+    // the phase-1 files are MerquryFK's whatever the counts
+    assert_eq!(read("recount.qv"), read("capped.qv"));
+
+    // the wrong reads: refused, naming a k-mer
+    let e = comp_files(&table, &hist, &asm, d.join("wrong"), &opts(vec![d.join("fewer.fa")])).unwrap_err().to_string();
+    assert!(e.contains("not the reads the table was made from"), "{e}");
+
+    // the same true counts from the table's side file, with no recount
+    let set = KmerList::from_kmers(K, table.iter().filter(|e| e.1 == CAP as u16).map(|(x, _)| (x, 1))).unwrap();
+    assert_eq!(set.len(), 50);
+    let truth = Counter::new(K).unwrap().threads(2).count_set_exact(KmerSet::List(&set), &[d.join("reads.fa")]).unwrap();
+    assert!(truth.iter().all(|&n| (59_000..61_000).contains(&n)), "{truth:?}");
+    let over = Overflow::new(K, set.iter().zip(&truth).map(|((x, _), &n)| (x, n as u64))).unwrap();
+    over.write_for(&table).unwrap();
+    let side = d.join(".reads.ktab.over");
+    assert!(side.exists());
+    let t = comp_files(&table, &hist, &asm, d.join("side"), &opts(Vec::new())).unwrap().copy.unwrap();
+    assert!(t.true_counts, "{t:?}");
+    for f in ["asm.windows.tsv", "asm.copy.bed", "copy.stats"] {
+        assert_eq!(read(&format!("side.{f}")), read(&format!("recount.{f}")), "{f}");
+    }
+    // a side file that misses one is refused
+    Overflow::new(K, over.iter().skip(1)).unwrap().write_for(&table).unwrap();
+    let e = comp_files(&table, &hist, &asm, d.join("lack"), &opts(Vec::new())).unwrap_err().to_string();
+    assert!(e.contains("lacks 1 of its 50"), "{e}");
+    // and goes with the table: writing the table again takes it away
+    c.write_table(d.join("reads"), &TableOptions::default()).unwrap();
+    assert!(!side.exists());
+    assert!(Table::open(d.join("reads")).unwrap().overflow().unwrap().is_none());
+
+    // the command line: --recount with the track, its files checked
+    let cli = |args: &[&str]| std::process::Command::new(env!("CARGO_BIN_EXE_mmkt")).args(args).current_dir(&d).env("MM_LOG", "quiet").output().unwrap();
+    let o = cli(&["comp", "reads", "asm.fa", "-o", "cli", "--windows", "10k", "--depth", "30", "-T", "2", "--tmp", "tmp", "--recount", "reads.fa"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(read("cli.asm.windows.tsv").lines().skip(1).collect::<Vec<_>>(), read("recount.asm.windows.tsv").lines().collect::<Vec<_>>());
+    assert!(!cli(&["comp", "reads", "asm.fa", "-o", "cli2", "--recount", "reads.fa"]).status.success());
+    assert!(!cli(&["comp", "reads", "asm.fa", "-o", "cli2", "--windows", "10k", "--recount", "nosuch.fa"]).status.success());
     let _ = std::fs::remove_dir_all(&d);
 }
 

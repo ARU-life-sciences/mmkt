@@ -76,9 +76,13 @@
 //!
 //! Counts in a FastK table stop at 32,767, so `r / c` is too low for
 //! k-mers past about 32,767 / c copies (some 1,000 at 30x): the `capped`
-//! column counts the positions at the cap. Expect copy numbers to be right
-//! in rank but 15-29% off in value (read-depth biases in repeats), and the
-//! collapse cut-off to see a doubling at depth 15 and above.
+//! column counts the positions at the cap. With the true counts of the
+//! reads' k-mers at the cap (from [`CompOptions::recount`](super::CompOptions::recount),
+//! one more pass over the reads for a few thousand k-mers, or the table's
+//! side file, [`over`](crate::over)), there are none: rDNA, satellites and
+//! organelle DNA get their copies. Expect copy numbers to be right in rank
+//! but 15-29% off in value (read-depth biases in repeats), and the collapse
+//! cut-off to see a doubling at depth 15 and above.
 //!
 //! ```
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -140,7 +144,8 @@ use rayon::prelude::*;
 
 use super::segments::Segmenter;
 use crate::profile::profile_arena;
-use crate::{Error, Histogram, Result, Sequences, Table, MAX_COUNT};
+use crate::over::Overflow;
+use crate::{Error, Histogram, Kmer, Result, Sequences, Table, MAX_COUNT};
 
 /// The value of [`TrackPiece::reads`] and [`TrackPiece::asm`] at a
 /// position with no k-mer: a base other than a/c/g/t in its k bases.
@@ -161,7 +166,8 @@ pub struct TrackPiece<'a> {
     /// The k-mer position of the piece's first, from 0 in the sequence.
     pub offset: usize,
     /// At each position `offset + i`: the k-mer's count in the reads (0 if
-    /// not there, at most 32,767), or [`NO_KMER`].
+    /// not there; at most 32,767 unless [`TrackInfo::true_counts`](super::TrackInfo::true_counts)),
+    /// or [`NO_KMER`].
     pub reads: &'a [u32],
     /// At each position: the k-mer's count in each assembly (each at most
     /// 32,767), summed, at least 1; or [`NO_KMER`].
@@ -368,8 +374,9 @@ pub struct CopySummary {
     pub kmers: u64,
     /// Those whose k-mer is not in the reads.
     pub unsupported: u64,
-    /// Those whose k-mer's read count is at the cap (32,767): their copies
-    /// are underestimated.
+    /// Those whose k-mer's read count is at the cap (32,767), a least
+    /// value: their copies are underestimated. None with true counts
+    /// ([`CopyTrack::true_counts`]).
     pub capped: u64,
     /// The median ratio `x` over the positions, to 0.01 (the higher middle
     /// value; 20 for 20 or more), or `None` with no positions. About 1, or
@@ -411,6 +418,13 @@ pub struct CopyTrack {
     /// Copies of the read k-mers in no assembly: the sum of `K_r` over them
     /// (Merfin's missing k-mers, read errors aside).
     pub unassembled: u64,
+    /// The reads' k-mers at the cap (32,767) in their table.
+    pub at_cap: u64,
+    /// Whether their true counts were used (or there were none), from
+    /// [`CompOptions::recount`](super::CompOptions::recount) or the table's
+    /// side file; otherwise their copies, and the missing copies, are least
+    /// values.
+    pub true_counts: bool,
 }
 
 impl CopyTrack {
@@ -469,14 +483,15 @@ struct Piece {
 
 /// Every sequence of the file at `path` as [`TrackPiece`]s, in order: the
 /// read counts from `ar` (the assemblies' k-mers in the reads, with their
-/// read counts), the copies from `ac` (those in two or more copies, with
-/// them; 1 for the others). Profiles about `batch` bases at a time on
-/// `pool`; `each` runs on the calling thread. Returns the number of
-/// sequences.
+/// read counts; those at the cap from `over` when given), the copies from
+/// `ac` (those in two or more copies, with them; 1 for the others).
+/// Profiles about `batch` bases at a time on `pool`; `each` runs on the
+/// calling thread. Returns the number of sequences.
 pub(crate) fn walk(
     path: &Path,
     k: usize,
     (ar, ac): (&Table, &Table),
+    over: Option<&Overflow>,
     batch: usize,
     pool: &rayon::ThreadPool,
     each: &mut dyn FnMut(&TrackPiece) -> Result<()>,
@@ -508,26 +523,28 @@ pub(crate) fn walk(
             seqs.push(&bases[off..off + len + k - 1]);
             off += len;
             if seqs.total_bases() >= batch {
-                run_batch(&seqs, &pieces, k, (ar, ac), pool, &mut bufs, each)?;
+                run_batch(&seqs, &pieces, k, (ar, ac), over, pool, &mut bufs, each)?;
                 seqs = Sequences::new();
                 pieces.clear();
             }
         }
     }
     if !pieces.is_empty() {
-        run_batch(&seqs, &pieces, k, (ar, ac), pool, &mut bufs, each)?;
+        run_batch(&seqs, &pieces, k, (ar, ac), over, pool, &mut bufs, each)?;
     }
     progress.finish();
     Ok(nseq as u64)
 }
 
-/// Profiles a batch against the tables and hands its pieces to `each`, in
-/// pieces of at most 16M positions.
+/// Profiles a batch against the tables (counts at the cap from `over`) and
+/// hands its pieces to `each`, in pieces of at most 16M positions.
+#[allow(clippy::too_many_arguments)]
 fn run_batch(
     seqs: &Sequences,
     pieces: &[Piece],
     k: usize,
     (ar, ac): (&Table, &Table),
+    over: Option<&Overflow>,
     pool: &rayon::ThreadPool,
     (reads, asm): &mut (Vec<u32>, Vec<u32>),
     each: &mut dyn FnMut(&TrackPiece) -> Result<()>,
@@ -556,6 +573,13 @@ fn run_batch(
                         run = if ACGT[arena[at + i + k - 1] as usize] { run + 1 } else { 0 };
                         if run >= k {
                             *r = rp[at + i] as u32;
+                            if *r == MAX_COUNT as u32
+                                && let Some(o) = over
+                                && let Ok(y) = Kmer::from_bytes(&arena[at + i..at + i + k])
+                            {
+                                // (below NO_KMER)
+                                *r = o.get_bits(y.canonical().bits()).map_or(*r, |n| n.min(NO_KMER as u64 - 1) as u32);
+                            }
                             *x = (cp[at + i] as u32).max(1);
                         } else {
                             (*r, *x) = (NO_KMER, NO_KMER);
@@ -607,9 +631,12 @@ pub(crate) struct CopyWriter<'w> {
     window: usize,
     min_score: f64,
     cutoff: f32,
-    /// `r / c` and `round(r / c)` by count
+    /// `r / c` and `round(r / c)` by count, to the cap
     copies: Vec<f32>,
     rounded: Vec<u32>,
+    depth: f64,
+    /// whether counts are true counts, past the cap
+    exact: bool,
     windows: (&'w mut dyn Write, &'w Path),
     bed: (&'w mut dyn Write, &'w Path),
     cur: Option<Current>,
@@ -619,11 +646,14 @@ pub(crate) struct CopyWriter<'w> {
 
 impl<'w> CopyWriter<'w> {
     /// A writer for assembly `name` at one-copy depth `depth`, writing the
-    /// header lines (after `header`, a provenance line, if given).
+    /// header lines (after `header`, a provenance line, if given); `exact`
+    /// if the pieces' read counts are true counts.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         name: &str,
         k: usize,
         depth: f64,
+        exact: bool,
         opts: &CopyOptions,
         header: Option<&str>,
         windows: (&'w mut dyn Write, &'w Path),
@@ -645,6 +675,8 @@ impl<'w> CopyWriter<'w> {
             cutoff: collapse_cutoff(depth) as f32,
             copies: (0..=MAX_COUNT as u32).map(|r| (r as f64 / depth) as f32).collect(),
             rounded: copies_rounded(depth),
+            depth,
+            exact,
             windows,
             bed,
             cur: None,
@@ -674,13 +706,18 @@ impl<'w> CopyWriter<'w> {
                 (-1., -1., [0.; 4])
             } else {
                 let w = &mut cur.win;
-                let (r, a) = (r.min(MAX_COUNT as u32), a.max(1));
-                let copies = self.copies[r as usize];
+                let a = a.max(1);
+                let (copies, rounded) = match self.copies.get(r as usize) {
+                    Some(&c) => (c, self.rounded[r as usize]),
+                    // a true count past the cap
+                    None => ((r as f64 / self.depth) as f32, (r as f64 / self.depth).round() as u32),
+                };
                 let ratio = copies / a as f32;
-                let miss = self.rounded[r as usize].saturating_sub(a) as f64 / a as f64;
+                let miss = rounded.saturating_sub(a) as f64 / a as f64;
+                let capped = !self.exact && r >= MAX_COUNT as u32;
                 w.kmers += 1;
                 w.unsupported += (r == 0) as u64;
-                w.capped += (r >= MAX_COUNT as u32) as u64;
+                w.capped += capped as u64;
                 w.twice += (ratio >= 2.) as u64;
                 w.missing += miss;
                 w.copies.push(copies);
@@ -688,8 +725,8 @@ impl<'w> CopyWriter<'w> {
                 self.ratio_bins[((ratio * 100.) as usize).min(RATIO_BINS - 1)] += 1;
                 let col = if r > 0 && ratio >= hi { 1. } else { -1. };
                 // held twice or more (a k-mer held once is never expanded),
-                // its count below the cap (a count at the cap is a least value)
-                let exp = if r > 0 && r < MAX_COUNT as u32 && a >= 2 && ratio <= lo { 1. } else { -1. };
+                // its count not at the cap (a count at the cap is a least value)
+                let exp = if r > 0 && !capped && a >= 2 && ratio <= lo { 1. } else { -1. };
                 self.sum.off += (col > 0. || exp > 0.) as u64;
                 (col, exp, [1., copies as f64, a as f64, miss])
             };

@@ -429,7 +429,14 @@ const PIECE: usize = 1 << 16;
 /// The counts of `set`'s k-mers in sequence files, in the set's order:
 /// [`Counter::count_set`](crate::Counter::count_set).
 pub(crate) fn count_in_files<P: AsRef<Path>>(set: KmerSet, paths: &[P], opts: &crate::ReadOptions, pool: &rayon::ThreadPool) -> Result<Vec<u16>> {
-    with_code!(set.k(), C => count_in::<C, P>(set, paths, opts, pool, READ_BATCH, PIECE))
+    let cs = with_code!(set.k(), C => count_in::<C, P>(set, paths, opts, pool, READ_BATCH, PIECE, MAX_COUNT as u32))?;
+    Ok(cs.into_iter().map(|c| c as u16).collect())
+}
+
+/// The counts of `set`'s k-mers in sequence files, in the set's order,
+/// with no cap: [`Counter::count_set_exact`](crate::Counter::count_set_exact).
+pub(crate) fn count_in_files_exact<P: AsRef<Path>>(set: KmerSet, paths: &[P], opts: &crate::ReadOptions, pool: &rayon::ThreadPool) -> Result<Vec<u32>> {
+    with_code!(set.k(), C => count_in::<C, P>(set, paths, opts, pool, READ_BATCH, PIECE, u32::MAX))
 }
 
 /// The counts of `set`'s k-mers in sequences held in memory, in the set's
@@ -453,7 +460,7 @@ where
     S: AsRef<[u8]>,
 {
     let mut seqs = seqs.into_iter();
-    with_code!(set.k(), C => count_with::<C>(set, piece, |work| {
+    let cs = with_code!(set.k(), C => count_with::<C>(set, piece, MAX_COUNT as u32, |work| {
         let mut held: Vec<S> = Vec::new();
         loop {
             let mut bases = 0;
@@ -472,14 +479,17 @@ where
             drop(refs);
             held.clear();
         }
-    }))
+    }))?;
+    Ok(cs.into_iter().map(|c| c as u16).collect())
 }
 
 /// [`count_in_files`], `C` holding the set's k-mers, the files read in
-/// batches of about `batch` bases, looked up in pieces of `piece`.
-fn count_in<C: Code, P: AsRef<Path>>(set: KmerSet, paths: &[P], opts: &crate::ReadOptions, pool: &rayon::ThreadPool, batch: usize, piece: usize) -> Result<Vec<u16>> {
+/// batches of about `batch` bases, looked up in pieces of `piece`, counts
+/// stopping at `cap`.
+#[allow(clippy::too_many_arguments)]
+fn count_in<C: Code, P: AsRef<Path>>(set: KmerSet, paths: &[P], opts: &crate::ReadOptions, pool: &rayon::ThreadPool, batch: usize, piece: usize, cap: u32) -> Result<Vec<u32>> {
     let k = set.k();
-    count_with::<C>(set, piece, |work| {
+    count_with::<C>(set, piece, cap, |work| {
         // a record cut at a batch's end goes on in the next with its last
         // k - 1 bases again: every k-mer is in one batch
         fn all(s: &Sequences) -> Vec<&[u8]> {
@@ -497,16 +507,15 @@ fn count_in<C: Code, P: AsRef<Path>>(set: KmerSet, paths: &[P], opts: &crate::Re
 }
 
 /// The counts of `set`'s k-mers in the sequences `feed` hands to the
-/// `work` it is given (on the pool it installs). Each sequence is looked
-/// up in pieces of `piece` bases and the k - 1 after, so every k-mer is in
-/// one piece.
-fn count_with<C: Code>(set: KmerSet, piece: usize, feed: impl FnOnce(&WorkFn) -> Result<()>) -> Result<Vec<u16>> {
+/// `work` it is given (on the pool it installs), stopping at `cap`. Each
+/// sequence is looked up in pieces of `piece` bases and the k - 1 after, so
+/// every k-mer is in one piece.
+fn count_with<C: Code>(set: KmerSet, piece: usize, cap: u32, feed: impl FnOnce(&WorkFn) -> Result<()>) -> Result<Vec<u32>> {
     let k = set.k();
     let mut codes = Vec::new();
     set.codes::<C>(0, set.span(), &mut codes);
     let index = SetIndex::new(&codes)?;
     let counts: Vec<AtomicU32> = (0..codes.len()).map(|_| AtomicU32::new(0)).collect();
-    let cap = MAX_COUNT as u32;
     // every k-mer of the sequences, as counting reads them, looked up in the
     // set (a count stops a little past the cap: a few threads may pass the
     // check at once)
@@ -534,7 +543,7 @@ fn count_with<C: Code>(set: KmerSet, piece: usize, feed: impl FnOnce(&WorkFn) ->
         });
     };
     feed(&work)?;
-    Ok(counts.into_iter().map(|c| c.into_inner().min(cap) as u16).collect())
+    Ok(counts.into_iter().map(|c| c.into_inner().min(cap)).collect())
 }
 
 /// What [`count_with`] hands its feed: looks up the k-mers of sequences.
@@ -665,8 +674,8 @@ mod tests {
             assert!(want.iter().filter(|&&c| c > 1).count() > 10, "k {k}");
             // records cut between batches, and sequences into pieces
             for (batch, piece) in [(READ_BATCH, PIECE), (5000, 100), (150, 7), (5000, 1)] {
-                let got = with_code!(k, C => count_in::<C, _>(KmerSet::List(&list), &[&path], &opts, &pool, batch, piece)).unwrap();
-                assert_eq!(got, want, "k {k}, batches of {batch}, pieces of {piece}");
+                let got = with_code!(k, C => count_in::<C, _>(KmerSet::List(&list), &[&path], &opts, &pool, batch, piece, MAX_COUNT as u32)).unwrap();
+                assert!(got.iter().map(|&c| c as u16).eq(want.iter().copied()), "k {k}, batches of {batch}, pieces of {piece}");
             }
             // the same sequences held in memory, whole and in pieces
             assert_eq!(count_in_seqs(KmerSet::List(&list), &set, &pool).unwrap(), want, "k {k}, in memory");
@@ -678,12 +687,12 @@ mod tests {
             }
             let seqs: Vec<&[u8]> = set.iter().map(|s| s.as_bytes()).collect();
             for piece in [1, 13, 500] {
-                let got = with_code!(k, C => count_with::<C>(KmerSet::List(&list), piece, |work| {
+                let got = with_code!(k, C => count_with::<C>(KmerSet::List(&list), piece, MAX_COUNT as u32, |work| {
                     pool.install(|| work(&seqs));
                     Ok(())
                 }))
                 .unwrap();
-                assert_eq!(got, want, "k {k}, in memory, pieces of {piece}");
+                assert!(got.iter().map(|&c| c as u16).eq(want.iter().copied()), "k {k}, in memory, pieces of {piece}");
             }
         }
         std::fs::remove_dir_all(&d).unwrap();

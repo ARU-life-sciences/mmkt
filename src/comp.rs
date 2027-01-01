@@ -92,8 +92,11 @@ use rayon::prelude::*;
 use crate::fastk::ktab::{Chunk, KtabStream, Stream, TempTable};
 use crate::fastk::{split_name, FastkTable};
 use crate::kmer::{for_each_canonical, with_code, Code};
+use crate::list::KmerList;
+use crate::matrix::KmerSet;
+use crate::over::Overflow;
 use crate::runlog::{detail, Progress, Unit};
-use crate::{Counter, Error, Histogram, Result, Table, TableOptions, MAX_COUNT};
+use crate::{Counter, Error, Histogram, Kmer, Result, Table, TableOptions, MAX_COUNT};
 
 pub mod organelle;
 pub mod segments;
@@ -126,11 +129,19 @@ pub struct CompOptions {
     /// A line the track's text files start with (`mmkt comp` gives its
     /// provenance line, `#mm {...}`); MerquryFK's files never have one.
     pub header: Option<String>,
+    /// Read files to count the reads' k-mers at the cap (32,767) again in,
+    /// for the copy-number track: the files the reads' table was made from
+    /// (FASTA, FASTQ, SAM/BAM as [`Counter::count_set_exact`] reads them),
+    /// checked on some 2,000 solid k-mers below the cap, which must get the
+    /// table's counts. Empty (the default): the true counts in the reads
+    /// table's side file ([`Table::overflow`]) if it has one, else counts
+    /// that stop at the cap. MerquryFK's files never change.
+    pub recount: Vec<PathBuf>,
 }
 
 impl Default for CompOptions {
     fn default() -> Self {
-        CompOptions { threads: 0, memory: 0, temp_dir: None, batch: 1 << 26, copy: None, header: None }
+        CompOptions { threads: 0, memory: 0, temp_dir: None, batch: 1 << 26, copy: None, header: None, recount: Vec::new() }
     }
 }
 
@@ -316,6 +327,11 @@ pub struct TrackInfo {
     /// 2 for both haplotypes of a diploid, else 1. `depth` times this is
     /// the read count of a k-mer on every haplotype, the nuclear depth.
     pub haplotypes: usize,
+    /// Whether the pieces' read counts are all true counts: past the cap
+    /// (32,767) where the reads' table holds k-mers at it, from
+    /// [`CompOptions::recount`] or the table's side file, or the table
+    /// holds none. Otherwise a count of 32,767 is a least value.
+    pub true_counts: bool,
 }
 
 /// The function [`comp_files_with`] hands the copy-number track to: what
@@ -503,10 +519,28 @@ fn run<C: Code>(
         }
         None => None,
     };
-    let m = pool.install(|| merge::<C>(reads.as_fastk(), &asms, solid, pool.current_num_threads(), streams.as_mut().map(|(r, c)| (r, c)), rounded.as_deref()))?;
+    let check_every = if track.tables.is_some() { (solid_kmers / CHECK_KMERS).max(1) } else { 0 };
+    let mut m = pool.install(|| merge::<C>(reads.as_fastk(), &asms, solid, pool.current_num_threads(), streams.as_mut().map(|(r, c)| (r, c)), rounded.as_deref(), check_every))?;
     if let Some((r, c)) = streams {
         r.finish()?;
         c.finish()?;
+    }
+    // the true counts of the reads' k-mers at the cap, for the track, and
+    // the copies missing that they change
+    let (capped, check) = (std::mem::take(&mut m.capped), std::mem::take(&mut m.check));
+    let over = if track.tables.is_some() { true_counts::<C>(reads, &capped, &check, opts, pool.current_num_threads())? } else { None };
+    let exact = capped.is_empty() || over.is_some();
+    if let (Some(o), Some((_, depth, _))) = (&over, track.copy) {
+        let old = (MAX_COUNT as f64 / depth).round() as u64;
+        for &(x, a) in &capped {
+            let new = (o.get_bits(x.to_u128()).unwrap_or(MAX_COUNT as u64) as f64 / depth).round() as u64;
+            let a = a as u64;
+            if a == 0 {
+                m.unassembled = m.unassembled + new - old;
+            } else {
+                m.missing_in = m.missing_in + new.saturating_sub(a) - old.saturating_sub(a);
+            }
+        }
     }
     let n = names.len();
     let mut out = Comp {
@@ -562,19 +596,19 @@ fn run<C: Code>(
         let mut summaries = Vec::with_capacity(n);
         for (i, name) in names.iter().enumerate() {
             detail!("the copy-number track of {name}");
-            let (each, info) = (&mut track.each, TrackInfo { assembly: i, depth: track.depth, haplotypes: track.haplotypes });
+            let (each, info) = (&mut track.each, TrackInfo { assembly: i, depth: track.depth, haplotypes: track.haplotypes, true_counts: exact });
             let mut hand = |p: &TrackPiece| match each {
                 Some(f) => f(&info, p),
                 None => Ok(()),
             };
             let Some((co, depth, _)) = track.copy else {
-                track::walk(paths[i], k, (&ar, &ac), track.batch, pool, &mut hand)?;
+                track::walk(paths[i], k, (&ar, &ac), over.as_ref(), track.batch, pool, &mut hand)?;
                 continue;
             };
             let (wp, bp) = (with_suffix(prefix, &format!(".{name}.windows.tsv")), with_suffix(prefix, &format!(".{name}.copy.bed")));
             let (mut ww, mut bw) = (create(&wp)?, create(&bp)?);
-            let mut cw = CopyWriter::new(name, k, depth, co, opts.header.as_deref(), (&mut ww, &wp), (&mut bw, &bp))?;
-            track::walk(paths[i], k, (&ar, &ac), track.batch, pool, &mut |p| {
+            let mut cw = CopyWriter::new(name, k, depth, exact, co, opts.header.as_deref(), (&mut ww, &wp), (&mut bw, &bp))?;
+            track::walk(paths[i], k, (&ar, &ac), over.as_ref(), track.batch, pool, &mut |p| {
                 cw.piece(p)?;
                 hand(p)
             })?;
@@ -583,7 +617,16 @@ fn run<C: Code>(
             finish(bw, &bp)?;
         }
         if let Some((_, depth, haplotypes)) = track.copy {
-            let t = CopyTrack { depth, haplotypes, cutoff: track::collapse_cutoff(depth), assemblies: summaries, assembled_missing: missing_in, unassembled };
+            let t = CopyTrack {
+                depth,
+                haplotypes,
+                cutoff: track::collapse_cutoff(depth),
+                assemblies: summaries,
+                assembled_missing: missing_in,
+                unassembled,
+                at_cap: capped.len() as u64,
+                true_counts: exact,
+            };
             write_file(&with_suffix(prefix, ".copy.stats"), |w| {
                 if let Some(h) = &opts.header {
                     writeln!(w, "{}", h.trim_end())?;
@@ -771,7 +814,9 @@ impl Spectrum {
 /// copy-number spectrum, the solid k-mers found and the distinct k-mers;
 /// per assembly its k-mers not in the reads, in order; with two, the
 /// assembly spectrum; for the copy-number track, the copies missing from
-/// the assemblies of the k-mers they have and of those they lack.
+/// the assemblies of the k-mers they have and of those they lack, the
+/// reads' k-mers at the cap with their copies in the assemblies, and some
+/// solid k-mers below it with their read counts (to check a recount on).
 struct Merged<C> {
     cn: Vec<Vec<Spectrum>>,
     found: Vec<u64>,
@@ -780,6 +825,8 @@ struct Merged<C> {
     asm: Vec<Spectrum>,
     missing_in: u64,
     unassembled: u64,
+    capped: Vec<(C, u32)>,
+    check: Vec<(C, u16)>,
 }
 
 impl<C: Code> Merged<C> {
@@ -793,6 +840,8 @@ impl<C: Code> Merged<C> {
             asm: if n == 2 { vec![Spectrum::new(); 7] } else { Vec::new() },
             missing_in: 0,
             unassembled: 0,
+            capped: Vec::new(),
+            check: Vec::new(),
         }
     }
 
@@ -879,6 +928,8 @@ impl<C: Code> Merged<C> {
         }
         self.missing_in += o.missing_in;
         self.unassembled += o.unassembled;
+        self.capped.extend(o.capped);
+        self.check.extend(o.check);
     }
 }
 
@@ -920,7 +971,9 @@ fn unit_bounds<C: Code>(fx: &[&FastkTable], units: usize) -> Vec<Vec<u64>> {
 /// GB on a network file system). With `out`, writes the assemblies' k-mers
 /// in the reads with their read counts to the first table, and those in two
 /// or more copies with their copies (summed) to the second, a wave of
-/// ranges at a time.
+/// ranges at a time; and keeps the reads' k-mers at the cap, and one in
+/// about `check_every` of the solid ones below it ([`picked`]).
+#[allow(clippy::too_many_arguments)]
 fn merge<C: Code>(
     reads: &FastkTable,
     asms: &[&FastkTable],
@@ -928,6 +981,7 @@ fn merge<C: Code>(
     threads: usize,
     mut out: Option<(&mut KtabStream, &mut KtabStream)>,
     rounded: Option<&[u32]>,
+    check_every: u64,
 ) -> Result<Merged<C>> {
     let mut tabs = vec![reads];
     tabs.extend_from_slice(asms);
@@ -964,6 +1018,11 @@ fn merge<C: Code>(
                         if a >= 2 {
                             ec.put(x, a.min(MAX_COUNT as u32) as u16, &mut cb, &mut cr);
                         }
+                        if cs[0] == MAX_COUNT {
+                            acc.capped.push((x, a));
+                        } else if cs[0] as u32 >= solid && picked(x, check_every) {
+                            acc.check.push((x, cs[0]));
+                        }
                     }
                 });
                 progress.add((to[0] - from[0]) * eb);
@@ -983,6 +1042,86 @@ fn merge<C: Code>(
     }
     progress.finish();
     Ok(all)
+}
+
+/// Solid k-mers below the cap a recount is checked on (about as many).
+const CHECK_KMERS: u64 = 2000;
+
+/// Whether `x` is one of the k-mers kept one in `every` (0: none), by a
+/// hash of its code, so the same whatever the ranges.
+#[inline]
+fn picked<C: Code>(x: C, every: u64) -> bool {
+    let fmix = |mut h: u64| {
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        h ^ (h >> 33)
+    };
+    let v = x.to_u128();
+    every > 0 && fmix(v as u64 ^ fmix((v >> 64) as u64)).is_multiple_of(every)
+}
+
+/// The true counts of the reads' k-mers at the cap (`capped`, with their
+/// copies): counted again in [`CompOptions::recount`], which must give
+/// `check`'s k-mers (solid, below the cap) their table counts and `capped`'s
+/// at least the cap; else from the reads table's side file, which must hold
+/// them all; `None` with neither, or with no k-mer at the cap.
+fn true_counts<C: Code>(reads: &Table, capped: &[(C, u32)], check: &[(C, u16)], opts: &CompOptions, threads: usize) -> Result<Option<Overflow>> {
+    let k = reads.k();
+    if capped.is_empty() {
+        return Ok(None);
+    }
+    if opts.recount.is_empty() {
+        let Some(o) = reads.overflow()? else {
+            detail!(
+                "{} read k-mers at the cap (32,767): their copies in the track are least values; give the read files with --recount for their true counts",
+                capped.len()
+            );
+            return Ok(None);
+        };
+        let lack = capped.iter().filter(|(x, _)| o.get_bits(x.to_u128()).is_none()).count();
+        if lack > 0 {
+            return Err(Error::Invalid(format!(
+                "the reads table's side file of true counts lacks {lack} of its {} k-mers at the cap: count the table again, or give its reads with --recount",
+                capped.len()
+            )));
+        }
+        detail!("true counts of the {} read k-mers at the cap from the table's side file", capped.len());
+        return Ok(Some(o));
+    }
+    detail!("counting the {} read k-mers at the cap again in the reads, with {} below it to check the files", capped.len(), check.len());
+    let pairs = capped.iter().map(|&(x, _)| (x.to_u128(), 1)).chain(check.iter().map(|&(x, _)| (x.to_u128(), 1))).collect();
+    let list = KmerList::from_codes(k, pairs);
+    let counts = Counter::new(k)?.threads(threads).count_set_exact(KmerSet::List(&list), &opts.recount)?;
+    let codes: Vec<u128> = list.iter().map(|(x, _)| x.bits()).collect();
+    let at = |x: C| counts[codes.binary_search(&x.to_u128()).expect("a k-mer of the set")];
+    let mut bad = check.iter().map(|&(x, r)| (x, r as u32, false)).chain(capped.iter().map(|&(x, _)| (x, MAX_COUNT as u32, true))).filter(|&(x, r, cap)| {
+        let n = at(x);
+        if cap { n < r } else { n != r }
+    });
+    if let Some((x, r, cap)) = bad.next() {
+        let more = bad.count();
+        return Err(Error::Invalid(format!(
+            "the --recount files are not the reads the table was made from: {} of the {} k-mers checked have other counts in them (e.g. {}: {}{r} in the table, {} in the files)",
+            more + 1,
+            check.len() + capped.len(),
+            Kmer::of_code(x, k),
+            if cap { "at least " } else { "" },
+            at(x)
+        )));
+    }
+    let o = Overflow::from_pairs(k, capped.iter().map(|&(x, _)| (x.to_u128(), at(x) as u64)).collect());
+    let mut ns: Vec<u64> = o.iter().map(|(_, n)| n).collect();
+    ns.sort_unstable();
+    detail!(
+        "true counts of the {} read k-mers at the cap: median {}, highest {} ({} k-mers below the cap agree with the table)",
+        ns.len(),
+        ns[(ns.len() - 1) / 2],
+        ns[ns.len() - 1],
+        check.len()
+    );
+    Ok(Some(o))
 }
 
 /// The ranges of k-mer space the depth of one copy is sampled from: 64,

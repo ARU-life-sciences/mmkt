@@ -562,8 +562,9 @@ pub struct SequenceDepth {
     pub len: usize,
     /// Its k-mer positions with a k-mer.
     pub kmers: u64,
-    /// Their median read count (the lower middle of an even number; counts
-    /// past [`MAX_COUNT`] as it), if any.
+    /// Their median read count (the lower middle of an even number; past
+    /// [`MAX_COUNT`] only with true counts, [`TrackInfo::true_counts`](super::TrackInfo::true_counts)),
+    /// if any.
     pub median: Option<u32>,
     /// Of its positions, those whose k-mer is an organelle's.
     pub organelle_kmers: u64,
@@ -656,25 +657,31 @@ impl OrganelleDepth {
 }
 
 /// The counts of one sequence's positions, for their median: one slot per
-/// count to [`MAX_COUNT`], cleared slot by slot for reuse.
+/// count to [`MAX_COUNT`], cleared slot by slot for reuse, and the true
+/// counts past it as they are.
 struct Median {
     counts: Vec<u64>,
     touched: Vec<u16>,
+    past: Vec<u32>,
     n: u64,
 }
 
 impl Median {
     fn new() -> Median {
-        Median { counts: vec![0; MAX_COUNT as usize + 1], touched: Vec::new(), n: 0 }
+        Median { counts: vec![0; MAX_COUNT as usize + 1], touched: Vec::new(), past: Vec::new(), n: 0 }
     }
 
     fn add(&mut self, r: u32) {
-        let r = r.min(MAX_COUNT as u32) as usize;
+        self.n += 1;
+        if r > MAX_COUNT as u32 {
+            self.past.push(r);
+            return;
+        }
+        let r = r as usize;
         if self.counts[r] == 0 {
             self.touched.push(r as u16);
         }
         self.counts[r] += 1;
-        self.n += 1;
     }
 
     fn median(&mut self) -> Option<u32> {
@@ -690,7 +697,8 @@ impl Median {
                 return Some(c as u32);
             }
         }
-        unreachable!("the counts add up to n")
+        let i = (target - seen) as usize;
+        Some(*self.past.select_nth_unstable(i).1)
     }
 
     fn clear(&mut self) {
@@ -698,6 +706,7 @@ impl Median {
             self.counts[c as usize] = 0;
         }
         self.touched.clear();
+        self.past.clear();
         self.n = 0;
     }
 }

@@ -62,8 +62,6 @@ pub(crate) fn ktab_paths(prefix: &Path, parts: usize) -> (PathBuf, Vec<PathBuf>)
     (stub, hidden)
 }
 
-/// Removes hidden part files `.<root>.<ext>.N` for every `N > keep`, left
-/// over from an earlier run with more parts.
 /// Writes `bytes` to `path` atomically: to a temporary name in the same
 /// directory, then renamed over `path`, so readers see the old file or the
 /// whole new one, never a partial one.
@@ -142,7 +140,16 @@ pub(crate) fn check_output_dir(path: &Path) -> crate::Result<()> {
     }
 }
 
+/// Removes hidden part files `.<root>.<ext>.N` for every `N > keep`, left
+/// over from an earlier run with more parts, and for a table its side file
+/// of true counts (`.<root>.ktab.over`), which the new table writes anew if
+/// it has one.
 pub(crate) fn remove_stale_parts(prefix: &Path, ext: &str, keep: usize) {
+    if ext == "ktab" {
+        // a table's side file of true counts holds for the table it was
+        // written with (crate::over)
+        let _ = crate::over::remove_side(prefix);
+    }
     let (dir, root) = split_name(prefix, ext);
     let lead = format!(".{root}.{ext}.");
     if let Ok(rd) = std::fs::read_dir(&dir) {

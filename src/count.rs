@@ -322,6 +322,38 @@ impl Counter {
         crate::matrix::count_in_files(set, paths, &self.read_options(), &pool)
     }
 
+    /// [`count_set`](Counter::count_set) with no cap: each k-mer's true
+    /// count in the files, past [`MAX_COUNT`](crate::MAX_COUNT) (to
+    /// `u32::MAX`). For the true counts of k-mers a table holds at the cap
+    /// ([`over`](crate::over)), counted again in the reads the table was
+    /// made from.
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let dir = std::env::temp_dir().join(format!("mmkt-doc-{}-csetx", std::process::id()));
+    /// # std::fs::create_dir_all(&dir)?;
+    /// use mmkt::list::{KmerList, ListOptions};
+    /// use mmkt::matrix::KmerSet;
+    /// std::fs::write(dir.join("r.fa"), format!(">r\n{}\n", "A".repeat(40_004)))?;
+    /// let set = KmerList::parse("AAAAA\n".as_bytes(), "set", &ListOptions::default())?;
+    /// let counter = mmkt::Counter::new(5)?.threads(2);
+    /// assert_eq!(counter.count_set_exact(KmerSet::List(&set), &[dir.join("r.fa")])?, [40_000]);
+    /// assert_eq!(counter.count_set(KmerSet::List(&set), &[dir.join("r.fa")])?, [32_767]);
+    /// # std::fs::remove_dir_all(&dir)?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`count_set`](Counter::count_set).
+    pub fn count_set_exact<P: AsRef<Path>>(&self, set: crate::matrix::KmerSet, paths: &[P]) -> Result<Vec<u32>> {
+        if set.k() != self.k {
+            return Err(Error::Invalid(format!("The k-mers have k = {}, but the counter's k is {}", set.k(), self.k)));
+        }
+        let pool = self.pool()?;
+        crate::matrix::count_in_files_exact(set, paths, &self.read_options(), &pool)
+    }
+
     /// The counts of the k-mers of `set` in sequences held in memory (an
     /// assembly's, say), one per k-mer in the set's order, as
     /// [`count_set`](Counter::count_set) gives for files. The sequences are

@@ -276,6 +276,21 @@ impl Table {
         self.inner.split_kmers()
     }
 
+    /// The true counts of the k-mers the table holds at
+    /// [`MAX_COUNT`](crate::MAX_COUNT), from its side file
+    /// (`.ROOT.ktab.over`, see [`over`](crate::over)), which `mmkt count`
+    /// writes beside a table with such k-mers; `None` if there is none
+    /// (FastK's tables, and tables with no k-mer at the cap). Read afresh
+    /// at each call.
+    ///
+    /// # Errors
+    ///
+    /// If the side file cannot be read, is not one, or was written for
+    /// another table (another k or number of entries).
+    pub fn overflow(&self) -> Result<Option<crate::over::Overflow>> {
+        crate::over::Overflow::read_at(&crate::over::side_path(self.inner.path()), self.k(), self.len() as u64)
+    }
+
     /// The table's name, which labels it in the output of
     /// [`shared`](crate::shared::shared), [`windows`](crate::windows) and
     /// [`enrich`](crate::enrich): the file name without `.ktab`

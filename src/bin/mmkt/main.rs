@@ -462,6 +462,12 @@ struct CompArgs {
     /// The least score of a segment: its collapsed (or expanded) positions less the others
     #[arg(long, default_value_t = 1000.0, value_name = "N", requires = "windows", help_heading = "Copy-number track")]
     min_score: f64,
+    /// The read files the reads' table was made from (comma-separated, or repeated): the k-mers at
+    /// the count cap (32,767) are counted again in them, one more pass over the reads, for their
+    /// true counts in --windows and --organelle; checked on some 2,000 k-mers below the cap
+    /// [default: the true counts in the table's side file, if it has one]
+    #[arg(long, value_name = "FILES", value_delimiter = ',', help_heading = "Copy-number track")]
+    recount: Vec<PathBuf>,
     /// Also find organelle DNA by read depth, with no homology search: PREFIX.ASM.organelle.tsv
     /// (each sequence's depth) and PREFIX.ASM.organelle.bed (stretches at organelle depth, each end
     /// tested for reads that cross it). Organelle sequences: the assemblies' records whose headers
@@ -862,11 +868,17 @@ fn comp(a: CompArgs) -> anyhow::Result<()> {
     if a.depth.is_some() && a.windows.is_none() && !organelle {
         anyhow::bail!("--depth goes with --windows or --organelle");
     }
+    if !a.recount.is_empty() && a.windows.is_none() && !organelle {
+        anyhow::bail!("--recount goes with --windows or --organelle");
+    }
+    for f in &a.recount {
+        std::fs::metadata(f).map_err(|e| anyhow::anyhow!("--recount: cannot read {} ({e})", f.display()))?;
+    }
     let (reads, hist) = open_reads(&a.reads).map_err(|e| anyhow::anyhow!("Cannot open the reads' table {} ({e})", a.reads.display()))?;
     warn_mended(&reads);
     warn_min_count(&reads, "not in the reads");
     let asms: Vec<(String, &PathBuf)> = a.asm.iter().map(|p| (assembly_name(p), p)).collect();
-    let inputs: Vec<PathBuf> = [fastk_file(&a.reads, "ktab"), table_hist(&a.reads)].into_iter().chain(a.asm.iter().cloned()).collect();
+    let inputs: Vec<PathBuf> = [fastk_file(&a.reads, "ktab"), table_hist(&a.reads)].into_iter().chain(a.asm.iter().cloned()).chain(a.recount.iter().cloned()).collect();
     // the track's and the organelle scan's files start with the provenance
     // line (MerquryFK's never do)
     let header = (a.windows.is_some() || organelle)
@@ -883,6 +895,7 @@ fn comp(a: CompArgs) -> anyhow::Result<()> {
         batch: a.batch,
         copy: a.windows.map(|window| CopyOptions { window, depth: a.depth, min_score: a.min_score, ..Default::default() }),
         header,
+        recount: a.recount.clone(),
     };
     let k = reads.k();
     let orgs = if organelle {
@@ -941,7 +954,12 @@ fn comp(a: CompArgs) -> anyhow::Result<()> {
             }
         }
         let haps = if t.haplotypes == 2 { "one haplotype's" } else { "all haplotypes'" };
-        step!("one copy: {:.2} reads ({haps}); read k-mers in no assembly: {} copies", t.depth, t.unassembled);
+        let cap = match (t.at_cap, t.true_counts) {
+            (0, _) => String::new(),
+            (n, true) => format!("; true counts for the {n} read k-mers at the cap"),
+            (n, false) => format!("; {n} read k-mers at the cap, their copies least values (see --recount)"),
+        };
+        step!("one copy: {:.2} reads ({haps}); read k-mers in no assembly: {} copies{cap}", t.depth, t.unassembled);
     }
     for ((name, _), scan) in asms.iter().zip(scans) {
         let Some(scan) = scan else { continue };
