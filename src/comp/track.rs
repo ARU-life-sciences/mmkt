@@ -425,6 +425,11 @@ pub struct CopyTrack {
     /// side file; otherwise their copies, and the missing copies, are least
     /// values.
     pub true_counts: bool,
+    /// How the [`--recount`](super::CompOptions::recount) files matched the
+    /// reads' table when they were close to its reads, not the same, and
+    /// the true counts were divided by their ratio; `None` when they matched
+    /// exactly, or none were given.
+    pub recount: Option<super::RecountMatch>,
 }
 
 impl CopyTrack {
@@ -433,12 +438,24 @@ impl CopyTrack {
     /// and at the count cap, the median ratio, the collapsed and expanded
     /// segments with the bases they cover, and the missing bases; then a
     /// line `(not assembled)` with the copies of the read k-mers in no
-    /// assembly as its missing bases.
+    /// assembly as its missing bases. With [`recount`](Self::recount), a
+    /// line starting `#` before the header says how close the files were.
     ///
     /// # Errors
     ///
     /// Writing fails.
     pub fn write_stats(&self, w: &mut impl Write) -> std::io::Result<()> {
+        if let Some(m) = &self.recount {
+            writeln!(
+                w,
+                "# true counts past the cap from --recount files close to the table's reads, not the same: {} of {} k-mers checked differ; below the cap the files' counts are {:.4} times the table's at the median, {:.1}% within 1%; true counts divided by {:.4}",
+                m.differ,
+                m.checked,
+                m.ratio,
+                100. * m.within,
+                m.ratio
+            )?;
+        }
         writeln!(
             w,
             "Assembly\tDepth\tCut-off\tK-mers\tNot in reads\tAt cap\tMedian ratio\tCollapsed\tCollapsed bp\tExpanded\tExpanded bp\tMissing"

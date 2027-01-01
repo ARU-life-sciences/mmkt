@@ -95,7 +95,7 @@ use crate::kmer::{for_each_canonical, with_code, Code};
 use crate::list::KmerList;
 use crate::matrix::KmerSet;
 use crate::over::Overflow;
-use crate::runlog::{detail, Progress, Unit};
+use crate::runlog::{detail, warning, Progress, Unit};
 use crate::{Counter, Error, Histogram, Kmer, Result, Table, TableOptions, MAX_COUNT};
 
 pub mod organelle;
@@ -103,6 +103,53 @@ pub mod segments;
 pub mod track;
 
 use track::{CopyOptions, CopyTrack, CopyWriter, TrackPiece};
+
+/// How [`CompOptions::recount`]'s files matched the reads' table when they
+/// were close to the reads it was made from, not the same
+/// ([`CopyTrack::recount`](track::CopyTrack::recount)): their true counts
+/// past the cap were divided by [`ratio`](Self::ratio).
+///
+/// The files are close when `ratio` is within 1% of 1 and at least 75% of
+/// the k-mers checked below the cap are within 1% of the table's counts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RecountMatch {
+    /// The k-mers counted again: those at the cap and the solid ones
+    /// below it that check the files.
+    pub checked: u64,
+    /// Those with other counts in the files: below the cap, another count;
+    /// at the cap, a lower one.
+    pub differ: u64,
+    /// The files' counts over the table's at the median, over the k-mers
+    /// checked below the cap (the higher middle value).
+    pub ratio: f64,
+    /// The share of those within 1% of the table's counts, 0 to 1.
+    pub within: f64,
+}
+
+impl RecountMatch {
+    /// From the files' and the table's counts of the k-mers checked below
+    /// the cap; `None` with none.
+    fn of(counts: impl Iterator<Item = (u32, u32)>, checked: u64, differ: u64) -> Option<RecountMatch> {
+        let mut ratios: Vec<f64> = counts.map(|(files, table)| files as f64 / table as f64).collect();
+        if ratios.is_empty() {
+            return None;
+        }
+        ratios.sort_unstable_by(f64::total_cmp);
+        let near = ratios.iter().filter(|q| (*q - 1.).abs() <= 0.01).count();
+        Some(RecountMatch { checked, differ, ratio: ratios[ratios.len() / 2], within: near as f64 / ratios.len() as f64 })
+    }
+
+    /// Whether the files are close enough to take.
+    fn close(&self) -> bool {
+        (self.ratio - 1.).abs() <= 0.01 && self.within >= 0.75
+    }
+
+    /// The true count of a k-mer at the cap the files count `n` times: `n`
+    /// over the ratio, never below the cap.
+    fn true_count(&self, n: u32) -> u64 {
+        ((n as f64 / self.ratio).round() as u64).max(MAX_COUNT as u64)
+    }
+}
 
 /// The spectra's top count: counts of 1000 or more share its entry, as in
 /// MerquryFK's (Logex `-H1000`).
@@ -133,7 +180,12 @@ pub struct CompOptions {
     /// for the copy-number track: the files the reads' table was made from
     /// (FASTA, FASTQ, SAM/BAM as [`Counter::count_set_exact`] reads them),
     /// checked on some 2,000 solid k-mers below the cap, which must get the
-    /// table's counts. Empty (the default): the true counts in the reads
+    /// table's counts. Files close to those reads are taken too (reads
+    /// trimmed or filtered since the table was made): the files' counts
+    /// within 1% of the table's at the median, and at least 75% of the
+    /// k-mers checked within 1%; their true counts are then divided by that
+    /// median, never below the cap ([`RecountMatch`]). Other files are
+    /// refused. Empty (the default): the true counts in the reads
     /// table's side file ([`Table::overflow`]) if it has one, else counts
     /// that stop at the cap. MerquryFK's files never change.
     pub recount: Vec<PathBuf>,
@@ -528,7 +580,11 @@ fn run<C: Code>(
     // the true counts of the reads' k-mers at the cap, for the track, and
     // the copies missing that they change
     let (capped, check) = (std::mem::take(&mut m.capped), std::mem::take(&mut m.check));
-    let over = if track.tables.is_some() { true_counts::<C>(reads, &capped, &check, opts, pool.current_num_threads())? } else { None };
+    let (over, recount) = if track.tables.is_some() {
+        true_counts::<C>(reads, &capped, &check, opts, pool.current_num_threads())?.map_or((None, None), |(o, m)| (Some(o), m))
+    } else {
+        (None, None)
+    };
     let exact = capped.is_empty() || over.is_some();
     if let (Some(o), Some((_, depth, _))) = (&over, track.copy) {
         let old = (MAX_COUNT as f64 / depth).round() as u64;
@@ -626,6 +682,7 @@ fn run<C: Code>(
                 unassembled,
                 at_cap: capped.len() as u64,
                 true_counts: exact,
+                recount,
             };
             write_file(&with_suffix(prefix, ".copy.stats"), |w| {
                 if let Some(h) = &opts.header {
@@ -1065,9 +1122,10 @@ fn picked<C: Code>(x: C, every: u64) -> bool {
 /// The true counts of the reads' k-mers at the cap (`capped`, with their
 /// copies): counted again in [`CompOptions::recount`], which must give
 /// `check`'s k-mers (solid, below the cap) their table counts and `capped`'s
-/// at least the cap; else from the reads table's side file, which must hold
+/// at least the cap, or be close to that ([`RecountMatch`], returned with
+/// the counts then); else from the reads table's side file, which must hold
 /// them all; `None` with neither, or with no k-mer at the cap.
-fn true_counts<C: Code>(reads: &Table, capped: &[(C, u32)], check: &[(C, u16)], opts: &CompOptions, threads: usize) -> Result<Option<Overflow>> {
+fn true_counts<C: Code>(reads: &Table, capped: &[(C, u32)], check: &[(C, u16)], opts: &CompOptions, threads: usize) -> Result<Option<(Overflow, Option<RecountMatch>)>> {
     let k = reads.k();
     if capped.is_empty() {
         return Ok(None);
@@ -1088,7 +1146,7 @@ fn true_counts<C: Code>(reads: &Table, capped: &[(C, u32)], check: &[(C, u16)], 
             )));
         }
         detail!("true counts of the {} read k-mers at the cap from the table's side file", capped.len());
-        return Ok(Some(o));
+        return Ok(Some((o, None)));
     }
     detail!("counting the {} read k-mers at the cap again in the reads, with {} below it to check the files", capped.len(), check.len());
     let pairs = capped.iter().map(|&(x, _)| (x.to_u128(), 1)).chain(check.iter().map(|&(x, _)| (x.to_u128(), 1))).collect();
@@ -1100,41 +1158,51 @@ fn true_counts<C: Code>(reads: &Table, capped: &[(C, u32)], check: &[(C, u16)], 
         let n = at(x);
         if cap { n < r } else { n != r }
     });
-    if let Some((x, r, cap)) = bad.next() {
-        let more = bad.count();
-        // how far off: the files' counts over the table's, below the cap
-        let mut ratios: Vec<f64> = check.iter().map(|&(x, r)| at(x) as f64 / r as f64).collect();
-        ratios.sort_unstable_by(f64::total_cmp);
-        let near = ratios.iter().filter(|q| (*q - 1.).abs() <= 0.01).count();
-        let off = if ratios.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "; below the cap the files' counts are {:.4} times the table's at the median, {:.1}% of them within 1%",
-                ratios[(ratios.len() - 1) / 2],
-                100. * near as f64 / ratios.len() as f64
-            )
-        };
-        return Err(Error::Invalid(format!(
-            "the --recount files are not the reads the table was made from: {} of the {} k-mers checked have other counts in them (e.g. {}: {}{r} in the table, {} in the files){off}",
-            more + 1,
-            check.len() + capped.len(),
-            Kmer::of_code(x, k),
-            if cap { "at least " } else { "" },
-            at(x)
-        )));
+    let checked = (check.len() + capped.len()) as u64;
+    let close = match bad.next() {
+        None => None,
+        Some((x, r, cap)) => {
+            let differ = bad.count() as u64 + 1;
+            let m = RecountMatch::of(check.iter().map(|&(x, r)| (at(x), r as u32)), checked, differ);
+            if let Some(m) = m.filter(RecountMatch::close) {
+                Some(m)
+            } else {
+                // how far off: the files' counts over the table's, below the cap
+                let off = m.map_or(String::new(), |m| {
+                    format!("; below the cap the files' counts are {:.4} times the table's at the median, {:.1}% of them within 1%", m.ratio, 100. * m.within)
+                });
+                return Err(Error::Invalid(format!(
+                    "the --recount files are not the reads the table was made from, nor close to them: {differ} of the {checked} k-mers checked have other counts in them (e.g. {}: {}{r} in the table, {} in the files){off}; files are taken as close within 1% at the median with at least 75% of the k-mers within 1%",
+                    Kmer::of_code(x, k),
+                    if cap { "at least " } else { "" },
+                    at(x)
+                )));
+            }
+        }
+    };
+    let o = Overflow::from_pairs(k, capped.iter().map(|&(x, _)| (x.to_u128(), close.map_or(at(x) as u64, |m| m.true_count(at(x))))).collect());
+    if let Some(m) = close {
+        let low = capped.iter().filter(|&&(x, _)| at(x) < MAX_COUNT as u32).count();
+        warning!(
+            "the --recount files are close to the reads the table was made from, not the same: {} of the {} k-mers checked have other counts; below the cap the files' counts are {:.4} times the table's at the median, {:.1}% of them within 1%, so the true counts past the cap are divided by {:.4}{}",
+            m.differ,
+            m.checked,
+            m.ratio,
+            100. * m.within,
+            m.ratio,
+            if low > 0 { format!(" ({low} of them below the cap in the files stay at it)") } else { String::new() }
+        );
     }
-    let o = Overflow::from_pairs(k, capped.iter().map(|&(x, _)| (x.to_u128(), at(x) as u64)).collect());
     let mut ns: Vec<u64> = o.iter().map(|(_, n)| n).collect();
     ns.sort_unstable();
     detail!(
-        "true counts of the {} read k-mers at the cap: median {}, highest {} ({} k-mers below the cap agree with the table)",
+        "true counts of the {} read k-mers at the cap: median {}, highest {} ({} k-mers below the cap checked)",
         ns.len(),
         ns[(ns.len() - 1) / 2],
         ns[ns.len() - 1],
         check.len()
     );
-    Ok(Some(o))
+    Ok(Some((o, close)))
 }
 
 /// The ranges of k-mer space the depth of one copy is sampled from: 64,
@@ -1387,6 +1455,22 @@ fn scan<C: Code>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recount_files_close_or_not() {
+        // 9 of 10 agree, one 3% high: close, at ratio 1
+        let m = RecountMatch::of((0..10).map(|i| (if i == 0 { 103 } else { 100 }, 100)), 12, 1).unwrap();
+        assert!(m.close() && m.ratio == 1. && m.within == 0.9, "{m:?}");
+        assert_eq!((m.true_count(40_000), m.true_count(32_000)), (40_000, MAX_COUNT as u64));
+        // trimmed reads: every count 0.5% low, so the true counts go up by it
+        let m = RecountMatch::of((0..10).map(|_| (995, 1000)), 10, 10).unwrap();
+        assert!(m.close() && (m.ratio - 0.995).abs() < 1e-12, "{m:?}");
+        assert_eq!(m.true_count(39_800), 40_000);
+        // 2% low at the median: not close; nor with 70% within 1%
+        assert!(!RecountMatch::of((0..10).map(|_| (98, 100)), 10, 10).unwrap().close());
+        assert!(!RecountMatch::of((0..10).map(|i| (if i < 3 { 110 } else { 100 }, 100)), 10, 3).unwrap().close());
+        assert_eq!(RecountMatch::of(std::iter::empty(), 5, 5), None);
+    }
 
     #[test]
     fn c_style_floats() {

@@ -89,3 +89,17 @@ macro_rules! detail {
     }};
 }
 pub(crate) use detail;
+
+/// A warning: `mmkt [0:01:02] warning: MESSAGE`, with `format!` arguments,
+/// which are not formatted unless the line goes somewhere.
+macro_rules! warning {
+    ($($arg:tt)+) => {{
+        #[cfg(feature = "cli")]
+        mmio::log::warn!($($arg)+);
+        #[cfg(not(feature = "cli"))]
+        {
+            let _ = ::core::format_args!($($arg)+);
+        }
+    }};
+}
+pub(crate) use warning;

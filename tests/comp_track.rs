@@ -606,7 +606,7 @@ fn true_counts_from_recount_and_side_file() {
     // counted again in the reads: every position at one copy, none capped
     let t = comp_files(&table, &hist, &asm, d.join("recount"), &opts(vec![d.join("reads.fa")])).unwrap().copy.unwrap();
     let s = &t.assemblies[0];
-    assert!(t.at_cap == 50 && t.true_counts && s.capped == 0, "{t:?}");
+    assert!(t.at_cap == 50 && t.true_counts && s.capped == 0 && t.recount.is_none(), "{t:?}");
     assert_eq!((s.collapsed, s.expanded, s.median_ratio), (0, 0, Some(1.)), "{s:?}");
     assert!(s.missing < 100., "{s:?}");
     // the array's windows: 1,999 or 2,000 copies a k-mer, none capped
@@ -620,6 +620,19 @@ fn true_counts_from_recount_and_side_file() {
     // the wrong reads: refused, naming a k-mer
     let e = comp_files(&table, &hist, &asm, d.join("wrong"), &opts(vec![d.join("fewer.fa")])).unwrap_err().to_string();
     assert!(e.contains("not the reads the table was made from"), "{e}");
+
+    // reads close to the table's (one read more, over the left flank's
+    // start): taken, the true counts divided by the median ratio, here 1
+    let mut more = reads.clone();
+    more.push(genome[..400].to_vec());
+    reads_fasta(&d.join("close.fa"), &more);
+    let t = comp_files(&table, &hist, &asm, d.join("close"), &opts(vec![d.join("close.fa")])).unwrap().copy.unwrap();
+    let m = t.recount.expect("close files");
+    assert!(t.true_counts && m.ratio == 1. && m.differ > 0 && (0.75..1.).contains(&m.within), "{m:?}");
+    assert_eq!(read("close.asm.windows.tsv"), read("recount.asm.windows.tsv"));
+    let stats = read("close.copy.stats");
+    assert!(stats.starts_with("# true counts past the cap from --recount files close"), "{stats}");
+    assert_eq!(stats.lines().skip(1).collect::<Vec<_>>(), read("recount.copy.stats").lines().collect::<Vec<_>>());
 
     // the same true counts from the table's side file, with no recount
     let set = KmerList::from_kmers(K, table.iter().filter(|e| e.1 == CAP as u16).map(|(x, _)| (x, 1))).unwrap();

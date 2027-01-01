@@ -16,7 +16,7 @@ cargo install mmkt
 curl -L https://github.com/ARU-life-sciences/mmkt/releases/latest/download/mmkt-x86_64-unknown-linux-gnu.tar.xz | tar xJ
 ```
 
-The [releases page](https://github.com/ARU-life-sciences/mmkt/releases) has binaries for Linux (x86_64, aarch64) and macOS (Intel, Apple silicon). Building needs Rust 1.91 or later and a C compiler. From a clone, `cargo build --release` puts the binary in `target/release/mmkt`.
+The [releases page](https://github.com/ARU-life-sciences/mmkt/releases) has binaries for Linux (x86_64, aarch64) and macOS (Intel, Apple silicon). Building needs Rust 1.91 or later and a C compiler.
 
 ## Usage
 
@@ -77,7 +77,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Output
 
-`count`, `profile`, `combine`, `merge` and `build` write FastK's binary files, named by a prefix: `PREFIX.hist`, `PREFIX.ktab` and `PREFIX.prof`, with hidden part files (`.PREFIX.ktab.1`, ...). K-mers are canonical (a k-mer and its reverse complement are one) and printed in lower case. Counts stop at 32,767. The other commands print text:
+`count`, `profile`, `combine`, `merge` and `build` write FastK's binary files, named by a prefix: `PREFIX.hist`, `PREFIX.ktab` and `PREFIX.prof`, with hidden part files (`.PREFIX.ktab.1`, ...). K-mers are canonical (a k-mer and its reverse complement are one) and printed in lower case. Counts stop at 32,767; `count -t` keeps the true counts past it in `.PREFIX.ktab.over`, which FastK ignores. The other commands print text:
 
 | Command | Output |
 |---|---|
@@ -87,13 +87,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `enrich pair` | TSV: `kmer count_A count_B E saturated`; E is the log2 ratio of normalised counts |
 | `enrich matrix` | TSV: `kmer`, the log2 normalised count in each table, `saturated` |
 | `matrix` | TSV: `kmer`, then its count in each table or read set |
-| `comp` | MerquryFK's files, byte-identical: `PREFIX.qv`, `PREFIX.completeness.stats`, per-sequence QV, unsupported k-mers (BED), spectra; `--windows` adds a copy-number track |
+| `comp` | MerquryFK's files, byte-identical: `PREFIX.qv`, `PREFIX.completeness.stats`, per-sequence QV, unsupported k-mers (BED), spectra; `--windows` adds a copy-number track (true counts past the cap: that file or `--recount`) |
 
 Text written to a file (not by `hist`, for GenomeScope) starts with a provenance line, `#mm {...}`; `--no-provenance` leaves it out. The run log goes to stderr (`-q`, `-v`, `--log FILE`): each step with its time, then the CPU and peak memory.
 
 ## Performance
 
-Wall-clock seconds, with peak memory in brackets where it was measured. The data are the *Malva sylvestris* hap1 assembly (GCA_965277935.2, 604 Mb), its chromosome 1 (47 Mb), and its PacBio HiFi reads (26.8 Gb, gzipped FASTA).
+Wall-clock seconds, with peak memory in brackets where measured. The data are the *Malva sylvestris* hap1 assembly (GCA_965277935.2, 604 Mb), its chromosome 1 (47 Mb), and its PacBio HiFi reads (26.8 Gb, gzipped FASTA).
 
 | Task (data) | k | Threads | FastK 1.2 | mmkt |
 |---|---:|---:|---:|---:|
@@ -115,8 +115,8 @@ The assembly runs were on an AMD EPYC 7713 node. The HiFi runs were on an Intel 
 - No Dazzler (`.db`/`.dam`) input, and no `-1` (1-code) output of Histex, Tabex and Profex.
 - Tables in several parts can split at other places than FastK's.
 - Profiles have FastK's counts, not always its bytes.
-- From CRAM, secondary and supplementary records are skipped, as in SAM and BAM; FastK keeps them.
-- Where FastK has a bug, mmkt gives the correct result: a FASTA file with no final newline, an empty FASTA record, input with no k-mers, Fastmerge of two or three tables.
+- Secondary and supplementary CRAM records are skipped, as in SAM and BAM; FastK keeps them.
+- Where FastK has a bug (FASTA with no final newline, empty records, no k-mers, Fastmerge of two or three tables), mmkt is correct.
 - A single super-mer bin that needs more than `--mem` is still counted, on its own, past the budget.
 - No Windows build.
 

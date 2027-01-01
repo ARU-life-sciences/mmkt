@@ -456,8 +456,11 @@ DNA). With --recount FILES, the read files the reads' table was made from, comp 
 reads' k-mers at the cap again in them, one more pass over the reads for a few thousand k-mers,
 and the track and the organelle scan use their true counts: no position is then capped, and
 the missing copies count them. Some 2,000 solid k-mers below the cap are counted with them and
-must get the table's counts, else the files are refused as not the table's reads. Without
---recount, the true counts come from the table's side file (.ROOT.ktab.over) if it has one.
+must get the table's counts. Files close to them are taken too, such as reads trimmed since
+the table was made: the files' counts within 1% of the table's at the median, and at least 75%
+of the k-mers checked within 1%. The true counts are then divided by that median (never below
+the cap), and the log and copy.stats say so. Other files are refused. Without --recount, the
+true counts come from the table's side file (.ROOT.ktab.over) if it has one.
 
 With --organelle (or --organelle-seqs), comp also finds organelle DNA by read depth, with no
 homology search, for NUMT/NUPT checks and chimeric-contig flags. A position is at organelle

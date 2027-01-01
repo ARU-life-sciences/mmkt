@@ -62,14 +62,17 @@
   `--organelle`, so rDNA, satellites and deep organelle DNA get their copies. The merge keeps the
   reads' k-mers at the cap (800 to 69,000 in six ToL read tables) and counts them again in the
   read files the table was made from, one more pass over the reads; some 2,000 solid k-mers below
-  the cap are counted with them and must get the table's counts, else the files are refused as
-  not the table's reads. The track then takes the true counts at capped positions (none is
+  the cap are counted with them and must get the table's counts. Files close to the table's
+  reads are taken too (ToL's read tables date from 2024, while the reads on disk are 2025
+  trimmed FASTA): the files' counts within 1% of the table's at the median, and at least 75% of
+  the k-mers checked within 1%. The true counts are then divided by that median, never below
+  the cap, with a warning and a line in `copy.stats`; other files are refused. The track then takes the true counts at capped positions (none is
   capped, and such positions can be expanded), the copies missing and the organelle medians
   use them, and `copy.stats` reports the k-mers at the cap. Without `--recount`, the true counts
   come from the reads table's side file if it has one (below), else counts stop at the cap as
   before. MerquryFK's files never change. Library: `CompOptions::recount`,
-  `TrackInfo::true_counts`, `CopyTrack::{at_cap, true_counts}`, `Counter::count_set_exact`
-  (`count_set` with no cap).
+  `RecountMatch`, `TrackInfo::true_counts`, `CopyTrack::{at_cap, true_counts, recount}`,
+  `Counter::count_set_exact` (`count_set` with no cap).
 - Side files of true counts: a count that writes a table (`mmkt count -t`, `mmkt compat count
   -t`, `Counts::write_table`, `Counter::count_files_to`, `Counter::count_files_profiled_to`) also
   writes the true counts of the k-mers the table holds at the cap (32767), when there are any, in
