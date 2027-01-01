@@ -572,7 +572,7 @@ fn capped_counts_are_never_expanded() {
 fn true_counts_from_recount_and_side_file() {
     // the 50 bp unit 2,000 times, read 30 times: its k-mers' true counts
     // are about 60,000, where the table keeps 32,767
-    let d = dir("truth");
+    let d = dir("side");
     let mut rng = Rng(5);
     let (unit, left, right) = (rng.seq(50), rng.seq(2000), rng.seq(2000));
     let genome = [left, unit.repeat(2000), right].concat();

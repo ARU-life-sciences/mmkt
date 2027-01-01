@@ -58,6 +58,24 @@
   makes the same calls. Library: `comp::organelle` (`OrganelleScan`, `Organelles`);
   `comp_files_with` hands its function a `TrackInfo` (the assembly, the depth of one copy and the
   complete haplotypes) with each piece.
+- `mmkt comp --recount FILES`: true read counts past FastK's cap of 32,767 for `--windows` and
+  `--organelle`, so rDNA, satellites and deep organelle DNA get their copies. The merge keeps the
+  reads' k-mers at the cap (800 to 69,000 in six ToL read tables) and counts them again in the
+  read files the table was made from, one more pass over the reads; some 2,000 solid k-mers below
+  the cap are counted with them and must get the table's counts, else the files are refused as
+  not the table's reads. The track then takes the true counts at capped positions (none is
+  capped, and such positions can be expanded), the copies missing and the organelle medians
+  use them, and `copy.stats` reports the k-mers at the cap. Without `--recount`, the true counts
+  come from the reads table's side file if it has one (below), else counts stop at the cap as
+  before. MerquryFK's files never change. Library: `CompOptions::recount`,
+  `TrackInfo::true_counts`, `CopyTrack::{at_cap, true_counts}`, `Counter::count_set_exact`
+  (`count_set` with no cap).
+- Side files of true counts: `.ROOT.ktab.over` beside a table holds the k-mers it keeps at
+  32,767 with their true counts (little-endian: a header with k and the table's number of
+  entries, then each canonical 2-bit code and count). FastK and MerquryFK open only a table's
+  parts, so they read the table as before. A table written to the same path again takes the side
+  file away, and one written for a table of another size is refused. Library: `mmkt::over`
+  (`Overflow`: `get`, `iter`, `write_for`), `Table::overflow`.
 - Correction to 0.8.0's note on FK-34: the count of affected ToL tables came from the read sets
   their fastk.fofn lists, and most tables have no fofn. Opening all 7,094 ToL read tables finds
   1,063 with misplaced entries (6,438 in all), 701 of them with no fofn; none of those listing
