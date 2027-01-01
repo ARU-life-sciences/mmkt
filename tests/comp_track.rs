@@ -7,8 +7,8 @@
 //! N gap, a satellite past the count cap, an empty record and one shorter
 //! than k; judged as two assemblies and as one, on 1 and 3 threads, in one
 //! batch and in pieces; with the counts stopping at the cap and with the
-//! true counts of the k-mers at it (`--recount`, and the table's side
-//! file). Also: the phase-1 files are the same with and without the track,
+//! true counts of the k-mers at it (`--recount`, and the side file the
+//! count writes beside the table). Also: the phase-1 files are the same with and without the track,
 //! and `comp_files_with` hands over the same values.
 
 use std::collections::HashMap;
@@ -349,6 +349,11 @@ fn run(name: &str, two: bool, truth: bool) {
     let c = Counter::new(K).unwrap().threads(2).count_seqs(&reads).unwrap();
     c.write_table(d.join("reads"), &TableOptions::default()).unwrap();
     c.write_hist(d.join("reads")).unwrap();
+    // the count writes the true counts past the cap beside the table, which
+    // comp takes; without them, the capped counts (--recount comes first)
+    if !truth {
+        std::fs::remove_file(d.join(".reads.ktab.over")).unwrap();
+    }
     fasta(&d.join("hap1.fa"), &asm1);
     fasta(&d.join("hap2.fa"), &asm2);
     let recount = if truth {
@@ -557,6 +562,8 @@ fn capped_counts_are_never_expanded() {
     let c = Counter::new(K).unwrap().count_seqs(vec![&genome; 30]).unwrap();
     c.write_table(d.join("reads"), &TableOptions::default()).unwrap();
     c.write_hist(d.join("reads")).unwrap();
+    // the capped counts: not the true ones of the count's side file
+    std::fs::remove_file(d.join(".reads.ktab.over")).unwrap();
     fasta(&d.join("asm.fa"), &[("ctg", genome.clone())]);
     let (table, hist) = open_reads(d.join("reads")).unwrap();
     let copy = CopyOptions { window: 10_000, depth: Some(30.), min_score: 1000., ..Default::default() };
@@ -580,6 +587,9 @@ fn true_counts_from_recount_and_side_file() {
     let c = Counter::new(K).unwrap().count_seqs(&reads).unwrap();
     c.write_table(d.join("reads"), &TableOptions::default()).unwrap();
     c.write_hist(d.join("reads")).unwrap();
+    // the count's side file, set aside for now
+    let counted = Table::open(d.join("reads")).unwrap().overflow().unwrap().unwrap();
+    std::fs::remove_file(d.join(".reads.ktab.over")).unwrap();
     reads_fasta(&d.join("reads.fa"), &reads);
     reads_fasta(&d.join("fewer.fa"), &reads[1..]);
     fasta(&d.join("asm.fa"), &[("ctg", genome.clone())]);
@@ -617,6 +627,7 @@ fn true_counts_from_recount_and_side_file() {
     let truth = Counter::new(K).unwrap().threads(2).count_set_exact(KmerSet::List(&set), &[d.join("reads.fa")]).unwrap();
     assert!(truth.iter().all(|&n| (59_000..61_000).contains(&n)), "{truth:?}");
     let over = Overflow::new(K, set.iter().zip(&truth).map(|((x, _), &n)| (x, n as u64))).unwrap();
+    assert_eq!(over, counted);
     over.write_for(&table).unwrap();
     let side = d.join(".reads.ktab.over");
     assert!(side.exists());
@@ -629,10 +640,9 @@ fn true_counts_from_recount_and_side_file() {
     Overflow::new(K, over.iter().skip(1)).unwrap().write_for(&table).unwrap();
     let e = comp_files(&table, &hist, &asm, d.join("lack"), &opts(Vec::new())).unwrap_err().to_string();
     assert!(e.contains("lacks 1 of its 50"), "{e}");
-    // and goes with the table: writing the table again takes it away
+    // and goes with the table: writing the table again replaces it
     c.write_table(d.join("reads"), &TableOptions::default()).unwrap();
-    assert!(!side.exists());
-    assert!(Table::open(d.join("reads")).unwrap().overflow().unwrap().is_none());
+    assert_eq!(Table::open(d.join("reads")).unwrap().overflow().unwrap(), Some(over));
 
     // the command line: --recount with the track, its files checked
     let cli = |args: &[&str]| std::process::Command::new(env!("CARGO_BIN_EXE_mmkt")).args(args).current_dir(&d).env("MM_LOG", "quiet").output().unwrap();

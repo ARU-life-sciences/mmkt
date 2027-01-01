@@ -70,12 +70,21 @@
   before. MerquryFK's files never change. Library: `CompOptions::recount`,
   `TrackInfo::true_counts`, `CopyTrack::{at_cap, true_counts}`, `Counter::count_set_exact`
   (`count_set` with no cap).
-- Side files of true counts: `.ROOT.ktab.over` beside a table holds the k-mers it keeps at
-  32,767 with their true counts (little-endian: a header with k and the table's number of
-  entries, then each canonical 2-bit code and count). FastK and MerquryFK open only a table's
-  parts, so they read the table as before. A table written to the same path again takes the side
-  file away, and one written for a table of another size is refused. Library: `mmkt::over`
-  (`Overflow`: `get`, `iter`, `write_for`), `Table::overflow`.
+- Side files of true counts: a count that writes a table (`mmkt count -t`, `mmkt compat count
+  -t`, `Counts::write_table`, `Counter::count_files_to`, `Counter::count_files_profiled_to`) also
+  writes the true counts of the k-mers the table holds at the cap (32767), when there are any, in
+  `.PREFIX.ktab.over` beside it (little-endian: a header with k and the table's number of
+  entries, then each canonical 2-bit code and count; the layout is in the `mmkt::over` docs).
+  The table's own files are unchanged, and FastK and MerquryFK, which open only the stub and its
+  parts, read it as before; `mmkt comp` uses it for read counts past the cap. The true counts are
+  kept where counting clips them, on every path (in memory, streamed, spilled to disk, through
+  super-mers), and checked against `Counter::count_set_exact` on each (tests/over_count.rs). A
+  table written to the same prefix replaces or removes an older side file, a cutoff above 32767
+  leaves none, and one written for a table of another size is refused. Tables made by `merge`,
+  `combine`, `list` and `build` have no side file, and their inputs' side files are not carried
+  over. ToL read tables have 814 to 69,351 k-mers at the cap, so the side file is at most about
+  1.7 MB. Library: `mmkt::over` (`Overflow`: `get`, `iter`, `write_for`), `Table::overflow`,
+  `Counts::overflow`.
 - Correction to 0.8.0's note on FK-34: the count of affected ToL tables came from the read sets
   their fastk.fofn lists, and most tables have no fofn. Opening all 7,094 ToL read tables finds
   1,063 with misplaced entries (6,438 in all), 701 of them with no fofn; none of those listing
@@ -104,21 +113,6 @@
   assembly with an empty record, MerquryFK run on FastK 1.2 differs from `comp`: it has no line
   for that record, numbers the later records one lower, and its BED positions in the next record
   are too high by that record's header length.
-- A count that writes a table (`mmkt count -t`, `mmkt compat count -t`, `Counts::write_table`,
-  `Counter::count_files_to`, `Counter::count_files_profiled_to`) also writes the true counts of
-  the k-mers the table holds at the cap (32767), when there are any, in the side file
-  `.PREFIX.ktab.over` beside it: each k-mer's code and count, with the table's k and number of
-  entries (the layout is in the `mmkt::over` docs). The table's own files are unchanged, and
-  FastK and MerquryFK, which open only the stub and its parts, read it as before.
-  `Table::overflow` reads the side file, and `mmkt comp` uses it for read counts past the cap.
-  The true counts are kept where counting clips them, on every path (in memory, streamed,
-  spilled to disk, through super-mers), and checked against `Counter::count_set_exact` on each
-  (tests/over_count.rs). A table written to the same prefix removes an older side file, and a
-  cutoff above 32767 leaves none. Tables made by `merge`, `combine`, `list` and `build` have no
-  side file, and their inputs' side files are not carried over. `Counts::overflow` gives the
-  true counts of counts held in memory. ToL read tables have 814 to 69,351 k-mers at the cap, so
-  the side file is at most about 1.7 MB.
-
 ## 0.8.0 (Loricalepis)
 
 - Tables FastK's Fastmerge made from 2 or 3 tables are read as they should be (FastK bug FK-34).
