@@ -216,7 +216,7 @@ impl Overflow {
             return bad(format!("{} bytes for {n} k-mers", b.len()));
         }
         let (mut bits, mut counts) = (Vec::with_capacity(n as usize), Vec::with_capacity(n as usize));
-        for e in b[HEAD..].chunks_exact(ENTRY) {
+        for e in b[HEAD..].as_chunks::<ENTRY>().0 {
             let x = u128::from_le_bytes(e[..16].try_into().unwrap());
             if bits.last().is_some_and(|&l| l >= x) {
                 return bad("k-mers out of order".into());
